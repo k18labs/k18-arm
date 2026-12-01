@@ -6,7 +6,9 @@
 #include "platform.h"
 
 enum { DISABLE_UART=1, DISABLE_VIRTIO=2, MULTI_RAM=4, NESTED_NONIDENTITY=8,
-       BAD_TOKEN=16, BAD_NAME=32, TRAILING_TOKEN=64, ENABLE_CPU=128 };
+       BAD_TOKEN=16, BAD_NAME=32, TRAILING_TOKEN=64, ENABLE_CPU=128,
+       NESTED_IDENTITY=256, NESTED_MISSING_RANGES=512,
+       DISABLED_ANCESTOR=1024, OUT_OF_WINDOW_REG=2048 };
 static uint8_t blob[2048], structure[1024];
 static size_t pos;
 static const char strings[]="#address-cells\0#size-cells\0device_type\0reg\0compatible\0ranges\0status\0";
@@ -21,6 +23,7 @@ static void endnode(void){word(2);}
 static void prop(uint32_t name,const void *value,uint32_t n){word(3);word(n);word(name);memcpy(structure+pos,value,n);pos+=n;while(pos&3)structure[pos++]=0;}
 static void propstr(uint32_t name,const char *s){prop(name,s,(uint32_t)strlen(s)+1);}
 static void propcells(uint32_t name,uint64_t a,uint64_t s){uint8_t v[16];be32(v,(uint32_t)(a>>32));be32(v+4,(uint32_t)a);be32(v+8,(uint32_t)(s>>32));be32(v+12,(uint32_t)s);prop(name,v,sizeof(v));}
+static void propcells32(uint32_t name,uint32_t a,uint32_t s){uint8_t v[8];be32(v,a);be32(v+4,s);prop(name,v,sizeof(v));}
 static void prop_status(bool disabled){if(disabled)propstr(STATUS,"disabled");}
 
 static size_t fixture(unsigned flags){
@@ -36,10 +39,17 @@ static size_t fixture(unsigned flags){
     uint8_t pci_ranges[28]={0};prop(RANGES,pci_ranges,sizeof(pci_ranges));
     begin("device@0");uint8_t wide_reg[20]={0};prop(REG,wide_reg,sizeof(wide_reg));endnode();endnode();
 
-    if(flags&NESTED_NONIDENTITY){
-        begin("mapped-bus");uint8_t mapped[16]={0};be32(mapped+8,0x0b000000);be32(mapped+12,0x00100000);
-        prop(RANGES,mapped,sizeof(mapped));be32(two,1);prop(AC,two,4);be32(two,1);prop(SC,two,4);
-        begin("virtio@a000000");propstr(COMPAT,"virtio,mmio");propcells(REG,0x0a000000,0x200);endnode();endnode();
+    if(flags&(NESTED_NONIDENTITY|NESTED_IDENTITY|NESTED_MISSING_RANGES|DISABLED_ANCESTOR|OUT_OF_WINDOW_REG)){
+        begin("mapped-bus");be32(two,1);prop(AC,two,4);be32(two,1);prop(SC,two,4);
+        if(!(flags&NESTED_MISSING_RANGES)) {
+            uint8_t mapped[16]={0};be32(mapped,0x09000000);
+            be32(mapped+8,(flags&NESTED_NONIDENTITY)?0x0b000000:0x09000000);
+            be32(mapped+12,0x00100000);prop(RANGES,mapped,sizeof(mapped));
+        }
+        if(flags&DISABLED_ANCESTOR)propstr(STATUS,"disabled");
+        begin("virtio@9000000");propstr(COMPAT,"virtio,mmio");
+        propcells32(REG,(flags&OUT_OF_WINDOW_REG)?0x0a000000:0x09000000,0x200);
+        endnode();endnode();
     }
     begin("uart@9000000");propstr(COMPAT,"arm,pl011");propcells(REG,0x09000000,0x1000);prop_status(flags&DISABLE_UART);endnode();
     begin("virtio_mmio@a000000");propstr(COMPAT,"virtio,mmio");propcells(REG,0x0a000000,0x200);prop_status(flags&DISABLE_VIRTIO);endnode();
@@ -72,8 +82,13 @@ int main(int argc,char **argv){
     n=fixture(MULTI_RAM);assert(fdt_init(blob,n,&p));
     assert(p.ram_count==2&&p.ram[0].size==0x08000000&&p.ram[1].base==0x48000000);
     n=fixture(DISABLE_VIRTIO);assert(fdt_init(blob,n,&p));assert(p.device_count==0);
+    n=fixture(NESTED_IDENTITY);assert(fdt_init(blob,n,&p));
+    assert(p.device_count==2&&p.devices[0].base==0x09000000&&p.devices[0].size==0x200);
     expect_invalid(DISABLE_UART);
     expect_invalid(NESTED_NONIDENTITY);
+    expect_invalid(NESTED_MISSING_RANGES);
+    expect_invalid(OUT_OF_WINDOW_REG);
+    n=fixture(DISABLED_ANCESTOR);assert(fdt_init(blob,n,&p));assert(p.device_count==1);
     expect_invalid(BAD_TOKEN);expect_invalid(BAD_NAME);expect_invalid(TRAILING_TOKEN);
     n=fixture(0);assert(!fdt_init(blob,n-1,&p));
     n=fixture(0);be32(blob+16,32);assert(!fdt_init(blob,n,&p)); /* reservation map in header */

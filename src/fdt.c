@@ -6,11 +6,12 @@
 enum { BEGIN_NODE=1, END_NODE=2, PROP=3, NOP=4, END=9, MAGIC=0xd00dfeed,
        HEADER=40, DEPTH_MAX=16 };
 struct node {
-    const uint8_t *reg, *ranges;
-    uint32_t reg_size, ranges_size, ac, sc, parent_ac, parent_sc;
+    const uint8_t *reg, *ranges, *parent_ranges;
+    uint32_t reg_size, ranges_size, parent_ranges_size, ac, sc, parent_ac, parent_sc;
+    uint32_t parent_ranges_ac, parent_ranges_sc, parent_ranges_pac;
     uint64_t reg_base, reg_extent;
-    bool has_reg, has_ranges, range_checked, child_identity, bus_ok;
-    bool memory, cpu, virtio, uart, enabled, bad_width, children;
+    bool has_reg, has_ranges, range_checked, child_identity, bus_ok, parent_root;
+    bool memory, cpu, virtio, uart, enabled, available, bad_width, children;
 };
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0]<<24|(uint32_t)p[1]<<16|(uint32_t)p[2]<<8|p[3]; }
 static void zero(void *p,size_t n) { volatile uint8_t *b=p; while(n--)*b++=0; }
@@ -50,22 +51,41 @@ static bool validate_ranges(struct node *n) {
     uint32_t ac=n->ac,sc=n->sc,pac=n->parent_ac;
     uint32_t tuple=ac+sc+pac;
     if(!ac||ac>4||sc>2||!pac||pac>4||!tuple||n->ranges_size%(4*tuple))return false;
-    if(ac!=pac||ac>2){n->child_identity=false;return true;}
+    if(ac>2||pac>2){n->child_identity=false;return true;}
     size_t stride=4*(size_t)tuple;
-    for(size_t off=0;off<n->ranges_size;off+=stride)
-        if(cells(n->ranges+off,ac)!=cells(n->ranges+off+4*ac,pac))n->child_identity=false;
+    for(size_t off=0;off<n->ranges_size;off+=stride) {
+        uint64_t child=cells(n->ranges+off,ac),parent=cells(n->ranges+off+4*ac,pac);
+        if(child!=parent)n->child_identity=false;
+    }
     return true;
+}
+static bool parent_range_contains(const struct node *n,uint64_t base,uint64_t size) {
+    if(n->parent_root)return true;
+    if(!n->bus_ok||!size||base>UINT64_MAX-size)return false;
+    if(!n->parent_ranges_size)return true; /* Explicit empty ranges means identity across the address space. */
+    uint32_t ac=n->parent_ranges_ac,sc=n->parent_ranges_sc,pac=n->parent_ranges_pac;
+    if(!n->parent_ranges||!ac||ac>2||!sc||sc>2||!pac||pac>2)return false;
+    size_t cells_per_range=(size_t)ac+pac+sc,stride=4*cells_per_range;
+    if(!stride||n->parent_ranges_size%stride)return false;
+    for(size_t off=0;off<n->parent_ranges_size;off+=stride) {
+        uint64_t child=cells(n->parent_ranges+off,ac);
+        uint64_t parent=cells(n->parent_ranges+off+4*ac,pac);
+        uint64_t extent=cells(n->parent_ranges+off+4*(ac+pac),sc);
+        if(child==parent&&extent&&base>=child&&base-child<extent&&size<=extent-(base-child))return true;
+    }
+    return false;
 }
 static bool publish_node(struct node *n,struct platform *out) {
     if(!validate_ranges(n))return false;
     bool target=n->memory||n->cpu||n->uart||n->virtio;
-    if(!n->enabled||!target)return true;
-    if(!n->bus_ok||n->bad_width)return false;
+    if(!n->enabled||!n->available||!target)return true;
+    if(n->bad_width||(!n->cpu&&!n->bus_ok))return false;
     if(!n->has_reg)return true;
     uint32_t ac=n->parent_ac,sc=n->parent_sc,tuple=4*(ac+sc);
     if(!tuple||!ac||ac>2||sc>2||n->reg_size%tuple)return false;
     for(size_t off=0;off<n->reg_size;off+=tuple) {
         uint64_t base=cells(n->reg+off,ac),size=sc?cells(n->reg+off+4*ac,sc):0;
+        if(!n->cpu&&!parent_range_contains(n,base,size))return false;
         if(n->memory&&!add_ram(out,base,size))return false;
         if(n->virtio&&!add_device(out,base,size))return false;
         if(n->uart&&!out->uart) {
@@ -104,14 +124,20 @@ bool fdt_init(const void *data,size_t bytes,struct platform *out) {
         if(token==BEGIN_NODE) {
             size_t n=cstr(b+cur,end-cur);
             if(!n||depth==DEPTH_MAX||(!depth&&(root||n!=1)))return false;
-            struct node node;zero(&node,sizeof(node));node.enabled=true;node.child_identity=true;
+            struct node node;zero(&node,sizeof(node));node.enabled=true;node.available=true;node.child_identity=true;
             if(depth) {
                 struct node *parent=&stack[depth-1];
                 if(!validate_ranges(parent))return false;
                 parent->children=true;
                 node.parent_ac=parent->ac;node.parent_sc=parent->sc;
                 node.ac=node.parent_ac;node.sc=node.parent_sc;
-                node.bus_ok=parent->bus_ok&&parent->child_identity;
+                node.parent_root=depth==1;
+                node.available=parent->available&&parent->enabled;
+                node.bus_ok=node.parent_root?node.available:
+                    parent->bus_ok&&parent->enabled&&parent->has_ranges&&parent->child_identity;
+                node.parent_ranges=parent->ranges;node.parent_ranges_size=parent->ranges_size;
+                node.parent_ranges_ac=parent->ac;node.parent_ranges_sc=parent->sc;
+                node.parent_ranges_pac=parent->parent_ac;
             } else { node.ac=2;node.sc=1;node.parent_ac=2;node.parent_sc=1;node.bus_ok=true;root=true; }
             size_t step=(n+3)&~(size_t)3;if(!bounds(cur,step,end))return false;
             cur+=step;copy_volatile(&stack[depth++],&node,sizeof(node));continue;

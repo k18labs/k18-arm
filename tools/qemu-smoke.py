@@ -20,9 +20,10 @@ FAULT_MARKER = re.compile(
     rb"K18 ARM timer verified\r?\n.*K18 ARM W\^X map verified\r?\n.*K18 ARM terminal fault ESR=.* ELR=.* FAR=.*\r?\n",
     re.DOTALL,
 )
+FAULT_CONTINUATION = b"K18 ARM terminal fault continued\r\n"
 
 
-def boot(image, qemu, cpu, firmware, variables, timeout, terminal_fault):
+def boot(image, qemu, cpu, firmware, variables, timeout, terminal_fault, fault_observe_seconds):
     with tempfile.TemporaryDirectory(prefix="k18-qemu-") as directory:
         writable_vars = Path(directory) / "vars.fd"
         shutil.copyfile(variables, writable_vars)
@@ -39,19 +40,40 @@ def boot(image, qemu, cpu, firmware, variables, timeout, terminal_fault):
         ) as process, selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
             deadline = time.monotonic() + timeout
+            fault_observe_deadline = None
             tail = b""
             try:
-                while (remaining := deadline - time.monotonic()) > 0:
+                while True:
+                    if fault_observe_deadline is not None:
+                        if process.poll() is not None:
+                            raise RuntimeError("QEMU exited after the terminal-fault report")
+                        remaining = fault_observe_deadline - time.monotonic()
+                        if remaining <= 0:
+                            return
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
                     if not selector.select(remaining):
+                        if fault_observe_deadline is not None and process.poll() is None:
+                            return
+                        if fault_observe_deadline is not None:
+                            raise RuntimeError("QEMU exited during terminal-fault observation")
                         break
                     chunk = os.read(process.stdout.fileno(), 4096)
                     if not chunk:
+                        if fault_observe_deadline is not None:
+                            raise RuntimeError("QEMU output ended during terminal-fault observation")
                         break
                     sys.stdout.buffer.write(chunk)
                     sys.stdout.buffer.flush()
                     tail += chunk
-                    expected = FAULT_MARKER if terminal_fault else BOOT_MARKER
-                    if expected.search(tail):
+                    if terminal_fault:
+                        if FAULT_CONTINUATION in tail:
+                            raise RuntimeError("terminal-fault handler returned to its continuation")
+                        if fault_observe_deadline is None and FAULT_MARKER.search(tail):
+                            fault_observe_deadline = time.monotonic() + fault_observe_seconds
+                    elif BOOT_MARKER.search(tail):
                         return
                     tail = tail[-512:]
                 expected_name = "terminal fault report" if terminal_fault else "normal boot markers"
@@ -78,11 +100,15 @@ def main():
     ))
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--terminal-fault", action="store_true",
-                        help="require and stop after the separate terminal-fault test report")
+                        help="require the fault report, then check for a continuation marker")
+    parser.add_argument("--fault-observe-seconds", type=float, default=1.5,
+                        help="how long QEMU must stay halted after the terminal-fault report")
     args = parser.parse_args()
+    if args.fault_observe_seconds <= 0:
+        parser.error("--fault-observe-seconds must be positive")
     try:
         boot(args.image, args.qemu, args.cpu, args.firmware, args.variables, args.timeout,
-             args.terminal_fault)
+             args.terminal_fault, args.fault_observe_seconds)
     except (OSError, RuntimeError) as error:
         parser.exit(1, f"{error}\n")
 

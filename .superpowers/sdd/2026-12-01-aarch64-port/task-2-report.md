@@ -59,3 +59,27 @@ Passed on 2026-12-01:
 - Generic nonidentity bus ranges are intentionally rejected for relevant RAM/MMIO/CPU nodes; the parser does not yet implement arbitrary bus translation.
 - The allocator conservatively leaves all LoaderCode/LoaderData reserved until a future owner-aware reclamation design exists.
 - This report covers only Task 2 and this review-fix round; Tasks 3–8 and the independent scoped re-review remain outstanding.
+
+## Review fix round 2/5
+
+Addressed the scoped re-review findings for the allocator fixture, FDT parent path validation, and terminal-fault observation.
+
+- The allocator fixture now places `boot_info` on page one, the memory map on page two, and a reclaimable safe page on page three. It asserts the safe page is allocated and that neither live page nor LoaderCode/LoaderData pages are reused. This fails if the boot-info carve-out is removed.
+- FDT availability now propagates through every ancestor. Non-root MMIO/RAM descendants require a parent `ranges` property; nonidentity mappings fail closed. Explicit identity mappings support different child/parent address-cell widths and are accepted only if each complete `reg` tuple fits inside an identity window. Explicit empty `ranges` retains the Device Tree identity semantics. CPU IDs under `/cpus` remain exempt from bus-address mapping checks.
+- Fixtures cover a disabled ancestor, missing ranges, nonidentity ranges, a valid in-window identity mapping, and an out-of-window register. The disabled-ancestor case parses successfully while publishing no descendant device.
+- The terminal-fault image emits `K18 ARM terminal fault continued` immediately after its test BRK if execution resumes. The QEMU harness rejects that marker, requires the terminal ESR/ELR/FAR report, and requires QEMU to remain alive without further output for 1.5 seconds before ending the observation run. An early QEMU exit also fails.
+
+### Verification for round 2
+
+Passed on 2026-12-01:
+
+- `python3 -m py_compile tools/qemu-smoke.py` — passed.
+- `make clean all test qemu-check size-check` — clean EFI and kernel build; FDT, allocator and timer host fixtures passed; all 8 Python tests passed; normal and terminal-fault QEMU paths passed; strict payload check passed.
+- FDT fixture output: `FDT bounds, availability, translation, and multi-range tests passed` (including the new parent/range cases).
+- Allocator fixture output: `allocator excludes separate loader and live handoff pages`.
+- Normal QEMU emitted `K18 ARM timer verified`, `K18 ARM W^X map verified`, `K18 ARM exception handled`, and `K18 ARM boot` in order.
+- Terminal-fault QEMU emitted `K18 ARM terminal fault ESR=00000000f2000019 ELR=000000004ea575a4 FAR=0000000000000000`; the harness observed no continuation marker and QEMU remained running for the full 1.5-second observation window.
+- Strict size output: normal payload 15,295 bytes (kernel 15,272 + identity 23); terminal-fault payload 15,311 bytes (kernel 15,288 + identity 23). Both remain strictly below 18,000 bytes.
+- `git diff --check` — passed.
+
+Tasks 3–8 and the independent scoped re-review remain outstanding; this round does not mark Task 2 complete.

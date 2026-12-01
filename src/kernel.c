@@ -53,7 +53,8 @@ void kernel_main(const struct boot_info *info) {
     if(!mmu_verify(info,&p)) { puts("K18 ARM W^X verification failed\r\n");halt(); }
     puts("K18 ARM W^X map verified\r\n");
 #ifdef K18_TEST_TERMINAL_FAULT
-    __asm__ volatile("brk #0x19");
+    __asm__ volatile("brk #0x19" ::: "memory");
+    puts("K18 ARM terminal fault continued\r\n");
 #else
     k18_brk_selftest();
     puts("K18 ARM boot\r\n");

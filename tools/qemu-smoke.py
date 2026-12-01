@@ -21,6 +21,19 @@ FAULT_MARKER = re.compile(
     re.DOTALL,
 )
 FAULT_CONTINUATION = b"K18 ARM terminal fault continued\r\n"
+FAULT_REPORT = re.compile(
+    rb"K18 ARM terminal fault ESR=[0-9a-fA-F]+ ELR=[0-9a-fA-F]+ FAR=[0-9a-fA-F]+\r?\n"
+)
+
+
+def terminal_fault_output_error(chunk):
+    if FAULT_CONTINUATION in chunk:
+        return "terminal-fault handler returned to its continuation"
+    if FAULT_REPORT.search(chunk):
+        return "repeated terminal-fault report during halt observation"
+    if chunk:
+        return "unexpected serial output during terminal-fault halt observation"
+    return None
 
 
 def boot(image, qemu, cpu, firmware, variables, timeout, terminal_fault, fault_observe_seconds):
@@ -69,10 +82,21 @@ def boot(image, qemu, cpu, firmware, variables, timeout, terminal_fault, fault_o
                     sys.stdout.buffer.flush()
                     tail += chunk
                     if terminal_fault:
-                        if FAULT_CONTINUATION in tail:
-                            raise RuntimeError("terminal-fault handler returned to its continuation")
-                        if fault_observe_deadline is None and FAULT_MARKER.search(tail):
-                            fault_observe_deadline = time.monotonic() + fault_observe_seconds
+                        if fault_observe_deadline is not None:
+                            error = terminal_fault_output_error(chunk)
+                            if error:
+                                raise RuntimeError(error)
+                        else:
+                            marker = FAULT_MARKER.search(tail)
+                            if marker:
+                                reports = list(FAULT_REPORT.finditer(tail))
+                                if len(reports) != 1:
+                                    raise RuntimeError("repeated terminal-fault report before halt observation")
+                                if marker.end() != len(tail):
+                                    error = terminal_fault_output_error(tail[marker.end():])
+                                    if error:
+                                        raise RuntimeError(error)
+                                fault_observe_deadline = time.monotonic() + fault_observe_seconds
                     elif BOOT_MARKER.search(tail):
                         return
                     tail = tail[-512:]

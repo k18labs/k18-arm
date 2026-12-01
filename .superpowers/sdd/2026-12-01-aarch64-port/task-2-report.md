@@ -83,3 +83,25 @@ Passed on 2026-12-01:
 - `git diff --check` — passed.
 
 Tasks 3–8 and the independent scoped re-review remain outstanding; this round does not mark Task 2 complete.
+
+## Review fix round 3/5
+
+Addressed the scoped re-review findings for ancestor range containment and repeated terminal-fault reports.
+
+- Each parsed node now retains a pointer to its parent stack node for the duration of parsing. For each published RAM/MMIO `reg` tuple, the parser walks from the direct parent through every non-root ancestor and requires that ancestor to declare a supported identity `ranges` mapping that contains the complete tuple. A target cannot pass by fitting only its innermost bus window.
+- Added a two-level nested-bus fixture: the valid case has identity windows at both levels containing the target; a second case excludes the target from the outer window and must fail parsing.
+- Terminal-fault observation now rejects any serial output after the first report, including a second ESR/ELR/FAR report, as well as the explicit continuation marker. A fake-QEMU regression prints a valid report, then repeats it while staying alive; the smoke harness returns failure with `repeated terminal-fault report during halt observation`.
+
+### Verification for round 3
+
+Passed on 2026-12-01:
+
+- Focused nested FDT fixture: `make build/test_fdt && build/test_fdt` — passed with `FDT bounds, availability, translation, and multi-range tests passed`, including valid two-level identity windows and an outer-window exclusion.
+- Focused terminal harness fixture: `python3 -m unittest discover -s test -p test_qemu_smoke.py -v` — passed; the fake QEMU duplicate-report case was rejected as expected.
+- `python3 -m py_compile tools/qemu-smoke.py test/test_qemu_smoke.py` — passed.
+- `make clean all test qemu-check size-check` — clean build, host fixtures, all 9 Python tests, normal QEMU boot, terminal-fault QEMU observation, and payload size gate passed.
+- Normal QEMU emitted the ordered timer, W^X, handled exception, and boot markers. Terminal-fault QEMU emitted `K18 ARM terminal fault ESR=00000000f2000019 ELR=000000004ea575ac FAR=0000000000000000`; there was no subsequent serial output and the process stayed alive throughout the 1.5-second observation.
+- Payload: normal 15,311 bytes (kernel 15,288 + identity 23); terminal-fault 15,327 bytes (kernel 15,304 + identity 23). Both are strictly below 18,000 bytes.
+- `git diff --check` — passed.
+
+Task 2 remains subject to independent re-review; Tasks 3–8 remain outstanding.

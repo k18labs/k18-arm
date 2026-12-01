@@ -12,7 +12,10 @@ import sys
 import tempfile
 import time
 
-MARKER = re.compile(rb"(?:^|\n)K18 ARM boot\r?\n")
+MARKER = re.compile(
+    rb"K18 ARM timer verified\r?\n.*K18 ARM W\^X map verified\r?\n.*K18 ARM exception handled\r?\n.*K18 ARM boot\r?\n",
+    re.DOTALL,
+)
 
 
 def boot(image, qemu, cpu, firmware, variables, timeout):
@@ -45,7 +48,7 @@ def boot(image, qemu, cpu, firmware, variables, timeout):
                     tail += chunk
                     if MARKER.search(tail):
                         return
-                    tail = tail[-64:]
+                    tail = tail[-512:]
                 raise RuntimeError("QEMU ended or timed out without the K18 ARM boot marker")
             finally:
                 if process.poll() is None:

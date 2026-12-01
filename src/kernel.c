@@ -1,182 +1,56 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-
 #include "boot_info.h"
+#include "platform.h"
 
-enum {
-    FDT_BEGIN_NODE = 1,
-    FDT_END_NODE = 2,
-    FDT_PROP = 3,
-    FDT_NOP = 4,
-    FDT_END = 9,
-    FDT_MAGIC = 0xd00dfeed,
-    FDT_V17_HEADER_SIZE = 40,
-    PL011_FLAGS = 0x18,
-    PL011_TX_FULL = 1 << 5,
-};
+static uint64_t uart_base;
+enum { UART_FLAGS=0x18, UART_TX_FULL=1<<5 };
+extern void k18_vectors(void);
 
-static const char *volatile boot_message = "K18 ARM boot\r\n";
+static void putc(char c) {
+    volatile uint32_t *flags=(volatile uint32_t *)(uintptr_t)(uart_base+UART_FLAGS);
+    volatile uint32_t *data=(volatile uint32_t *)(uintptr_t)uart_base;
+    unsigned n=1000000;while((*flags&UART_TX_FULL)&&--n){}
+    if(n)*data=(uint8_t)c;
+}
+static void puts(const char *s) { while(*s)putc(*s++); }
+static void hex(uint64_t n) { static const char d[]="0123456789abcdef";for(int i=60;i>=0;i-=4)putc(d[(n>>i)&15]); }
+static void halt(void) { for(;;)__asm__ volatile("wfe"); }
 
-static uint32_t be32(const uint8_t *value)
-{
-    return (uint32_t)value[0] << 24 | (uint32_t)value[1] << 16 |
-           (uint32_t)value[2] << 8 | value[3];
+void vectors_install(void) {
+    uintptr_t v=(uintptr_t)k18_vectors;
+    __asm__ volatile("msr vbar_el1, %0\n\tisb"::"r"(v):"memory");
 }
 
-static bool in_bounds(size_t offset, size_t bytes, size_t limit)
-{
-    return offset <= limit && bytes <= limit - offset;
-}
-
-static size_t string_bytes(const uint8_t *value, size_t limit)
-{
-    for (size_t i = 0; i < limit; ++i)
-        if (!value[i])
-            return i + 1;
-    return 0;
-}
-
-static bool string_equal(const uint8_t *value, const char *expected)
-{
-    while (*value && *value == (uint8_t)*expected) {
-        ++value;
-        ++expected;
+void k18_exception_handler(uint64_t esr,uint64_t elr,uint64_t far) {
+    uint64_t ec=esr>>26;
+    if(ec==0x3c) { /* Deliberate BRK self-test, reported and resumed. */
+        puts("K18 ARM exception handled\r\n");
+        elr+=4;__asm__ volatile("msr elr_el1, %0"::"r"(elr));return;
     }
-    return *value == (uint8_t)*expected;
+    puts("K18 ARM synchronous fault ESR=");hex(esr);puts(" ELR=");hex(elr);puts(" FAR=");hex(far);puts("\r\n");
+    halt();
 }
 
-static bool compatible_pl011(const uint8_t *value, size_t bytes)
-{
-    while (bytes) {
-        size_t length = string_bytes(value, bytes);
-        if (!length)
-            break;
-        if (string_equal(value, "arm,pl011"))
-            return true;
-        value += length;
-        bytes -= length;
+void kernel_main(const struct boot_info *info) {
+    if(!info||!info->memory_map||info->descriptor_size<40||
+       info->memory_map_size<info->descriptor_size||
+       info->memory_map_size%info->descriptor_size||!info->fdt||!info->fdt_size||
+       !info->kernel_base||!info->kernel_size||!info->site_base||!info->site_size||
+       !info->identity_base||!info->identity_size) return;
+    struct platform p;
+    if(!fdt_init((const void *)(uintptr_t)info->fdt,(size_t)info->fdt_size,&p))return;
+    uart_base=p.uart;
+    vectors_install();
+    uint64_t first=timer_now(), second=timer_now(), hz=timer_frequency();
+    if(!hz||second<first||timer_ticks_from_ms(1000)<hz) { puts("K18 ARM timer failed\r\n");halt(); }
+    puts("K18 ARM timer verified\r\n");
+    if(!mmu_init(info,&p)) {
+        puts("K18 ARM MMU setup failed, check=");hex(mmu_failure_reason());puts("\r\n");halt();
     }
-    return false;
-}
-
-static uint64_t cells(const uint8_t *value, uint32_t count)
-{
-    return count == 2 ? (uint64_t)be32(value) << 32 | be32(value + 4) : be32(value);
-}
-
-/* The reference virt platform exposes PL011 directly under the root bus. */
-static uint64_t find_pl011(const uint8_t *fdt, size_t bytes)
-{
-    if (bytes < FDT_V17_HEADER_SIZE || be32(fdt) != FDT_MAGIC ||
-        be32(fdt + 4) != bytes || be32(fdt + 20) < 17 || be32(fdt + 24) > 17)
-        return 0;
-
-    size_t structure = be32(fdt + 8), strings = be32(fdt + 12);
-    size_t strings_size = be32(fdt + 32), structure_size = be32(fdt + 36);
-    if (structure < FDT_V17_HEADER_SIZE || strings < FDT_V17_HEADER_SIZE ||
-        (structure & 3) || !in_bounds(structure, structure_size, strings) ||
-        !in_bounds(strings, strings_size, bytes))
-        return 0;
-
-    size_t cursor = structure, end = structure + structure_size;
-    uint32_t address_cells = 2, size_cells = 1;
-    unsigned depth = 0;
-    bool root_seen = false, pl011 = false, enabled = true;
-    const uint8_t *reg = NULL;
-    size_t reg_bytes = 0;
-    uint64_t uart = 0;
-
-    while (in_bounds(cursor, 4, end)) {
-        uint32_t token = be32(fdt + cursor);
-        cursor += 4;
-        if (token == FDT_NOP)
-            continue;
-        if (token == FDT_BEGIN_NODE) {
-            size_t length = string_bytes(fdt + cursor, end - cursor);
-            if (!length || (!depth && (root_seen || length != 1)))
-                return 0;
-            root_seen = true;
-            cursor += (length + 3) & ~(size_t)3;
-            if (++depth == 2) {
-                pl011 = false;
-                enabled = true;
-                reg = NULL;
-            }
-            continue;
-        }
-        if (token == FDT_END_NODE) {
-            if (!depth)
-                return 0;
-            if (depth == 2 && pl011 && enabled && reg && address_cells &&
-                address_cells <= 2 && size_cells && size_cells <= 2 &&
-                reg_bytes >= 4 * (address_cells + size_cells)) {
-                uint64_t address = cells(reg, address_cells);
-                uint64_t extent = cells(reg + 4 * address_cells, size_cells);
-                if ((address & 3) == 0 && extent >= PL011_FLAGS + 4 &&
-                    extent <= UINT64_MAX - address && !uart)
-                    uart = address;
-            }
-            --depth;
-            continue;
-        }
-        if (token == FDT_END)
-            return root_seen && !depth ? uart : 0;
-        if (token != FDT_PROP || !depth || !in_bounds(cursor, 8, end))
-            return 0;
-
-        size_t length = be32(fdt + cursor), name_offset = be32(fdt + cursor + 4);
-        cursor += 8;
-        if (!in_bounds(cursor, (length + 3) & ~(size_t)3, end) ||
-            name_offset >= strings_size ||
-            !string_bytes(fdt + strings + name_offset, strings_size - name_offset))
-            return 0;
-        const uint8_t *name = fdt + strings + name_offset;
-        const uint8_t *value = fdt + cursor;
-        if (depth == 1 && length == 4) {
-            if (string_equal(name, "#address-cells"))
-                address_cells = be32(value);
-            if (string_equal(name, "#size-cells"))
-                size_cells = be32(value);
-        } else if (depth == 2) {
-            if (string_equal(name, "compatible"))
-                pl011 = compatible_pl011(value, length);
-            if (string_equal(name, "reg")) {
-                reg = value;
-                reg_bytes = length;
-            }
-            if (string_equal(name, "status"))
-                enabled = string_bytes(value, length) &&
-                          (string_equal(value, "ok") || string_equal(value, "okay"));
-        }
-        cursor += (length + 3) & ~(size_t)3;
-    }
-    return 0;
-}
-
-static void print_boot_message(uint64_t uart)
-{
-    volatile uint32_t *data = (void *)(uintptr_t)uart;
-    volatile uint32_t *flags = (void *)(uintptr_t)(uart + PL011_FLAGS);
-    for (const char *message = boot_message; *message; ++message) {
-        unsigned remaining = 1000000;
-        while (*flags & PL011_TX_FULL)
-            if (!--remaining)
-                return;
-        *data = (uint8_t)*message;
-    }
-}
-
-void kernel_main(const struct boot_info *info)
-{
-    if (!info->memory_map || info->descriptor_size < 40 ||
-        info->memory_map_size < info->descriptor_size ||
-        info->memory_map_size % info->descriptor_size ||
-        !info->fdt || !info->site_base || !info->site_size ||
-        !info->identity_base || !info->identity_size)
-        return;
-
-    uint64_t uart = find_pl011((const uint8_t *)(uintptr_t)info->fdt, info->fdt_size);
-    if (uart)
-        print_boot_message(uart);
+    if(!mmu_verify(info,&p)) { puts("K18 ARM W^X verification failed\r\n");halt(); }
+    puts("K18 ARM W^X map verified\r\n");
+    __asm__ volatile("brk #0x18");
+    puts("K18 ARM boot\r\n");
 }

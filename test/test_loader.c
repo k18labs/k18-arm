@@ -167,6 +167,16 @@ int main(int argc, char **argv)
     fclose(kernel);
 
     struct elf_layout layout;
+    if (!elf_validate(actual, size, &layout)) {
+        layout.rela_offset = layout.rela_size = 0;
+        copy_bytes(&layout.header, actual, sizeof(layout.header));
+        struct elf_program dynamic = {0};
+        bool segments = elf_segments(actual, size, &layout, &dynamic);
+        bool relocations = segments && elf_relocations(actual, &layout, &dynamic);
+        bool sections = relocations && elf_sections(actual, size, &layout);
+        fprintf(stderr, "ELF validation stages: segments=%d relocations=%d sections=%d\n",
+                segments, relocations, sections);
+    }
     assert(elf_validate(actual, size, &layout));
     return 0;
 }

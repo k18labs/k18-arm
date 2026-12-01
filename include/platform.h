@@ -1,0 +1,37 @@
+#ifndef K18_PLATFORM_H
+#define K18_PLATFORM_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "boot_info.h"
+
+#define PLATFORM_MAX_RANGES 8
+#define PLATFORM_MAX_CPUS 4
+#define PLATFORM_MAX_DEVICES 32
+
+struct platform_range { uint64_t base, size; };
+struct platform_device { uint64_t base, size; uint32_t id; };
+struct platform {
+    struct platform_range ram[PLATFORM_MAX_RANGES];
+    size_t ram_count;
+    struct platform_device devices[PLATFORM_MAX_DEVICES];
+    size_t device_count;
+    uint64_t uart;
+    uint64_t cpu_id[PLATFORM_MAX_CPUS];
+    size_t cpu_count;
+};
+
+bool fdt_init(const void *blob, size_t bytes, struct platform *out);
+bool memory_init(const struct boot_info *info);
+void *memory_alloc(size_t size, size_t alignment);
+bool mmu_init(const struct boot_info *info, const struct platform *platform);
+bool mmu_verify(const struct boot_info *info, const struct platform *platform);
+unsigned mmu_failure_reason(void);
+uint64_t timer_now(void);
+uint64_t timer_frequency(void);
+uint64_t timer_ticks_from_ms(uint64_t milliseconds);
+void vectors_install(void);
+
+#endif

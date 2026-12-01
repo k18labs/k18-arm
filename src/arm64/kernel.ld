@@ -10,18 +10,22 @@ PHDRS {
 
 SECTIONS {
     . = SIZEOF_HEADERS;
-    .text : { KEEP(*(.text.kernel_entry)) *(.text .text.*) } :text
+    .text : { __text_start = .; KEEP(*(.text.kernel_entry)) *(.text .text.*) __text_end = .; __text_last_byte = . - 1; } :text
 
     . = ALIGN(4096);
-    .rodata : { *(.rodata .rodata.*) } :rodata
+    .rodata : { __rodata_start = .; *(.rodata .rodata.*) } :rodata
     .dynsym : { *(.dynsym) } :rodata
     .dynstr : { *(.dynstr) } :rodata
     .gnu.hash : { *(.gnu.hash) } :rodata
     .hash : { *(.hash) } :rodata
     .rela.dyn : { *(.rela.dyn) } :rodata
+    __rodata_end = .;
+    __rodata_last_byte = . - 1;
 
     . = ALIGN(4096);
-    .data : { *(.data .data.*) *(.got .got.*) } :data
+    .data : { __data_start = .; *(.data .data.*) *(.got .got.*) } :data
     .dynamic : { *(.dynamic) } :data :dynamic
     .bss (NOLOAD) : { *(.bss .bss.*) *(COMMON) } :data
+    __kernel_end = .;
+    __kernel_last_byte = . - 1;
 }

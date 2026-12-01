@@ -1,6 +1,7 @@
 CLANG ?= clang
 LLD_LINK ?= lld-link
 LD_LLD ?= ld.lld
+LLVM_STRIP ?= llvm-strip
 HOST_CC ?= clang
 READELF ?= llvm-readelf
 PYTHON ?= python3
@@ -30,11 +31,24 @@ $(BUILD)/BOOTAA64.EFI: $(BUILD)/loader.obj
 $(BUILD)/entry.o: src/arm64/entry.S | $(BUILD)
 	$(CLANG) --target=aarch64-unknown-none-elf -c $< -o $@
 
-$(BUILD)/kernel.o: src/kernel.c include/boot_info.h | $(BUILD)
+$(BUILD)/kernel.o: src/kernel.c include/boot_info.h include/platform.h | $(BUILD)
 	$(CLANG) $(KERNEL_CFLAGS) -c $< -o $@
 
-$(BUILD)/KERNEL.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/kernel.o
-	$(LD_LLD) -pie --no-undefined --build-id=none -z max-page-size=4096 -z noexecstack -T $^ -o $@
+$(BUILD)/fdt.o: src/fdt.c include/platform.h include/boot_info.h | $(BUILD)
+	$(CLANG) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD)/memory.o: src/memory.c include/platform.h include/boot_info.h | $(BUILD)
+	$(CLANG) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD)/mmu.o: src/mmu.c include/platform.h include/boot_info.h | $(BUILD)
+	$(CLANG) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD)/timer.o: src/timer.c include/platform.h | $(BUILD)
+	$(CLANG) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD)/KERNEL.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/kernel.o $(BUILD)/fdt.o $(BUILD)/memory.o $(BUILD)/mmu.o $(BUILD)/timer.o
+	$(LD_LLD) -pie --no-undefined --build-id=none -z max-page-size=4096 -z noexecstack -T src/arm64/kernel.ld $(filter %.o,$^) -o $@
+	$(LLVM_STRIP) --strip-all --keep-symbol=kernel_entry --keep-symbol=kernel_main $@
 
 # Smoke inputs are opaque fixtures. Real packed files can be supplied via SITE and IDENTITY.
 $(BUILD)/SITE.BIN: | $(BUILD)
@@ -55,7 +69,11 @@ size-check: tools/mkdisk.py $(BUILD)/KERNEL.ELF $(BUILD)/BOOTAA64.EFI $(SITE) $(
 $(BUILD)/test_loader: test/test_loader.c src/uefi/loader.c include/efi.h include/boot_info.h | $(BUILD)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinclude $< -o $@
 
-test: all $(BUILD)/test_loader
+$(BUILD)/test_fdt: test/test_fdt.c src/fdt.c include/platform.h include/boot_info.h | $(BUILD)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinclude test/test_fdt.c src/fdt.c -o $@
+
+test: all $(BUILD)/test_loader $(BUILD)/test_fdt
+	$(BUILD)/test_fdt
 	BUILD_DIR="$(BUILD)" READELF="$(READELF)" SITE="$(SITE)" IDENTITY="$(IDENTITY)" $(PYTHON) -m unittest discover -s test -v
 
 qemu-check: all
@@ -64,4 +82,5 @@ qemu-check: all
 clean:
 	rm -f -- "$(BUILD)/loader.obj" "$(BUILD)/BOOTAA64.EFI" "$(BUILD)/entry.o" \
 		"$(BUILD)/kernel.o" "$(BUILD)/KERNEL.ELF" "$(BUILD)/SITE.BIN" \
-		"$(BUILD)/IDENTITY.BIN" "$(BUILD)/k18-arm.img" "$(BUILD)/test_loader"
+		"$(BUILD)/IDENTITY.BIN" "$(BUILD)/k18-arm.img" "$(BUILD)/test_loader" "$(BUILD)/test_fdt" \
+		"$(BUILD)/fdt.o" "$(BUILD)/memory.o" "$(BUILD)/mmu.o" "$(BUILD)/timer.o"

@@ -15,7 +15,7 @@ COMMON_CFLAGS := -Oz -std=c11 -Wall -Wextra -Werror -ffreestanding \
 EFI_CFLAGS := --target=aarch64-unknown-windows $(COMMON_CFLAGS)
 KERNEL_CFLAGS := --target=aarch64-unknown-none-elf $(COMMON_CFLAGS) -fpie -fvisibility=hidden -flto
 
-.PHONY: all clean test qemu-check fault-check size-check FORCE
+.PHONY: all clean test qemu-check fault-check net-check size-check FORCE
 
 all: $(BUILD)/k18-arm.img
 
@@ -49,13 +49,26 @@ $(BUILD)/mmu.o: src/mmu.c include/platform.h include/boot_info.h | $(BUILD)
 $(BUILD)/timer.o: src/timer.c include/platform.h | $(BUILD)
 	$(CLANG) $(KERNEL_CFLAGS) -c $< -o $@
 
-$(BUILD)/KERNEL.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/kernel.o $(BUILD)/fdt.o $(BUILD)/memory.o $(BUILD)/mmu.o $(BUILD)/timer.o
+$(BUILD)/virtio_mmio.o: src/virtio_mmio.c include/virtio.h include/dma.h include/frame.h include/platform.h | $(BUILD)
+	$(CLANG) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD)/dma.o: src/dma.c include/dma.h include/platform.h | $(BUILD)
+	$(CLANG) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD)/KERNEL.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/kernel.o $(BUILD)/fdt.o $(BUILD)/memory.o $(BUILD)/mmu.o $(BUILD)/timer.o $(BUILD)/virtio_mmio.o $(BUILD)/dma.o
 	$(LD_LLD) -pie --no-undefined --build-id=none -z max-page-size=1 -z noexecstack -T src/arm64/kernel.ld $(filter %.o,$^) -o $@
 	$(LLVM_STRIP) --strip-all --keep-symbol=kernel_entry --keep-symbol=kernel_main $@
 
 $(BUILD)/KERNEL-FAULT.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/kernel-fault.o $(BUILD)/fdt.o $(BUILD)/memory.o $(BUILD)/mmu.o $(BUILD)/timer.o
 	$(LD_LLD) -pie --no-undefined --build-id=none -z max-page-size=1 -z noexecstack -T src/arm64/kernel.ld $(filter %.o,$^) -o $@
 	$(LLVM_STRIP) --strip-all --keep-symbol=kernel_entry --keep-symbol=kernel_main $@
+
+$(BUILD)/test-virtio.o: src/kernel.c include/virtio.h include/platform.h | $(BUILD)
+	$(CLANG) $(KERNEL_CFLAGS) -DK18_TEST_VIRTIO -c $< -o $@
+
+$(BUILD)/KERNEL-NET.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/test-virtio.o $(BUILD)/fdt.o $(BUILD)/memory.o $(BUILD)/mmu.o $(BUILD)/timer.o $(BUILD)/virtio_mmio.o $(BUILD)/dma.o
+	$(LD_LLD) -pie --no-undefined --build-id=none -z max-page-size=1 -z noexecstack -T src/arm64/kernel.ld $(filter %.o,$^) -o $@
+	$(LLVM_STRIP) --strip-all $@
 
 # Smoke inputs are opaque fixtures. Real packed files can be supplied via SITE and IDENTITY.
 $(BUILD)/SITE.BIN: | $(BUILD)
@@ -71,10 +84,14 @@ $(BUILD)/k18-arm.img: tools/mkdisk.py $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL.ELF 
 $(BUILD)/k18-arm-fault.img: tools/mkdisk.py $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL-FAULT.ELF $(SITE) $(IDENTITY) FORCE
 	$(PYTHON) $< $@ $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL-FAULT.ELF "$(SITE)" "$(IDENTITY)"
 
+$(BUILD)/k18-arm-net.img: tools/mkdisk.py $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL-NET.ELF $(SITE) $(IDENTITY) FORCE
+	$(PYTHON) $< $@ $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL-NET.ELF "$(SITE)" "$(IDENTITY)"
+
 FORCE:
 
-size-check: tools/mkdisk.py $(BUILD)/KERNEL.ELF $(BUILD)/BOOTAA64.EFI $(SITE) $(IDENTITY)
+size-check: tools/mkdisk.py $(BUILD)/KERNEL.ELF $(BUILD)/KERNEL-NET.ELF $(BUILD)/BOOTAA64.EFI $(SITE) $(IDENTITY)
 	$(PYTHON) $< --size-check $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL.ELF "$(SITE)" "$(IDENTITY)"
+	$(PYTHON) $< --size-check $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL-NET.ELF "$(SITE)" "$(IDENTITY)"
 
 $(BUILD)/test_loader: test/test_loader.c src/uefi/loader.c include/efi.h include/boot_info.h | $(BUILD)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinclude $< -o $@
@@ -88,15 +105,23 @@ $(BUILD)/test_memory: test/test_memory.c src/memory.c include/platform.h include
 $(BUILD)/test_timer: test/test_timer.c src/timer.c include/platform.h | $(BUILD)
 	$(HOST_CC) -DK18_TIMER_HOST_TEST -std=c11 -Wall -Wextra -Werror -Iinclude test/test_timer.c src/timer.c -o $@
 
-test: all $(BUILD)/test_loader $(BUILD)/test_fdt $(BUILD)/test_memory $(BUILD)/test_timer
+$(BUILD)/test_virtqueue: test/test_virtqueue.c src/virtio_mmio.c src/dma.c include/virtio.h include/dma.h include/frame.h | $(BUILD)
+	$(HOST_CC) -DK18_VIRTIO_HOST_TEST -std=c11 -Wall -Wextra -Werror -Iinclude test/test_virtqueue.c src/virtio_mmio.c src/dma.c -o $@
+
+test: all $(BUILD)/test_loader $(BUILD)/test_fdt $(BUILD)/test_memory $(BUILD)/test_timer $(BUILD)/test_virtqueue
 	$(BUILD)/test_fdt
 	$(BUILD)/test_memory
 	$(BUILD)/test_timer
+	$(BUILD)/test_virtqueue
 	BUILD_DIR="$(BUILD)" READELF="$(READELF)" SITE="$(SITE)" IDENTITY="$(IDENTITY)" $(PYTHON) -m unittest discover -s test -v
 
 qemu-check: all
 	$(PYTHON) tools/qemu-smoke.py $(BUILD)/k18-arm.img
 	$(MAKE) fault-check
+	$(MAKE) net-check
+
+net-check: $(BUILD)/k18-arm-net.img
+	$(PYTHON) tools/qemu-net-smoke.py $(BUILD)/k18-arm-net.img
 
 fault-check: $(BUILD)/k18-arm-fault.img
 	$(PYTHON) tools/qemu-smoke.py $(BUILD)/k18-arm-fault.img --terminal-fault
@@ -105,4 +130,4 @@ clean:
 	rm -f -- "$(BUILD)/loader.obj" "$(BUILD)/BOOTAA64.EFI" "$(BUILD)/entry.o" \
 		"$(BUILD)/kernel.o" "$(BUILD)/kernel-fault.o" "$(BUILD)/KERNEL.ELF" "$(BUILD)/KERNEL-FAULT.ELF" "$(BUILD)/SITE.BIN" \
 		"$(BUILD)/IDENTITY.BIN" "$(BUILD)/k18-arm.img" "$(BUILD)/test_loader" "$(BUILD)/test_fdt" "$(BUILD)/test_memory" "$(BUILD)/test_timer" \
-		"$(BUILD)/k18-arm-fault.img" "$(BUILD)/fdt.o" "$(BUILD)/memory.o" "$(BUILD)/mmu.o" "$(BUILD)/timer.o"
+		"$(BUILD)/test_virtqueue" "$(BUILD)/k18-arm-fault.img" "$(BUILD)/k18-arm-net.img" "$(BUILD)/fdt.o" "$(BUILD)/memory.o" "$(BUILD)/mmu.o" "$(BUILD)/timer.o" "$(BUILD)/virtio_mmio.o" "$(BUILD)/dma.o" "$(BUILD)/test-virtio.o" "$(BUILD)/KERNEL-NET.ELF"

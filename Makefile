@@ -16,7 +16,7 @@ KERNEL_CFLAGS := --target=aarch64-unknown-none-elf $(COMMON_CFLAGS) -fpie -fvisi
 
 .PHONY: all clean test qemu-check size-check FORCE
 
-all: $(BUILD)/k18-arm.img size-check
+all: $(BUILD)/k18-arm.img
 
 $(BUILD):
 	mkdir -p $@
@@ -49,19 +49,8 @@ $(BUILD)/k18-arm.img: tools/mkdisk.py $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL.ELF 
 
 FORCE:
 
-size-check: $(BUILD)/KERNEL.ELF $(BUILD)/BOOTAA64.EFI $(SITE) $(IDENTITY)
-	@set -e; \
-	kernel=$$(wc -c < "$(BUILD)/KERNEL.ELF"); \
-	identity=$$(wc -c < "$(IDENTITY)"); \
-	site=$$(wc -c < "$(SITE)"); \
-	loader=$$(wc -c < "$(BUILD)/BOOTAA64.EFI"); \
-	payload=$$((kernel + identity)); \
-	printf 'System payload %s bytes (kernel %s, identity %s)\nSite %s bytes\nEFI loader %s bytes\n' \
-		"$$payload" "$$kernel" "$$identity" "$$site" "$$loader"; \
-	if [ "$$payload" -ge 18000 ]; then \
-		printf '%s\n' 'System payload must be strictly below 18,000 bytes' >&2; \
-		exit 1; \
-	fi
+size-check: tools/mkdisk.py $(BUILD)/KERNEL.ELF $(BUILD)/BOOTAA64.EFI $(SITE) $(IDENTITY)
+	$(PYTHON) $< --size-check $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL.ELF "$(SITE)" "$(IDENTITY)"
 
 $(BUILD)/test_loader: test/test_loader.c src/uefi/loader.c include/efi.h include/boot_info.h | $(BUILD)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinclude $< -o $@

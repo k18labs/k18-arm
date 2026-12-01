@@ -1,8 +1,10 @@
+import hashlib
 import os
 from pathlib import Path
 import re
 import struct
 import subprocess
+import tempfile
 import unittest
 
 
@@ -54,6 +56,31 @@ class EfiImageTests(unittest.TestCase):
                     ["mtype", "-i", BUILD / "k18-arm.img", fat_path],
                 )
                 self.assertEqual(data, source.read_bytes())
+
+    def test_direct_image_target_preserves_image_on_payload_rejection(self):
+        with tempfile.TemporaryDirectory(prefix="k18-image-budget-") as temporary:
+            build = Path(temporary)
+            kernel = build / "KERNEL.ELF"
+            image = build / "k18-arm.img"
+            identity = build / "budget-identity.bin"
+            make = ["make", "--no-print-directory", f"BUILD={build}", f"IDENTITY={identity}"]
+            subprocess.run([*make, kernel], check=True, capture_output=True)
+            identity.write_bytes(b"i" * (17999 - kernel.stat().st_size))
+
+            result = subprocess.run([*make, image], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(
+                subprocess.check_output(["mtype", "-i", image, "::/IDENTITY.BIN"]),
+                identity.read_bytes(),
+            )
+            previous = hashlib.sha256(image.read_bytes()).digest()
+
+            with identity.open("ab") as stream:
+                stream.write(b"x")
+            result = subprocess.run([*make, image], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("System payload must be strictly below 18,000 bytes", result.stderr)
+            self.assertEqual(hashlib.sha256(image.read_bytes()).digest(), previous)
 
     def test_loader_elf_and_stale_map_fixtures(self):
         subprocess.run([BUILD / "test_loader", BUILD / "KERNEL.ELF"], check=True)

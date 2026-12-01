@@ -17,7 +17,7 @@ static void test_elf(void)
     struct elf_program programs[] = {
         {.type = 1, .flags = 5, .filesz = 0x180, .memsz = 0x180, .align = 0x1000},
         {.type = 1, .flags = 6, .offset = 0x200, .vaddr = 0x1200,
-         .filesz = 0x100, .memsz = 0x108, .align = 0x1000},
+         .filesz = 0x100, .memsz = 0x114, .align = 0x1000},
         {.type = 2, .flags = 6, .offset = 0x200, .vaddr = 0x1200,
          .filesz = 4 * sizeof(struct elf_dynamic),
          .memsz = 4 * sizeof(struct elf_dynamic), .align = 8},
@@ -41,7 +41,8 @@ static void test_elf(void)
     memset(destination, 0xcc, sizeof(destination));
     elf_copy(source, &layout, destination);
     assert(destination[0x100] == 0x5a);
-    assert(destination[0x1100] == 0);
+    /* The relocation fills 0x1300 through 0x1307. The rest of BSS stays zero. */
+    assert(destination[0x1308] == 0);
     memcpy(&relocated, destination + 0x1300, sizeof(relocated));
     assert(relocated == (uintptr_t)destination + 0x100);
 
@@ -57,14 +58,14 @@ static void test_elf(void)
         {24, 0x1200},                       /* Entry in writable data. */
         {64 + 56 + 8, UINT64_MAX},           /* Segment file offset overflow. */
         {64 + 56 + 40, UINT64_MAX},          /* Segment memory end overflow. */
-        {64 + 56 + 32, 0x109},              /* Segment file size exceeds memory size. */
+        {64 + 56 + 32, 0x115},              /* Segment file size exceeds memory size. */
         {64 + 56 + 16, 0x200},              /* Segment permissions share a page. */
         {64 + 112 + 8, 0x210},              /* Dynamic data outside its mapped file offset. */
         {0x208, 0x12f8},                    /* Relocation table crosses file-backed memory. */
         {0x218, 25},                        /* Partial relocation record. */
         {0x230, 1},                         /* Dependency in place of DT_NULL. */
-        {0x260, 0x1308},                    /* Relocation begins at segment end. */
-        {0x260, 0x1304},                    /* Partial relocation write outside load range. */
+        {0x260, 0x1318},                    /* Relocation begins past the segment end. */
+        {0x260, 0x1310},                    /* Partial relocation write outside load range. */
         {0x260, 0x100},                     /* Relocation targets executable bytes. */
         {0x268, 257},                       /* Unsupported relocation type. */
         {0x268, (1ULL << 32) | 1027},       /* Relative relocation names a symbol. */

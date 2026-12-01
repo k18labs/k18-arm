@@ -53,4 +53,4 @@ The QEMU net smoke passed only after negotiating `VIRTIO_NET_F_MRG_RXBUF` when a
 
 ## Commit
 
-To be filled after committing Task 3.
+Implementation commit: `3dace6f` (`feat(arm): add virtio-mmio network frame I/O`).

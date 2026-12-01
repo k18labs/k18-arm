@@ -1,0 +1,58 @@
+# K18 ARM64 Design
+
+## Goal
+
+Build a separate AArch64 edition of K18 that boots as a bare-metal UEFI system and
+serves the same static sites as the x86-64 edition. Keep the project in its own Git
+repository at `k18-arm/`.
+
+## Target
+
+- 64-bit AArch64 systems booting through UEFI from `EFI/BOOT/BOOTAA64.EFI`.
+- QEMU `virt` with the `virtio-net` MMIO transport as the reproducible reference machine.
+- Firmware loads a small AArch64 EFI loader. The loader gathers the UEFI memory map and
+  device tree, exits boot services, and transfers control to a freestanding kernel.
+- The kernel owns memory protection, timers, entropy, virtio queues, and network protocol
+  handling after the handoff. No firmware networking stack is used.
+- The initial supported CPU feature set requires AArch64 AES and polynomial-multiply
+  crypto instructions plus the RNDR instruction. The boot path must detect missing
+  features and stop before serving TLS.
+
+## Behavior to preserve
+
+- Build a bootable image from a certificate, static site, and optional fixed IP settings.
+- DHCP/ARP and IPv4/TCP support, bounded connection memory, retransmission, and streaming
+  responses; retain IPv6 when the image is built with an IPv6 address.
+- TLS 1.3 server behavior and algorithms matching K18: X25519, ECDSA P-256,
+  SHA-256/HMAC/HKDF, AES-128-GCM, and a seeded/reseeded DRBG.
+- Static HTTP GET and HEAD, port 80 redirect or configured page, content negotiation,
+  compression, and ETags.
+- Preserve the current security properties: constant-time secret operations, fail-closed
+  randomness, no writable executable memory, and bounded parsing of untrusted packets.
+- Keep the system payload below 18,000 bytes, excluding the site and EFI loader. If the
+  full behavior cannot fit, record the measured size and the exact blocking components;
+  do not remove behavior silently to satisfy the limit.
+
+## Implementation shape
+
+- Use AArch64 assembly for the entry and hot crypto/network routines, and freestanding C
+  for UEFI handoff, MMIO discovery, and code where it is smaller and easier to audit.
+- Keep reusable protocol requirements and vector inputs from K18, but do not include or
+  translate x86-only boot, PCI port-I/O, APIC, PIT, RDTSC, AES-NI, PCLMUL, or RDRAND code.
+- Start with one CPU and the QEMU virtio-net MMIO device. Add SMP only after the single-
+  CPU memory, queue, and timer ownership rules are verified; the finished edition must
+  support the same multicore workload as K18.
+- Build the EFI loader and kernel with Clang/LLD targeting AArch64. Keep all tools and
+  generated outputs reproducible from a clean checkout.
+
+## Verification
+
+- Host-side tests cover checksums, crypto vectors, and protocol parsing at malformed and
+  boundary lengths.
+- A clean build emits the AArch64 EFI path and a bootable disk image, with a reproducible
+  system payload below the size limit.
+- QEMU UEFI boot tests verify memory handoff and W^X before checking virtio-net, DHCP,
+  HTTP, and a verified TLS 1.3 client request. Test the final image with hostile protocol
+  inputs and the same crypto/TLS vector suites used for K18.
+- Documentation states required CPU features, image layout, QEMU invocation, deployment
+  steps, and known hardware limits.

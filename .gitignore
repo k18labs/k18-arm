@@ -1,0 +1,7 @@
+.superpowers/
+/build/
+/build-*/
+/out/
+/cert/
+__pycache__/
+*.py[cod]

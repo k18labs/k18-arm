@@ -41,7 +41,7 @@ void net_ipv4_input(const uint8_t *eth,const uint8_t *ip,size_t len) {
         uint16_t check=net_be16(payload+6);
         if(check&&net_l4_checksum(src,dst,IP_UDP,payload,ulen)!=0)return;
         if(net_be16(payload)==67&&net_be16(payload+2)==68)
-            (void)net_dhcp_input(src,dst,payload,ulen);
+            (void)net_dhcp_input(src,dst,eth+6,payload,ulen);
     } else if(ip[9]==IP_TCP) {
         if(plen<20||net_l4_checksum(src,dst,IP_TCP,payload,plen)!=0)return;
         net_tcp_input(eth,ip,total);

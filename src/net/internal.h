@@ -10,6 +10,7 @@ enum { ETH_LEN=14, ETH_ARP=0x0806, ETH_IP=0x0800, IP_LEN=20,
        IP_UDP=17, IP_TCP=6, ARP_LEN=28, DHCP_DISCOVER=1,
        DHCP_OFFER=2, DHCP_REQUEST=3, DHCP_ACK=5, DHCP_NAK=6,
        DHCP_INIT=0, DHCP_SELECTING=1, DHCP_REQUESTING=2, DHCP_BOUND=3,
+       DHCP_RENEWING=4, DHCP_REBINDING=5,
        TCP_CLOSED=0,TCP_SYN_RCVD=1,TCP_ESTABLISHED=2,TCP_FIN_WAIT=3,
        TCP_FIN=1,TCP_SYN=2,TCP_RST=4,TCP_PSH=8,TCP_ACK=16,
        FRAME_MAX=1518, RETRY_MAX=5 };
@@ -31,7 +32,7 @@ struct net_context {
     uint32_t xid,initial_sequence,address,mask,gateway,server_id;
     uint32_t lease_seconds;
     uint8_t dhcp_state,have_server_mac;
-    uint64_t dhcp_deadline,lease_expiry;
+    uint64_t dhcp_deadline,lease_t1,lease_t2,lease_expiry;
     uint8_t dhcp_retries;
     struct net_conn conn[NET_TCP_SLOTS];
 };
@@ -53,7 +54,7 @@ bool net_emit(const uint8_t *bytes,size_t len);
 uint64_t net_now(void);
 bool net_has_address(void);
 void net_poll_identification(uint16_t *id);
-bool net_dhcp_input(uint32_t src,uint32_t dst,const uint8_t *udp,size_t len);
+bool net_dhcp_input(uint32_t src,uint32_t dst,const uint8_t *eth_src,const uint8_t *udp,size_t len);
 void net_dhcp_start(void);
 void net_dhcp_poll(void);
 bool net_arp_input(const uint8_t *frame,size_t len);

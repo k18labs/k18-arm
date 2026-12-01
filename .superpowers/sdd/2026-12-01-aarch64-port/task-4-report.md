@@ -3,7 +3,7 @@
 ## Implemented
 
 - Added `net_input` Ethernet filtering and dispatch, ARP replies for the active DHCP lease, IPv4 v4/no-options validation, header checksum validation, and fragment rejection.
-- Added bounded DHCP Discover/Offer/Request/ACK/NAK parsing, duplicate-option and bounds checks, lease tracking, renewal, exponential retries, and source-address rules for selecting versus renewing.
+- Added bounded DHCP Discover/Offer/Request/ACK/NAK parsing, duplicate-option and bounds checks, lease tracking, T1 unicast renewal, T2 broadcast rebinding, bounded retries, and expiry.
 - Added four fixed TCP slots, strict IPv4 pseudo-header checksum validation, SYN/SYN-ACK/ACK establishment, exact sequence/ACK/window checks, bounded receive queues, one-segment-at-a-time writes, retransmission with backoff, and idle expiry.
 - Added freestanding byte helpers for the AArch64 objects; no packet-derived allocation is used.
 - Added an explicit `K18_TEST_NET` QEMU kernel and loader. That test-only kernel uses fixed XID/ISN values, calls the real virtio and network interfaces, runs `net_poll`, and reports DHCP and TCP progress. The test-only loader accepts the larger protocol smoke ELF; the production loader limit remains unchanged.
@@ -69,3 +69,24 @@ make size-check
 The production boot kernel and Task 3 network test kernel pass at 15,311 and 17,999 bytes. The Task 4 protocol test kernel is 23,176 bytes; plus the 23-byte identity, its measured system payload is 23,199 bytes. `size-check` fails as intended with `System payload must be strictly below 18,000 bytes`, an overage of 5,199 bytes. The release gate was not relaxed.
 
 `git diff --check` reported no whitespace errors.
+
+## DHCP server-validation and renewal fix
+
+- DHCP input now receives the Ethernet source MAC. An OFFER is accepted only from a direct on-link server whose IPv4 source equals option 54; relay replies (`giaddr != 0`) are explicitly unsupported and ignored. The accepted server MAC is retained for renewals.
+- ACK and NAK messages are checked for a valid direct server identity before lease fields are changed. During SELECTING/REQUESTING and T1 RENEWING, the server identifier must match the selected server. During T2 REBINDING, another direct on-link server may answer, as DHCP rebinding permits; that response must still have a matching source IP/server identifier and on-link subnet.
+- T1 sends DHCPREQUEST with `ciaddr`, the lease IP as source, and unicast Ethernet/IP destinations to the learned server. T2 sends DHCPREQUEST with `ciaddr`, broadcast flag, and Ethernet/IP broadcast destinations. Neither renewal includes option 50 or 54. Server-provided options 58/59 are honored only when `0 < T1 < T2 < lease`; otherwise ACK is ignored without changing the current lease. Defaults are half lease and seven-eighths lease.
+- Added host coverage for rogue ACK/NAK rejection, selected-server ACK/NAK, renewal ACK, T1 unicast L2/L3 framing, T2 broadcast framing and options, and acceptance of a direct-server ACK while rebinding.
+
+Commands and results:
+
+```sh
+make clean all test net-objects qemu-check
+# exit 0; host tests and existing QEMU boot/virtio echo/DHCP+TCP checks passed
+clang -DK18_NET_HOST_TEST -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g -Iinclude -Isrc/net test/test_net.c src/net/arp.c src/net/checksum.c src/net/dhcp.c src/net/ethernet.c src/net/ipv4.c src/net/memory.c src/net/tcp.c -o build/test_net_asan && build/test_net_asan
+# Ethernet, DHCP, IPv4, TCP, checksum tests passed
+make size-check
+# expected exit 2: production 15,311 bytes; Task3 network image 17,999 bytes;
+# separate Task4 test kernel 23,912 + 23-byte identity = 23,935 bytes (5,935 over cap)
+```
+
+The QEMU network harness currently advertises a 60-second lease and its protocol kernel halts after TCP success, while the smoke deadline is shorter than T1. QEMU T1/T2 renewal therefore remains unverified. DHCP relay and off-link DHCP servers are unsupported by design; a router or neighbor-resolution path is not implemented for renewal unicast.

@@ -97,8 +97,48 @@ static void test_dhcp_offer_request_ack(void) {
     assert(address==ip4(192,0,2,55)&&mask==ip4(255,255,255,0)&&gateway==ip4(192,0,2,1));
     now_ms=30000;net_poll();assert(sent_len>42);
     bootp=sent+42;assert(bootp[12]==192&&bootp[13]==0&&bootp[14]==2&&bootp[15]==55); /* lease renewal */
+    assert(!memcmp(sent,peer_mac,6)); /* T1 is unicast to the DHCP server MAC */
+    assert(sent[30]==192&&sent[31]==0&&sent[32]==2&&sent[33]==1); /* IPv4 destination */
     assert(sent[26]==192&&sent[27]==0&&sent[28]==2&&sent[29]==55);
     assert(dhcp_option(sent,sent_len,53,opt,sizeof(opt),&optlen)&&opt[0]==3);
+    assert(!dhcp_option(sent,sent_len,50,opt,sizeof(opt),&optlen));
+    assert(!dhcp_option(sent,sent_len,54,opt,sizeof(opt),&optlen));
+}
+static void set_dhcp_reply_server(uint8_t *f,uint32_t ip,const uint8_t mac[6]) {
+    memcpy(f+6,mac,6);f[26]=(uint8_t)(ip>>24);f[27]=(uint8_t)(ip>>16);f[28]=(uint8_t)(ip>>8);f[29]=(uint8_t)ip;
+    uint8_t *b=f+42;size_t i=240;
+    while(i<300&&b[i]!=255) { uint8_t code=b[i++];if(!code)continue;uint8_t n=b[i++];
+        if(code==54&&n==4){b[i]=(uint8_t)(ip>>24);b[i+1]=(uint8_t)(ip>>16);b[i+2]=(uint8_t)(ip>>8);b[i+3]=(uint8_t)ip;return;}i+=n; }
+    assert(!"missing DHCP server identifier");
+}
+static void test_dhcp_server_validation_and_timers(void) {
+    uint8_t f[400],other_mac[6]={0x02,1,2,3,4,5};uint32_t address=0;
+    reset();size_t n=dhcp_reply(f,DHCP_OFFER);net_input(f,n);
+    n=dhcp_reply(f,DHCP_ACK);set_dhcp_reply_server(f,ip4(192,0,2,9),other_mac);net_input(f,n);
+    assert(!net_address(&address,NULL,NULL)); /* rogue ACK cannot bind */
+    n=dhcp_reply(f,DHCP_ACK);net_input(f,n);assert(net_address(&address,NULL,NULL));
+    now_ms=30000;sent_len=0;net_poll();assert(!memcmp(sent,peer_mac,6));
+    n=dhcp_reply(f,6);set_dhcp_reply_server(f,ip4(192,0,2,9),other_mac);net_input(f,n);
+    assert(net_address(&address,NULL,NULL)&&address==ip4(192,0,2,55)); /* rogue NAK cannot clear a renewing lease */
+    n=dhcp_reply(f,DHCP_ACK);set_dhcp_reply_server(f,ip4(192,0,2,9),other_mac);f[58]=192;f[59]=0;f[60]=2;f[61]=77;net_input(f,n);
+    assert(net_address(&address,NULL,NULL)&&address==ip4(192,0,2,55)); /* rogue ACK cannot replace the lease */
+    n=dhcp_reply(f,DHCP_ACK);sent_len=0;net_input(f,n);assert(net_address(&address,NULL,NULL)); /* selected-server renewal ACK */
+    now_ms=60000;sent_len=0;net_poll();assert(sent_len>42); /* next T1 after renewed lease */
+    assert(!memcmp(sent,peer_mac,6));
+
+    reset();n=dhcp_reply(f,DHCP_OFFER);net_input(f,n);n=dhcp_reply(f,DHCP_ACK);net_input(f,n);
+    now_ms=30000;net_poll();
+    n=dhcp_reply(f,6);sent_len=0;net_input(f,n);assert(sent_len>42);assert(!net_address(&address,NULL,NULL)); /* selected-server NAK accepted */
+
+    reset();n=dhcp_reply(f,DHCP_OFFER);net_input(f,n);n=dhcp_reply(f,DHCP_ACK);net_input(f,n);
+    now_ms=52000;sent_len=0;net_poll();assert(sent_len>42);
+    for(unsigned i=0;i<6;i++)assert(sent[i]==255); /* T2 rebinding L2 broadcast */
+    assert(sent[30]==255&&sent[31]==255&&sent[32]==255&&sent[33]==255); /* T2 IPv4 broadcast */
+    const uint8_t *bootp=sent+42;assert(bootp[12]==192&&bootp[15]==55&&bootp[10]==0x80&&bootp[11]==0);
+    uint8_t opt[4];size_t optlen=0;
+    assert(!dhcp_option(sent,sent_len,50,opt,sizeof(opt),&optlen));
+    assert(!dhcp_option(sent,sent_len,54,opt,sizeof(opt),&optlen));
+    n=dhcp_reply(f,DHCP_ACK);net_input(f,n);assert(net_address(&address,NULL,NULL)); /* rebinding ACK */
 }
 static size_t tcp_packet(uint8_t *f,uint32_t seq,uint32_t ack,uint8_t flags,const uint8_t *data,size_t n) {
     uint8_t t[64]={0};t[0]=0x30;t[1]=0x39;t[2]=0;t[3]=80;
@@ -155,7 +195,7 @@ static void test_tcp_pool_is_bounded(void) {
     now_ms=61000;net_poll();assert(net_connection_count()==0);
 }
 int main(void) {
-    test_checksum_vectors();test_arp_request_reply();test_dhcp_offer_request_ack();
+    test_checksum_vectors();test_arp_request_reply();test_dhcp_offer_request_ack();test_dhcp_server_validation_and_timers();
     test_tcp_handshake_data_write_and_retransmit();test_ipv4_bad_checksum_fragment_and_truncation();test_tcp_pool_is_bounded();
     puts("Ethernet, DHCP, IPv4, TCP, checksum tests passed");return 0;
 }

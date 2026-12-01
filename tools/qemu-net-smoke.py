@@ -7,6 +7,7 @@ from pathlib import Path
 import selectors
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,12 @@ READY = b"K18 ARM virtio ready\r\n"
 ECHOED = b"K18 ARM virtio echo queued\r\n"
 MARKER = b"K18ARM-TEST-FRAME"
 GUEST_MAC = bytes.fromhex("525400123456")
+SERVER_MAC = bytes.fromhex("020000000001")
+HOST_MAC = bytes.fromhex("020000000099")
+SERVER_IP = 0xC0000201
+GUEST_IP = 0xC0000237
+HOST_IP = 0xC0000263
+CLIENT_PORT = 12345
 
 
 def free_udp_port():
@@ -28,6 +35,110 @@ def test_frame(destination):
     source = bytes((0x02, 0x18, 0, 0, 0, 1))
     packet = destination + source + bytes((0x88, 0xb5)) + MARKER
     return packet + bytes(max(0, 60 - len(packet)))
+
+
+def checksum(data):
+    if len(data) & 1:
+        data += b"\0"
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xffff) + (total >> 16)
+    return (~total) & 0xffff
+
+
+def ethernet(dst, src, ethertype, payload):
+    return dst + src + struct.pack("!H", ethertype) + payload
+
+
+def ipv4(src, dst, protocol, payload, ident=1):
+    header = bytearray(struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), ident,
+                                   0, 64, protocol, 0, src.to_bytes(4, "big"), dst.to_bytes(4, "big")))
+    struct.pack_into("!H", header, 10, checksum(bytes(header)))
+    return bytes(header) + payload
+
+
+def udp_frame(dst_mac, src_mac, src_ip, dst_ip, src_port, dst_port, payload):
+    length = 8 + len(payload)
+    datagram = struct.pack("!HHHH", src_port, dst_port, length, 0) + payload
+    return ethernet(dst_mac, src_mac, 0x0800, ipv4(src_ip, dst_ip, 17, datagram))
+
+
+def tcp_checksum(src, dst, segment):
+    pseudo = src.to_bytes(4, "big") + dst.to_bytes(4, "big") + b"\0\x06" + struct.pack("!H", len(segment))
+    return checksum(pseudo + segment)
+
+
+def tcp_frame(dst_mac, src_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, flags,
+              payload=b"", options=b""):
+    options += b"\0" * ((-len(options)) % 4)
+    offset = (20 + len(options)) // 4
+    header = bytearray(struct.pack("!HHII BBHHH", src_port, dst_port, seq, ack,
+                                   offset << 4, flags, 4096, 0, 0) + options)
+    segment = header + payload
+    struct.pack_into("!H", segment, 16, tcp_checksum(src_ip, dst_ip, bytes(segment)))
+    return ethernet(dst_mac, src_mac, 0x0800, ipv4(src_ip, dst_ip, 6, bytes(segment)))
+
+
+def bootp_message(kind, xid, mac):
+    packet = bytearray(240)
+    packet[0:3] = b"\x02\x01\x06"
+    struct.pack_into("!I", packet, 4, xid)
+    packet[16:20] = GUEST_IP.to_bytes(4, "big")
+    packet[28:34] = mac
+    packet[236:240] = b"\x63\x82\x53\x63"
+    options = bytes((53, 1, kind, 54, 4)) + SERVER_IP.to_bytes(4, "big")
+    options += bytes((1, 4, 255, 255, 255, 0, 3, 4)) + SERVER_IP.to_bytes(4, "big")
+    options += bytes((51, 4, 0, 0, 0, 60, 255))
+    return bytes(packet) + options
+
+
+def dhcp_type(frame):
+    if len(frame) < 14 + 20 + 8 + 240 or frame[12:14] != b"\x08\0":
+        return None
+    ip = frame[14:]
+    ihl = (ip[0] & 15) * 4
+    if ip[9] != 17 or len(ip) < ihl + 8:
+        return None
+    udp = ip[ihl:]
+    if struct.unpack_from("!HH", udp) != (68, 67) or udp[8 + 236:8 + 240] != b"\x63\x82\x53\x63":
+        return None
+    bootp = udp[8:]
+    if bootp[28:34] != GUEST_MAC:
+        return None
+    xid = struct.unpack_from("!I", bootp, 4)[0]
+    i = 240
+    while i < len(bootp):
+        code = bootp[i]
+        i += 1
+        if code == 255:
+            break
+        if code == 0:
+            continue
+        if i >= len(bootp):
+            return None
+        length = bootp[i]
+        i += 1
+        if length > len(bootp) - i:
+            return None
+        if code == 53 and length == 1:
+            return xid, bootp[i]
+        i += length
+    return None
+
+
+def tcp_fields(frame):
+    if len(frame) < 54 or frame[12:14] != b"\x08\0":
+        return None
+    ip = frame[14:]
+    ihl = (ip[0] & 15) * 4
+    if ip[9] != 6 or len(ip) < ihl + 20:
+        return None
+    tcp = ip[ihl:]
+    sport, dport, seq, ack = struct.unpack_from("!HHII", tcp)
+    hlen = (tcp[12] >> 4) * 4
+    if hlen < 20 or hlen > len(tcp):
+        return None
+    return sport, dport, seq, ack, tcp[13], tcp[hlen:]
 
 
 def run(image, qemu, firmware, variables, timeout, cpu):
@@ -108,6 +219,122 @@ def run(image, qemu, firmware, variables, timeout, cpu):
                             process.kill()
 
 
+def run_protocol(image, qemu, firmware, variables, timeout, cpu):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as endpoint:
+        endpoint.bind(("127.0.0.1", 0))
+        host_port = endpoint.getsockname()[1]
+        guest_port = free_udp_port()
+        endpoint.setblocking(False)
+        with tempfile.TemporaryDirectory(prefix="k18-arm-protocol-") as directory:
+            writable_vars = Path(directory) / "vars.fd"
+            shutil.copyfile(variables, writable_vars)
+            command = [
+                qemu, "-machine", "virt,acpi=off", "-cpu", cpu, "-m", "256M",
+                "-nodefaults", "-display", "none", "-serial", "stdio", "-monitor", "none",
+                "-global", "virtio-mmio.force-legacy=off",
+                "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={firmware}",
+                "-drive", f"if=pflash,format=raw,unit=1,file={writable_vars}",
+                "-drive", f"if=none,format=raw,id=disk,file={image},snapshot=on",
+                "-device", "virtio-blk-device,drive=disk",
+                "-netdev", f"socket,id=net0,udp=127.0.0.1:{host_port},localaddr=127.0.0.1:{guest_port}",
+                "-device", "virtio-net-device,netdev=net0,mac=52:54:00:12:34:56",
+            ]
+            with subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            ) as process, selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ, "serial")
+                selector.register(endpoint, selectors.EVENT_READ, "ethernet")
+                deadline = time.monotonic() + timeout
+                output = bytearray()
+                xid = None
+                offered = False
+                acknowledged = False
+                syn_sent = False
+                synack_seen = False
+                tcp_acked = False
+                get = b"GET / HTTP/1.0\r\n\r\n"
+                client_seq = 1000
+                server_seq = 0
+                ack_sent = False
+                try:
+                    while time.monotonic() < deadline:
+                        if process.poll() is not None:
+                            raise RuntimeError(f"QEMU exited before DHCP/TCP check (status {process.returncode})")
+                        for key, _ in selector.select(min(0.1, max(0.0, deadline - time.monotonic()))):
+                            if key.data == "serial":
+                                chunk = os.read(process.stdout.fileno(), 4096)
+                                if not chunk:
+                                    raise RuntimeError("QEMU serial output ended before DHCP/TCP check")
+                                output.extend(chunk)
+                                sys.stdout.buffer.write(chunk)
+                                sys.stdout.buffer.flush()
+                            else:
+                                packet, _ = endpoint.recvfrom(2048)
+                                dhcp = dhcp_type(packet)
+                                if dhcp:
+                                    xid, kind = dhcp
+                                    if kind == 1:
+                                        reply = bootp_message(2, xid, GUEST_MAC)
+                                        endpoint.sendto(udp_frame(b"\xff" * 6, SERVER_MAC, SERVER_IP,
+                                                                  0xffffffff, 67, 68, reply),
+                                                        ("127.0.0.1", guest_port))
+                                        offered = True
+                                    elif kind == 3 and offered:
+                                        reply = bootp_message(5, xid, GUEST_MAC)
+                                        endpoint.sendto(udp_frame(b"\xff" * 6, SERVER_MAC, SERVER_IP,
+                                                                  0xffffffff, 67, 68, reply),
+                                                        ("127.0.0.1", guest_port))
+                                        acknowledged = True
+                                    continue
+                                fields = tcp_fields(packet)
+                                if not fields:
+                                    continue
+                                sport, dport, seq, ack, flags, payload = fields
+                                if sport == 80 and dport == CLIENT_PORT and flags & 0x12 == 0x12:
+                                    if ack != client_seq + 1:
+                                        continue
+                                    server_seq = seq
+                                    synack_seen = True
+                                    if not ack_sent:
+                                        endpoint.sendto(tcp_frame(GUEST_MAC, HOST_MAC, HOST_IP, GUEST_IP,
+                                                                  CLIENT_PORT, 80, client_seq + 1,
+                                                                  server_seq + 1, 0x10),
+                                                        ("127.0.0.1", guest_port))
+                                        endpoint.sendto(tcp_frame(GUEST_MAC, HOST_MAC, HOST_IP, GUEST_IP,
+                                                                  CLIENT_PORT, 80, client_seq + 1,
+                                                                  server_seq + 1, 0x18, get),
+                                                        ("127.0.0.1", guest_port))
+                                        ack_sent = True
+                                elif sport == 80 and dport == CLIENT_PORT and flags & 0x10:
+                                    if ack == client_seq + 1 + len(get):
+                                        tcp_acked = True
+                        if b"K18 ARM DHCP bound\r\n" in output and not syn_sent:
+                            options = b"\x02\x04\x05\xb4"
+                            endpoint.sendto(tcp_frame(GUEST_MAC, HOST_MAC, HOST_IP, GUEST_IP,
+                                                      CLIENT_PORT, 80, client_seq, 0, 0x02, options=options),
+                                            ("127.0.0.1", guest_port))
+                            syn_sent = True
+                        if (b"K18 ARM TCP connected\r\n" in output and tcp_acked and
+                                synack_seen and acknowledged):
+                            return
+                    dhcp_bound = b"K18 ARM DHCP bound\r\n" in output
+                    tcp_connected = b"K18 ARM TCP connected\r\n" in output
+                    raise RuntimeError(
+                        "DHCP/TCP timeout "
+                        f"(offer={offered}, ack={acknowledged}, dhcp_bound={dhcp_bound}, "
+                        f"syn={syn_sent}, synack={synack_seen}, tcp_ack={tcp_acked}, "
+                        f"connected={tcp_connected})"
+                    )
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
@@ -120,9 +347,11 @@ def main():
     ))
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--cpu", default="cortex-a72")
+    parser.add_argument("--protocol", action="store_true", help="serve DHCP and complete a TCP/80 exchange")
     args = parser.parse_args()
     try:
-        run(args.image, args.qemu, args.firmware, args.variables, args.timeout, args.cpu)
+        runner = run_protocol if args.protocol else run
+        runner(args.image, args.qemu, args.firmware, args.variables, args.timeout, args.cpu)
     except (OSError, RuntimeError) as error:
         parser.exit(1, f"{error}\n")
 

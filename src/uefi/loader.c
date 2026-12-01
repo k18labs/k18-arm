@@ -5,7 +5,12 @@
 
 enum {
     PAGE_SIZE = 4096,
+#ifdef K18_TEST_NET
+    /* Test-only loader for the over-budget protocol smoke kernel. */
+    KERNEL_FILE_LIMIT = 65536,
+#else
     KERNEL_FILE_LIMIT = 17999,
+#endif
     KERNEL_MAPPING_LIMIT = 64 * 1024 * 1024,
     FDT_SIZE_LIMIT = 16 * 1024 * 1024,
     MAX_ELF_PROGRAMS = 32,

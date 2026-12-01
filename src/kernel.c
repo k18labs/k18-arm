@@ -6,6 +6,10 @@
 #ifdef K18_TEST_VIRTIO
 #include "virtio.h"
 #endif
+#ifdef K18_TEST_NET
+#include "virtio.h"
+#include "net.h"
+#endif
 
 static uint64_t uart_base;
 enum { UART_FLAGS=0x18, UART_TX_FULL=1<<5 };
@@ -30,7 +34,7 @@ void vectors_install(void) {
 }
 
 void k18_exception_handler(uint64_t esr,uint64_t elr,uint64_t far) {
-#ifdef K18_TEST_VIRTIO
+#if defined(K18_TEST_VIRTIO)||defined(K18_TEST_NET)
     (void)esr;(void)elr;(void)far;
     halt();
 #else
@@ -43,6 +47,36 @@ void k18_exception_handler(uint64_t esr,uint64_t elr,uint64_t far) {
     halt();
 #endif
 }
+
+#ifdef K18_TEST_NET
+static void network_protocol_smoke(const struct platform *platform) {
+    bool ready=false;
+    for(size_t i=0;i<platform->device_count;i++)
+        if(virtio_net_init(&platform->devices[i])){ready=true;break;}
+    uint8_t mac[6];
+    if(!ready||!virtio_net_mac(mac)||!net_init(mac,0x12345678,0x10203040)) {
+        puts("K18 ARM network init failed\r\n");halt();
+    }
+    puts("K18 ARM network ready\r\n");
+    bool announced=false;uint64_t end=timer_now()+timer_ticks_from_ms(30000);
+    while((int64_t)(timer_now()-end)<0) {
+        net_poll();uint32_t address;
+        if(!announced&&net_address(&address,NULL,NULL)) {
+            puts("K18 ARM DHCP bound\r\n");announced=true;
+        }
+        for(unsigned slot=0;slot<NET_TCP_SLOTS;slot++) {
+            uint8_t request[32];size_t n=net_tcp_read(slot,request,sizeof(request));
+            static const uint8_t get[]="GET / HTTP/1.0\r\n\r\n";
+            if(n==sizeof(get)-1) {
+                bool match=true;for(size_t i=0;i<n;i++)if(request[i]!=get[i])match=false;
+                if(match){puts("K18 ARM TCP connected\r\n");halt();}
+            }
+        }
+        __asm__ volatile("yield");
+    }
+    puts("K18 ARM network timeout\r\n");halt();
+}
+#endif
 
 #ifdef K18_TEST_VIRTIO
 static bool test_frame(const struct frame *frame) {
@@ -99,7 +133,9 @@ void kernel_main(const struct boot_info *info) {
     }
     if(!mmu_verify(info,&p)) { puts("K18 ARM W^X verification failed\r\n");halt(); }
     puts("K18 ARM W^X map verified\r\n");
-#ifdef K18_TEST_VIRTIO
+#ifdef K18_TEST_NET
+    network_protocol_smoke(&p);
+#elif defined(K18_TEST_VIRTIO)
     virtio_frame_smoke(&p);
 #else
 #ifdef K18_TEST_TERMINAL_FAULT

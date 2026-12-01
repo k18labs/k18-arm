@@ -8,6 +8,8 @@ PYTHON ?= python3
 BUILD ?= build
 SITE ?= $(BUILD)/SITE.BIN
 IDENTITY ?= $(BUILD)/IDENTITY.BIN
+NET_SRC := src/net/arp.c src/net/checksum.c src/net/dhcp.c src/net/ethernet.c src/net/ipv4.c src/net/memory.c src/net/tcp.c
+NET_OBJ := $(patsubst src/net/%.c,$(BUILD)/net-%.o,$(NET_SRC))
 
 COMMON_CFLAGS := -Oz -std=c11 -Wall -Wextra -Werror -ffreestanding \
 	-fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
@@ -15,7 +17,7 @@ COMMON_CFLAGS := -Oz -std=c11 -Wall -Wextra -Werror -ffreestanding \
 EFI_CFLAGS := --target=aarch64-unknown-windows $(COMMON_CFLAGS)
 KERNEL_CFLAGS := --target=aarch64-unknown-none-elf $(COMMON_CFLAGS) -fpie -fvisibility=hidden -flto
 
-.PHONY: all clean test qemu-check fault-check net-check size-check FORCE
+.PHONY: all clean test qemu-check fault-check net-check net-protocol-check net-objects size-check FORCE
 
 all: $(BUILD)/k18-arm.img
 
@@ -26,6 +28,12 @@ $(BUILD)/loader.obj: src/uefi/loader.c include/efi.h include/boot_info.h | $(BUI
 	$(CLANG) $(EFI_CFLAGS) -c $< -o $@
 
 $(BUILD)/BOOTAA64.EFI: $(BUILD)/loader.obj
+	$(LLD_LINK) /machine:arm64 /subsystem:efi_application /entry:efi_main /nodefaultlib /timestamp:0 /out:$@ $<
+
+$(BUILD)/loader-nettest.obj: src/uefi/loader.c include/efi.h include/boot_info.h | $(BUILD)
+	$(CLANG) $(EFI_CFLAGS) -DK18_TEST_NET -c $< -o $@
+
+$(BUILD)/BOOTAA64-NETTEST.EFI: $(BUILD)/loader-nettest.obj
 	$(LLD_LINK) /machine:arm64 /subsystem:efi_application /entry:efi_main /nodefaultlib /timestamp:0 /out:$@ $<
 
 $(BUILD)/entry.o: src/arm64/entry.S | $(BUILD)
@@ -55,6 +63,11 @@ $(BUILD)/virtio_mmio.o: src/virtio_mmio.c include/virtio.h include/dma.h include
 $(BUILD)/dma.o: src/dma.c include/dma.h include/platform.h | $(BUILD)
 	$(CLANG) $(KERNEL_CFLAGS) -c $< -o $@
 
+$(BUILD)/net-%.o: src/net/%.c src/net/internal.h include/net.h include/frame.h include/virtio.h include/platform.h | $(BUILD)
+	$(CLANG) $(KERNEL_CFLAGS) -Isrc/net -c $< -o $@
+
+net-objects: $(NET_OBJ)
+
 $(BUILD)/KERNEL.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/kernel.o $(BUILD)/fdt.o $(BUILD)/memory.o $(BUILD)/mmu.o $(BUILD)/timer.o $(BUILD)/virtio_mmio.o $(BUILD)/dma.o
 	$(LD_LLD) -pie --no-undefined --build-id=none -z max-page-size=1 -z noexecstack -T src/arm64/kernel.ld $(filter %.o,$^) -o $@
 	$(LLVM_STRIP) --strip-all --keep-symbol=kernel_entry --keep-symbol=kernel_main $@
@@ -67,6 +80,13 @@ $(BUILD)/test-virtio.o: src/kernel.c include/virtio.h include/platform.h | $(BUI
 	$(CLANG) $(KERNEL_CFLAGS) -DK18_TEST_VIRTIO -c $< -o $@
 
 $(BUILD)/KERNEL-NET.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/test-virtio.o $(BUILD)/fdt.o $(BUILD)/memory.o $(BUILD)/mmu.o $(BUILD)/timer.o $(BUILD)/virtio_mmio.o $(BUILD)/dma.o
+	$(LD_LLD) -pie --no-undefined --build-id=none -z max-page-size=1 -z noexecstack -T src/arm64/kernel.ld $(filter %.o,$^) -o $@
+	$(LLVM_STRIP) --strip-all $@
+
+$(BUILD)/test-network.o: src/kernel.c include/net.h include/virtio.h include/platform.h | $(BUILD)
+	$(CLANG) $(KERNEL_CFLAGS) -DK18_TEST_NET -c $< -o $@
+
+$(BUILD)/KERNEL-NETWORK.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/test-network.o $(BUILD)/fdt.o $(BUILD)/memory.o $(BUILD)/mmu.o $(BUILD)/timer.o $(BUILD)/virtio_mmio.o $(BUILD)/dma.o $(NET_OBJ)
 	$(LD_LLD) -pie --no-undefined --build-id=none -z max-page-size=1 -z noexecstack -T src/arm64/kernel.ld $(filter %.o,$^) -o $@
 	$(LLVM_STRIP) --strip-all $@
 
@@ -87,11 +107,18 @@ $(BUILD)/k18-arm-fault.img: tools/mkdisk.py $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNE
 $(BUILD)/k18-arm-net.img: tools/mkdisk.py $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL-NET.ELF $(SITE) $(IDENTITY) FORCE
 	$(PYTHON) $< $@ $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL-NET.ELF "$(SITE)" "$(IDENTITY)"
 
+# A test-only over-limit image proves the protocol path independently of the release size gate.
+$(BUILD)/k18-arm-network-test.img: $(BUILD)/k18-arm.img $(BUILD)/KERNEL-NETWORK.ELF $(BUILD)/BOOTAA64-NETTEST.EFI
+	cp $(BUILD)/k18-arm.img $@
+	mcopy -o -i $@ $(BUILD)/KERNEL-NETWORK.ELF ::/KERNEL.ELF
+	mcopy -o -i $@ $(BUILD)/BOOTAA64-NETTEST.EFI ::/EFI/BOOT/BOOTAA64.EFI
+
 FORCE:
 
-size-check: tools/mkdisk.py $(BUILD)/KERNEL.ELF $(BUILD)/KERNEL-NET.ELF $(BUILD)/BOOTAA64.EFI $(SITE) $(IDENTITY)
+size-check: tools/mkdisk.py $(BUILD)/KERNEL.ELF $(BUILD)/KERNEL-NET.ELF $(BUILD)/KERNEL-NETWORK.ELF $(BUILD)/BOOTAA64.EFI $(SITE) $(IDENTITY)
 	$(PYTHON) $< --size-check $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL.ELF "$(SITE)" "$(IDENTITY)"
 	$(PYTHON) $< --size-check $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL-NET.ELF "$(SITE)" "$(IDENTITY)"
+	$(PYTHON) $< --size-check $(BUILD)/BOOTAA64.EFI $(BUILD)/KERNEL-NETWORK.ELF "$(SITE)" "$(IDENTITY)"
 
 $(BUILD)/test_loader: test/test_loader.c src/uefi/loader.c include/efi.h include/boot_info.h | $(BUILD)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinclude $< -o $@
@@ -108,20 +135,28 @@ $(BUILD)/test_timer: test/test_timer.c src/timer.c include/platform.h | $(BUILD)
 $(BUILD)/test_virtqueue: test/test_virtqueue.c src/virtio_mmio.c src/dma.c include/virtio.h include/dma.h include/frame.h | $(BUILD)
 	$(HOST_CC) -DK18_VIRTIO_HOST_TEST -std=c11 -Wall -Wextra -Werror -Iinclude test/test_virtqueue.c src/virtio_mmio.c src/dma.c -o $@
 
-test: all $(BUILD)/test_loader $(BUILD)/test_fdt $(BUILD)/test_memory $(BUILD)/test_timer $(BUILD)/test_virtqueue
+$(BUILD)/test_net: test/test_net.c $(NET_SRC) src/net/internal.h include/net.h include/frame.h include/virtio.h include/platform.h | $(BUILD)
+	$(HOST_CC) -DK18_NET_HOST_TEST -std=c11 -Wall -Wextra -Werror -Iinclude -Isrc/net test/test_net.c $(NET_SRC) -o $@
+
+test: all $(BUILD)/test_loader $(BUILD)/test_fdt $(BUILD)/test_memory $(BUILD)/test_timer $(BUILD)/test_virtqueue $(BUILD)/test_net
 	$(BUILD)/test_fdt
 	$(BUILD)/test_memory
 	$(BUILD)/test_timer
 	$(BUILD)/test_virtqueue
+	$(BUILD)/test_net
 	BUILD_DIR="$(BUILD)" READELF="$(READELF)" SITE="$(SITE)" IDENTITY="$(IDENTITY)" $(PYTHON) -m unittest discover -s test -v
 
 qemu-check: all
 	$(PYTHON) tools/qemu-smoke.py $(BUILD)/k18-arm.img
 	$(MAKE) fault-check
 	$(MAKE) net-check
+	$(MAKE) net-protocol-check
 
 net-check: $(BUILD)/k18-arm-net.img
 	$(PYTHON) tools/qemu-net-smoke.py $(BUILD)/k18-arm-net.img
+
+net-protocol-check: $(BUILD)/k18-arm-network-test.img
+	$(PYTHON) tools/qemu-net-smoke.py $(BUILD)/k18-arm-network-test.img --protocol
 
 fault-check: $(BUILD)/k18-arm-fault.img
 	$(PYTHON) tools/qemu-smoke.py $(BUILD)/k18-arm-fault.img --terminal-fault
@@ -130,4 +165,4 @@ clean:
 	rm -f -- "$(BUILD)/loader.obj" "$(BUILD)/BOOTAA64.EFI" "$(BUILD)/entry.o" \
 		"$(BUILD)/kernel.o" "$(BUILD)/kernel-fault.o" "$(BUILD)/KERNEL.ELF" "$(BUILD)/KERNEL-FAULT.ELF" "$(BUILD)/SITE.BIN" \
 		"$(BUILD)/IDENTITY.BIN" "$(BUILD)/k18-arm.img" "$(BUILD)/test_loader" "$(BUILD)/test_fdt" "$(BUILD)/test_memory" "$(BUILD)/test_timer" \
-		"$(BUILD)/test_virtqueue" "$(BUILD)/k18-arm-fault.img" "$(BUILD)/k18-arm-net.img" "$(BUILD)/fdt.o" "$(BUILD)/memory.o" "$(BUILD)/mmu.o" "$(BUILD)/timer.o" "$(BUILD)/virtio_mmio.o" "$(BUILD)/dma.o" "$(BUILD)/test-virtio.o" "$(BUILD)/KERNEL-NET.ELF"
+		"$(BUILD)/test_virtqueue" "$(BUILD)/test_net" "$(BUILD)/test-network.o" "$(BUILD)/KERNEL-NETWORK.ELF" "$(BUILD)/k18-arm-network-test.img" "$(BUILD)/loader-nettest.obj" "$(BUILD)/BOOTAA64-NETTEST.EFI" "$(BUILD)/net-arp.o" "$(BUILD)/net-checksum.o" "$(BUILD)/net-dhcp.o" "$(BUILD)/net-ethernet.o" "$(BUILD)/net-ipv4.o" "$(BUILD)/net-memory.o" "$(BUILD)/net-tcp.o" "$(BUILD)/k18-arm-fault.img" "$(BUILD)/k18-arm-net.img" "$(BUILD)/fdt.o" "$(BUILD)/memory.o" "$(BUILD)/mmu.o" "$(BUILD)/timer.o" "$(BUILD)/virtio_mmio.o" "$(BUILD)/dma.o" "$(BUILD)/test-virtio.o" "$(BUILD)/KERNEL-NET.ELF"

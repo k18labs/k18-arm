@@ -1,0 +1,161 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "net.h"
+#include "virtio.h"
+
+static const uint8_t local_mac[6]={0x52,0x54,0,0x12,0x34,0x56};
+static const uint8_t peer_mac[6]={0x02,0xaa,0xbb,0xcc,0xdd,0xee};
+enum { DHCP_OFFER=2,DHCP_ACK=5,TCP_SYN=2,TEST_FRAME_MAX=1518 };
+static uint8_t sent[1600];static size_t sent_len;static uint64_t now_ms;
+bool virtio_net_mac(uint8_t mac[6]) { memcpy(mac,local_mac,6);return true; }
+bool virtio_tx(const struct frame *f) { if(!f||f->len>sizeof(sent))return false;memcpy(sent,f->data,f->len);sent_len=f->len;return true; }
+bool virtio_rx(struct frame *f) { (void)f;return false; }
+uint64_t timer_now(void) { return now_ms; }
+uint64_t timer_frequency(void) { return 1000; }
+uint64_t timer_ticks_from_ms(uint64_t ms) { return ms; }
+
+static uint32_t ip4(unsigned a,unsigned b,unsigned c,unsigned d) { return a<<24|b<<16|c<<8|d; }
+static void ethernet(uint8_t *p,const uint8_t *dst,const uint8_t *src,uint16_t type) {
+    memcpy(p,dst,6);memcpy(p+6,src,6);p[12]=(uint8_t)(type>>8);p[13]=(uint8_t)type;
+}
+static size_t ipv4(uint8_t *frame,const uint8_t *dst_mac,const uint8_t *src_mac,
+                   uint32_t src,uint32_t dst,uint8_t proto,const uint8_t *payload,size_t n,uint16_t frag) {
+    ethernet(frame,dst_mac,src_mac,0x0800);uint8_t *h=frame+14;memset(h,0,20);
+    h[0]=0x45;h[2]=(uint8_t)((20+n)>>8);h[3]=(uint8_t)(20+n);h[4]=0x11;
+    h[6]=(uint8_t)(frag>>8);h[7]=(uint8_t)frag;h[8]=64;h[9]=proto;
+    h[12]=(uint8_t)(src>>24);h[13]=(uint8_t)(src>>16);h[14]=(uint8_t)(src>>8);h[15]=(uint8_t)src;
+    h[16]=(uint8_t)(dst>>24);h[17]=(uint8_t)(dst>>16);h[18]=(uint8_t)(dst>>8);h[19]=(uint8_t)dst;
+    uint16_t sum=net_checksum(h,20);h[10]=(uint8_t)(sum>>8);h[11]=(uint8_t)sum;
+    memcpy(h+20,payload,n);return 34+n;
+}
+static size_t udp(uint8_t *p,uint16_t sp,uint16_t dp,const uint8_t *data,size_t n) {
+    p[0]=(uint8_t)(sp>>8);p[1]=(uint8_t)sp;p[2]=(uint8_t)(dp>>8);p[3]=(uint8_t)dp;
+    p[4]=(uint8_t)((8+n)>>8);p[5]=(uint8_t)(8+n);p[6]=p[7]=0;memcpy(p+8,data,n);return 8+n;
+}
+static void reset(void) { memset(sent,0,sizeof(sent));sent_len=0;now_ms=0;assert(net_init(local_mac,0x12345678,0x10203040)); }
+static size_t dhcp_reply(uint8_t *f,uint8_t type);
+static size_t tcp_packet(uint8_t *f,uint32_t seq,uint32_t ack,uint8_t flags,const uint8_t *data,size_t n);
+static bool dhcp_option(const uint8_t *packet,size_t packet_len,uint8_t code,uint8_t *out,size_t cap,size_t *out_len) {
+    if(packet_len<14+20+8+240)return false;const uint8_t *b=packet+42;size_t n=packet_len-42,i=240;
+    while(i<n){uint8_t c=b[i++];if(c==255)return false;if(!c)continue;if(i>=n)return false;uint8_t l=b[i++];if(l>n-i)return false;
+        if(c==code){if(l>cap)return false;memcpy(out,b+i,l);*out_len=l;return true;}i+=l;}
+    return false;
+}
+static void acquire_lease(void) {
+    uint8_t f[400];size_t n=dhcp_reply(f,DHCP_OFFER);net_input(f,n);
+    n=dhcp_reply(f,DHCP_ACK);net_input(f,n);
+}
+
+static void test_checksum_vectors(void) {
+    uint8_t ip[20]={0x45,0,0,20,0,1,0,0,64,17,0,0,192,0,2,1,192,0,2,2};
+    uint16_t c=net_checksum(ip,sizeof(ip));ip[10]=(uint8_t)(c>>8);ip[11]=(uint8_t)c;
+    assert(c==0xf6d4);assert(net_checksum(ip,sizeof(ip))==0);
+    uint8_t tcp[20]={0};tcp[12]=0x50;
+    uint16_t tc=net_tcp_checksum(ip4(192,0,2,1),ip4(192,0,2,2),tcp,sizeof(tcp));
+    tcp[16]=(uint8_t)(tc>>8);tcp[17]=(uint8_t)tc;
+    assert(net_tcp_checksum(ip4(192,0,2,1),ip4(192,0,2,2),tcp,sizeof(tcp))==0);
+}
+static void test_arp_request_reply(void) {
+    reset();uint8_t f[400];size_t n=dhcp_reply(f,2);net_input(f,n);n=dhcp_reply(f,5);net_input(f,n);
+    memset(f,0,sizeof(f));memset(f,0xff,6);ethernet(f,f,peer_mac,0x0806);
+    uint8_t *a=f+14;a[1]=1;a[2]=8;a[4]=6;a[5]=4;a[7]=1;memcpy(a+8,peer_mac,6);
+    /* Use network-order wire fields, not host-order stores. */
+    a[14]=192;a[15]=0;a[16]=2;a[17]=1;a[24]=192;a[25]=0;a[26]=2;a[27]=55;
+    sent_len=0;net_input(f,42);assert(sent_len==42);assert(sent[12]==8&&sent[13]==6);
+    assert(sent[20]==0&&sent[21]==2&&sent[28]==192&&sent[31]==55&&sent[41]==1);
+}
+static size_t dhcp_reply(uint8_t *f,uint8_t type) {
+    uint8_t b[300]={0};b[0]=2;b[1]=1;b[2]=6;
+    b[4]=0x12;b[5]=0x34;b[6]=0x56;b[7]=0x78;
+    b[16]=192;b[17]=0;b[18]=2;b[19]=55;memcpy(b+28,local_mac,6);
+    b[236]=99;b[237]=130;b[238]=83;b[239]=99;
+    size_t n=240;b[n++]=53;b[n++]=1;b[n++]=type;b[n++]=54;b[n++]=4;b[n++]=192;b[n++]=0;b[n++]=2;b[n++]=1;
+    b[n++]=1;b[n++]=4;b[n++]=255;b[n++]=255;b[n++]=255;b[n++]=0;
+    b[n++]=3;b[n++]=4;b[n++]=192;b[n++]=0;b[n++]=2;b[n++]=1;
+    b[n++]=51;b[n++]=4;b[n++]=0;b[n++]=0;b[n++]=0;b[n++]=60;b[n++]=255;
+    uint8_t u[320];size_t un=udp(u,67,68,b,n);
+    return ipv4(f,(uint8_t[6]){255,255,255,255,255,255},peer_mac,ip4(192,0,2,1),ip4(255,255,255,255),17,u,un,0);
+}
+static void test_dhcp_offer_request_ack(void) {
+    reset();assert(sent_len>42&&sent[12]==8&&sent[13]==0); /* DISCOVER */
+    assert(sent[26]==0&&sent[27]==0&&sent[28]==0&&sent[29]==0);
+    uint8_t f[400];size_t n=dhcp_reply(f,2);f[46]^=1;sent_len=0;net_input(f,n);
+    assert(sent_len==0);uint32_t before_lease;assert(!net_address(&before_lease,NULL,NULL));
+    n=dhcp_reply(f,2);net_input(f,n);
+    assert(sent_len>42); /* REQUEST */
+    assert(sent[26]==0&&sent[27]==0&&sent[28]==0&&sent[29]==0);
+    const uint8_t *bootp=sent+42;assert(bootp[12]==0&&bootp[13]==0&&bootp[14]==0&&bootp[15]==0);
+    uint8_t opt[4];size_t optlen=0;assert(dhcp_option(sent,sent_len,53,opt,sizeof(opt),&optlen)&&optlen==1&&opt[0]==3);
+    assert(dhcp_option(sent,sent_len,50,opt,sizeof(opt),&optlen)&&optlen==4&&memcmp(opt,(uint8_t[]){192,0,2,55},4)==0);
+    assert(dhcp_option(sent,sent_len,54,opt,sizeof(opt),&optlen)&&optlen==4&&memcmp(opt,(uint8_t[]){192,0,2,1},4)==0);
+    n=dhcp_reply(f,5);sent_len=0;net_input(f,n);
+    uint32_t address=0,mask=0,gateway=0;
+    assert(net_address(&address,&mask,&gateway));
+    assert(address==ip4(192,0,2,55)&&mask==ip4(255,255,255,0)&&gateway==ip4(192,0,2,1));
+    now_ms=30000;net_poll();assert(sent_len>42);
+    bootp=sent+42;assert(bootp[12]==192&&bootp[13]==0&&bootp[14]==2&&bootp[15]==55); /* lease renewal */
+    assert(sent[26]==192&&sent[27]==0&&sent[28]==2&&sent[29]==55);
+    assert(dhcp_option(sent,sent_len,53,opt,sizeof(opt),&optlen)&&opt[0]==3);
+}
+static size_t tcp_packet(uint8_t *f,uint32_t seq,uint32_t ack,uint8_t flags,const uint8_t *data,size_t n) {
+    uint8_t t[64]={0};t[0]=0x30;t[1]=0x39;t[2]=0;t[3]=80;
+    t[4]=(uint8_t)(seq>>24);t[5]=(uint8_t)(seq>>16);t[6]=(uint8_t)(seq>>8);t[7]=(uint8_t)seq;
+    t[8]=(uint8_t)(ack>>24);t[9]=(uint8_t)(ack>>16);t[10]=(uint8_t)(ack>>8);t[11]=(uint8_t)ack;
+    t[12]=0x50;t[13]=flags;t[14]=0x10;t[15]=0;t[16]=t[17]=0;
+    if(n)memcpy(t+20,data,n);
+    uint16_t c=net_tcp_checksum(ip4(192,0,2,99),ip4(192,0,2,55),t,20+n);t[16]=(uint8_t)(c>>8);t[17]=(uint8_t)c;
+    return ipv4(f,local_mac,peer_mac,ip4(192,0,2,99),ip4(192,0,2,55),6,t,20+n,0);
+}
+static size_t tcp_packet_port(uint8_t *f,uint16_t source_port,uint32_t seq) {
+    size_t n=tcp_packet(f,seq,0,TCP_SYN,NULL,0);uint8_t *t=f+34;
+    t[0]=(uint8_t)(source_port>>8);t[1]=(uint8_t)source_port;t[16]=t[17]=0;
+    uint16_t c=net_tcp_checksum(ip4(192,0,2,99),ip4(192,0,2,55),t,20);t[16]=(uint8_t)(c>>8);t[17]=(uint8_t)c;
+    return n;
+}
+static void test_tcp_handshake_data_write_and_retransmit(void) {
+    reset();acquire_lease();size_t n;
+    uint8_t syn[80];n=tcp_packet(syn,100,0,2,NULL,0);sent_len=0;net_input(syn,n);
+    assert(net_connection_count()==1&&sent_len>=54&&sent[47]==0x12);
+    assert(net_checksum(sent+14,20)==0);
+    uint32_t server_seq=(uint32_t)sent[38]<<24|(uint32_t)sent[39]<<16|(uint32_t)sent[40]<<8|sent[41];
+    n=tcp_packet(syn,101,server_seq+1,0x10,NULL,0);net_input(syn,n);
+    assert(net_connection_count()==1);
+    const uint8_t body[]="GET / HTTP/1.0\r\n\r\n";n=tcp_packet(syn,102,server_seq+1,0x18,body,sizeof(body)-1);net_input(syn,n);
+    uint8_t got[64];assert(net_tcp_read(0,got,sizeof(got))==0); /* out-of-order payload not queued */
+    n=tcp_packet(syn,101,server_seq+1,0x18,body,sizeof(body)-1);net_input(syn,n);
+    assert(net_tcp_read(0,got,sizeof(got))==sizeof(body)-1);assert(!memcmp(got,body,sizeof(body)-1));
+    assert(net_tcp_write(0,(const uint8_t *)"ok",2));assert(sent_len>=56);
+    size_t saved_len=sent_len;uint8_t saved[1600];memcpy(saved,sent,saved_len);
+    assert(net_checksum(sent+14,20)==0);
+    assert(net_tcp_checksum(ip4(192,0,2,55),ip4(192,0,2,99),sent+34,sent_len-34)==0);
+    assert(!net_tcp_write(0,(const uint8_t *)"busy",4));
+    now_ms=1001;net_poll();assert(sent_len==saved_len&&!memcmp(sent,saved,saved_len)); /* timed retransmission */
+    n=tcp_packet(syn,(uint32_t)(101+sizeof(body)-1),server_seq+3,0x10,NULL,0);net_input(syn,n);
+    assert(net_tcp_write(0,(const uint8_t *)"next",4));
+    now_ms=62000;net_poll();assert(net_connection_count()==0); /* bounded idle slot lifetime */
+}
+static void test_ipv4_bad_checksum_fragment_and_truncation(void) {
+    reset();acquire_lease();uint8_t f[1600];size_t n=tcp_packet(f,100,0,TCP_SYN,NULL,0);
+    f[24]^=1;net_input(f,n);assert(net_connection_count()==0);f[24]^=1;
+    f[20]=0x20;f[21]=0;f[24]=f[25]=0;uint16_t c=net_checksum(f+14,20);f[24]=(uint8_t)(c>>8);f[25]=(uint8_t)c;
+    net_input(f,n);assert(net_connection_count()==0);
+    n=tcp_packet(f,100,0,TCP_SYN,NULL,0);net_input(f,n-1);assert(net_connection_count()==0);
+    f[50]^=1;net_input(f,n);assert(net_connection_count()==0); /* TCP checksum */
+    uint8_t over[TEST_FRAME_MAX+1]={0};net_input(over,sizeof(over));assert(net_connection_count()==0);
+    n=tcp_packet(f,100,0,TCP_SYN,NULL,0);net_input(f,n);assert(net_connection_count()==1);
+}
+static void test_tcp_pool_is_bounded(void) {
+    reset();acquire_lease();uint8_t f[96];
+    for(unsigned i=0;i<NET_TCP_SLOTS;i++)net_input(f,tcp_packet_port(f,(uint16_t)(10000+i),100+i));
+    assert(net_connection_count()==NET_TCP_SLOTS);
+    net_input(f,tcp_packet_port(f,20000,200));assert(net_connection_count()==NET_TCP_SLOTS);
+    now_ms=61000;net_poll();assert(net_connection_count()==0);
+}
+int main(void) {
+    test_checksum_vectors();test_arp_request_reply();test_dhcp_offer_request_ack();
+    test_tcp_handshake_data_write_and_retransmit();test_ipv4_bad_checksum_fragment_and_truncation();test_tcp_pool_is_bounded();
+    puts("Ethernet, DHCP, IPv4, TCP, checksum tests passed");return 0;
+}

@@ -121,4 +121,50 @@ System payload 15311 bytes (kernel 15288, identity 23)
 System payload 17967 bytes (kernel 17944, identity 23)
 ```
 
-Both checked payloads are strictly below 18,000 bytes. `git diff --check` reported no whitespace errors. Fix-round changes are not committed yet, pending scoped review of the QEMU limitation.
+Both checked payloads are strictly below 18,000 bytes. `git diff --check` reported no whitespace errors.
+
+## Follow-up: packet DMA cache-line isolation
+
+Packet RX and TX allocations now use the detected AArch64 D-cache line size as
+their base alignment. Their 2,048-byte descriptor strides are compile-time
+checked to remain multiples of the largest supported line (256 bytes), so each
+device-written RX buffer and CPU-written TX buffer occupies exclusive cache
+lines. The driver only accepts line sizes from 16 through 256 bytes; larger
+values fail during isolated used-ring allocation before queue cache maintenance
+or packet-buffer setup. CTR_EL0 encodes line size as a power of two.
+
+The fake-MMIO test runs initialization at 128- and 256-byte lines and checks
+that all RX and TX descriptor addresses are line-aligned and each buffer stride
+preserves alignment. It also verifies that a 512-byte line size fails closed.
+The QEMU RX echo status remains unresolved and the Task 3 plan checkbox remains
+unchecked.
+
+Validation command:
+
+```sh
+make all test size-check
+```
+
+Result: all host C tests passed, all 11 Python tests passed (`OK`), and both
+payload size checks passed:
+
+```text
+System payload 15311 bytes (kernel 15288, identity 23)
+System payload 17999 bytes (kernel 17976, identity 23)
+```
+
+Focused test command:
+
+```sh
+make build/test_virtqueue && build/test_virtqueue
+```
+
+Output:
+
+```text
+virtio-mmio fake-register and queue tests passed
+```
+
+QEMU RX echo was not rerun in this cache-layout-only change; the previous
+recorded QEMU 10.2.1 RX-header limitation still applies. `git diff --check`
+reported no whitespace errors.

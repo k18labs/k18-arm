@@ -46,6 +46,7 @@ static size_t dma_used;
 struct allocation { uintptr_t address; size_t bytes, alignment; };
 static struct allocation allocations[64];
 static unsigned allocation_count;
+static size_t test_cache_line = DMA_LINE;
 static const void *invalidated[256];
 static unsigned invalidate_count;
 
@@ -131,6 +132,7 @@ void *virtio_test_dma_alloc(size_t bytes, size_t alignment) {
     allocations[allocation_count++] = (struct allocation){(uintptr_t)(dma_pool + at), bytes, alignment};
     return dma_pool + at;
 }
+size_t virtio_test_cache_line_size(void) { return test_cache_line; }
 void virtio_test_dma_clean(const void *address, size_t bytes) { (void)address; (void)bytes; }
 void virtio_test_dma_invalidate(const void *address, size_t bytes) {
     (void)bytes;
@@ -152,6 +154,7 @@ static void fake_reset(void) {
     dma_used = 0;
     allocation_count = 0;
     invalidate_count = 0;
+    test_cache_line = DMA_LINE;
 }
 
 static struct platform_device candidate(void) {
@@ -161,6 +164,24 @@ static struct platform_device candidate(void) {
 static struct desc *desc_for(unsigned q) { return (struct desc *)(uintptr_t)fake.queue[q].desc; }
 static struct avail_area *avail_for(unsigned q) { return (struct avail_area *)(uintptr_t)fake.queue[q].avail; }
 static struct used_area *used_for(unsigned q) { return (struct used_area *)(uintptr_t)fake.queue[q].used; }
+
+static void test_packet_buffer_cache_isolation(void) {
+    const size_t lines[] = {128,256};
+    for(unsigned n=0;n<sizeof(lines)/sizeof(lines[0]);n++) {
+        fake_reset();test_cache_line=lines[n];
+        struct platform_device d=candidate();assert(virtio_net_init(&d));
+        for(unsigned q=0;q<2;q++) {
+            struct desc *descs=desc_for(q);
+            uintptr_t first=(uintptr_t)descs[0].addr;
+            assert(first%lines[n]==0);
+            for(unsigned i=1;i<QSIZE;i++)
+                assert(((uintptr_t)descs[i].addr-(uintptr_t)descs[i-1].addr)%lines[n]==0);
+        }
+    }
+    fake_reset();test_cache_line=512;
+    struct platform_device d=candidate();assert(!virtio_net_init(&d));
+    assert(fake.status==0);
+}
 
 static void complete_tx(uint16_t id) {
     struct used_area *used = used_for(1);
@@ -360,6 +381,7 @@ static void test_malformed_used_ring_fails_closed(void) {
 }
 
 int main(void) {
+    test_packet_buffer_cache_isolation();
     test_probe_and_feature_policy();
     test_tx_wrap_and_descriptor_ownership();
     test_rx_ownership_and_repost();

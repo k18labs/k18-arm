@@ -52,6 +52,7 @@ struct virtq_avail { uint16_t flags, idx; uint16_t ring[]; };
 struct virtq_used { uint16_t flags, idx; struct virtq_used_elem ring[]; };
 _Static_assert(sizeof(struct virtq_desc)==16,"virtqueue descriptor layout");
 _Static_assert(sizeof(struct virtq_used_elem)==8,"virtqueue used element layout");
+_Static_assert(RX_BUFFER_BYTES%256==0&&TX_BUFFER_BYTES%256==0,"packet buffers must isolate supported cache lines");
 
 struct virtqueue {
     uint16_t size, next_avail, last_used;
@@ -189,17 +190,19 @@ static bool setup_queue(struct virtqueue *q,uint64_t base,uint32_t index,bool re
 static bool post_rx(uint16_t id,bool notify) {
     struct virtqueue *q=&net.rx;
     if(id>=q->size||q->posted[id])return false;
-    q->desc[id].addr=dma_address(net.rx_buffers+(size_t)id*RX_BUFFER_BYTES);
+    uint8_t *buffer=net.rx_buffers+(size_t)id*RX_BUFFER_BYTES;
+    q->desc[id].addr=dma_address(buffer);
     q->desc[id].len=RX_BUFFER_BYTES;q->desc[id].flags=DESC_F_WRITE;q->desc[id].next=0;
-    dma_clean_invalidate(net.rx_buffers+(size_t)id*RX_BUFFER_BYTES,RX_BUFFER_BYTES);
+    dma_clean_invalidate(buffer,RX_BUFFER_BYTES);
     dma_clean(&q->desc[id],sizeof(q->desc[id]));dma_write_barrier();
     q->posted[id]=true;
     return publish(q,id,RX_QUEUE,notify);
 }
 
 static bool setup_buffers(void) {
-    net.rx_buffers=dma_alloc((size_t)net.rx.size*RX_BUFFER_BYTES,64);
-    net.tx_buffers=dma_alloc((size_t)net.tx.size*TX_BUFFER_BYTES,64);
+    size_t line=dma_cache_line_size();
+    net.rx_buffers=dma_alloc((size_t)net.rx.size*RX_BUFFER_BYTES,line);
+    net.tx_buffers=dma_alloc((size_t)net.tx.size*TX_BUFFER_BYTES,line);
     if(!net.rx_buffers||!net.tx_buffers)return false;
     bytes_zero(net.rx_buffers,(size_t)net.rx.size*RX_BUFFER_BYTES);
     bytes_zero(net.tx_buffers,(size_t)net.tx.size*TX_BUFFER_BYTES);

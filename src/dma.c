@@ -6,6 +6,7 @@
 
 #ifdef K18_VIRTIO_HOST_TEST
 extern void *virtio_test_dma_alloc(size_t bytes, size_t alignment);
+extern size_t virtio_test_cache_line_size(void);
 extern void virtio_test_dma_clean(const void *address, size_t bytes);
 extern void virtio_test_dma_invalidate(const void *address, size_t bytes);
 extern void virtio_test_dmb(void);
@@ -21,18 +22,19 @@ void *dma_alloc(size_t bytes, size_t alignment) {
 
 size_t dma_cache_line_size(void) {
 #ifdef K18_VIRTIO_HOST_TEST
-    return 64;
+    size_t line=virtio_test_cache_line_size();
 #else
     uint64_t ctr;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     unsigned shift = (unsigned)((ctr >> 16) & 15);
-    return (size_t)4 << shift;
+    size_t line=(size_t)4<<shift;
 #endif
+    return line;
 }
 
 void *dma_alloc_cache_isolated(size_t bytes) {
     size_t line=dma_cache_line_size();
-    if(!bytes||!line||(line&(line-1))||bytes>SIZE_MAX-(line-1))return NULL;
+    if(!bytes||line<16||line>256||bytes>SIZE_MAX-(line-1))return NULL;
     size_t padded=(bytes+line-1)&~(line-1);
     return dma_alloc(padded,line);
 }

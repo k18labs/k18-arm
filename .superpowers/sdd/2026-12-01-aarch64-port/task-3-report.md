@@ -54,3 +54,71 @@ The QEMU net smoke passed only after negotiating `VIRTIO_NET_F_MRG_RXBUF` when a
 ## Commit
 
 Implementation commit: `3dace6f` (`feat(arm): add virtio-mmio network frame I/O`).
+
+## Fix round 1 review update (2026-12-01)
+
+### Changes made
+
+- Isolated the device-written used ring in a cache-line-aligned allocation rounded up to whole cache lines. Host fake-DMA assertions verify the used ring allocation's start, end, and span alignment.
+- Modern Virtio 1.x now always uses the 12-byte network header. The driver negotiates only VERSION_1 and MAC, leaves MRG_RXBUF unselected even if offered, sends TX `num_buffers=0`, and requires RX `num_buffers=1`.
+- Used-ring index and completion entries are invalidated and read in order with a read barrier between the observed index and the selected entry.
+- Initial RX descriptors are published without notification. The RX queue is notified only after DRIVER_OK is confirmed; runtime descriptor reposts notify normally.
+- RX validates the next completion's original descriptor ownership before recycling the previous held frame, so duplicate completions fail closed.
+- TX rejects nonzero used lengths. Init and runtime reject FAILED and DEVICE_NEEDS_RESET, even when DRIVER_OK is present.
+- Fake MMIO tests now cover MRG absent and offered-but-unselected header framing, RX `num_buffers=1`, pre-DRIVER_OK notification, duplicate RX completion, TX used length, FAILED/NEEDS_RESET, cache-line isolation, and 16-bit avail/used rollover.
+- The Task 3 plan checkboxes remain unchecked pending the scoped re-review. The QEMU echo requirement is still unverified on the installed reference QEMU; the smoke emits an explicit failure instead of weakening header validation.
+
+### QEMU RX limitation
+
+Installed QEMU: `QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.3)`.
+
+The spec says that when MRG_RXBUF is not negotiated the device must set `num_buffers` to 1 ([Virtio net device specification](https://raw.githubusercontent.com/oasis-tcs/virtio-spec/master/device-types/net/description.tex), “Processing of Incoming Packets”). QEMU's modern VERSION_1 path selects the 12-byte `virtio_net_hdr_mrg_rxbuf` size ([QEMU virtio-net source](https://github.com/qemu/qemu/blob/master/hw/net/virtio-net.c)), but this installed QEMU returned zero in the RX `num_buffers` field when MRG_RXBUF was not selected. The driver rejects that malformed header and resets the device, so no host-observed echo occurs.
+
+Local `virtio-net-device,help` lists `mrg_rxbuf=<bool>` but no `vnet_hdr` setting; QEMU's documented socket UDP backend has no vnet-header toggle ([QEMU invocation documentation](https://www.qemu.org/docs/master/system/invocation.html)). I did not negotiate MRG_RXBUF just to work around this invalid header. The Task 3 QEMU echo checkbox remains incomplete until a compliant QEMU/device path can verify it.
+
+Exact QEMU smoke output:
+
+```text
+K18 ARM timer verified
+K18 ARM W^X map verified
+K18 ARM virtio ready
+T2
+QEMU RX header failure: modern 12-byte header reports num_buffers=0 with MRG_RXBUF unselected; host-observed RX echo is unverified (host_datagrams=0)
+```
+
+### Fix-round verification
+
+Command:
+
+```sh
+make build/test_virtqueue && build/test_virtqueue
+```
+
+Output:
+
+```text
+virtio-mmio fake-register and queue tests passed
+```
+
+Command:
+
+```sh
+make clean all test qemu-check size-check
+```
+
+Results: the host test binaries passed, all 11 Python tests passed (`OK`), normal QEMU boot passed, and the terminal-fault QEMU check passed. `qemu-check` then stopped at the expected QEMU RX conformance failure above, so its trailing `size-check` target was not run in that command.
+
+Command:
+
+```sh
+make size-check
+```
+
+Output:
+
+```text
+System payload 15311 bytes (kernel 15288, identity 23)
+System payload 17967 bytes (kernel 17944, identity 23)
+```
+
+Both checked payloads are strictly below 18,000 bytes. `git diff --check` reported no whitespace errors. Fix-round changes are not committed yet, pending scoped review of the QEMU limitation.

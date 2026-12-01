@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Verify virtio-net MMIO RX/TX using QEMU's UDP socket backend."""
+"""Smoke-test virtio-net MMIO RX echo through QEMU's UDP socket backend."""
 
 import argparse
 import os
 from pathlib import Path
-import re
 import selectors
 import shutil
 import socket
@@ -13,9 +12,10 @@ import sys
 import tempfile
 import time
 
-READY = re.compile(rb"K18 ARM virtio ready mac=([0-9a-f]{12})\r?\n")
+READY = b"K18 ARM virtio ready\r\n"
 ECHOED = b"K18 ARM virtio echo queued\r\n"
 MARKER = b"K18ARM-TEST-FRAME"
+GUEST_MAC = bytes.fromhex("525400123456")
 
 
 def free_udp_port():
@@ -48,7 +48,7 @@ def run(image, qemu, firmware, variables, timeout, cpu):
                 "-drive", f"if=none,format=raw,id=disk,file={image},snapshot=on",
                 "-device", "virtio-blk-device,drive=disk",
                 "-netdev", f"socket,id=net0,udp=127.0.0.1:{host_port},localaddr=127.0.0.1:{guest_port}",
-                "-device", "virtio-net-device,netdev=net0",
+                "-device", "virtio-net-device,netdev=net0,mac=52:54:00:12:34:56",
             ]
             with subprocess.Popen(
                 command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -75,12 +75,16 @@ def run(image, qemu, firmware, variables, timeout, cpu):
                                 output.extend(chunk)
                                 sys.stdout.buffer.write(chunk)
                                 sys.stdout.buffer.flush()
-                                if expected is None:
-                                    ready = READY.search(output)
-                                    if ready:
-                                        expected = test_frame(bytes.fromhex(ready.group(1).decode("ascii")))
+                                if READY in output and expected is None:
+                                    expected = test_frame(GUEST_MAC)
                                 if ECHOED in output:
                                     echo_serial = True
+                                if b"T2\r\n" in output:
+                                    raise RuntimeError(
+                                        "QEMU RX header failure: modern 12-byte header reports "
+                                        "num_buffers=0 with MRG_RXBUF unselected; host-observed "
+                                        f"RX echo is unverified (host_datagrams={received_packets})"
+                                    )
                             else:
                                 packet, _ = endpoint.recvfrom(2048)
                                 received_packets += 1

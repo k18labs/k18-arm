@@ -19,19 +19,28 @@ void *dma_alloc(size_t bytes, size_t alignment) {
 #endif
 }
 
-uint64_t dma_address(const void *address) {
-    /* The kernel currently uses identity mappings for all DMA-capable RAM. */
-    return (uint64_t)(uintptr_t)address;
-}
-
-#ifndef K18_VIRTIO_HOST_TEST
-static size_t cache_line_size(void) {
+size_t dma_cache_line_size(void) {
+#ifdef K18_VIRTIO_HOST_TEST
+    return 64;
+#else
     uint64_t ctr;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     unsigned shift = (unsigned)((ctr >> 16) & 15);
     return (size_t)4 << shift;
-}
 #endif
+}
+
+void *dma_alloc_cache_isolated(size_t bytes) {
+    size_t line=dma_cache_line_size();
+    if(!bytes||!line||(line&(line-1))||bytes>SIZE_MAX-(line-1))return NULL;
+    size_t padded=(bytes+line-1)&~(line-1);
+    return dma_alloc(padded,line);
+}
+
+uint64_t dma_address(const void *address) {
+    /* The kernel currently uses identity mappings for all DMA-capable RAM. */
+    return (uint64_t)(uintptr_t)address;
+}
 
 static void cache_range(const void *address, size_t bytes, unsigned operation) {
     if (!address || !bytes) return;
@@ -39,7 +48,7 @@ static void cache_range(const void *address, size_t bytes, unsigned operation) {
     if (operation == 0) virtio_test_dma_clean(address, bytes);
     else virtio_test_dma_invalidate(address, bytes);
 #else
-    size_t line = cache_line_size();
+    size_t line = dma_cache_line_size();
     uintptr_t start = (uintptr_t)address & ~(uintptr_t)(line - 1);
     uintptr_t end = ((uintptr_t)address + bytes + line - 1) & ~(uintptr_t)(line - 1);
     for (uintptr_t p = start; p < end; p += line) {

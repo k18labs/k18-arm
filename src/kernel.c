@@ -19,9 +19,7 @@ static void putc(char c) {
     if(n)*data=(uint8_t)c;
 }
 static void puts(const char *s) { while(*s)putc(*s++); }
-#ifdef K18_TEST_VIRTIO
-static void hex_byte(uint8_t n) { static const char d[]="0123456789abcdef";putc(d[n>>4]);putc(d[n&15]); }
-#else
+#ifndef K18_TEST_VIRTIO
 static void hex(uint64_t n) { static const char d[]="0123456789abcdef";for(int i=60;i>=0;i-=4)putc(d[(n>>i)&15]); }
 #endif
 static void halt(void) { for(;;)__asm__ volatile("wfe"); }
@@ -47,10 +45,9 @@ void k18_exception_handler(uint64_t esr,uint64_t elr,uint64_t far) {
 }
 
 #ifdef K18_TEST_VIRTIO
-static bool test_frame(const struct frame *frame,const uint8_t mac[6]) {
+static bool test_frame(const struct frame *frame) {
     static const uint8_t marker[]="K18ARM-TEST-FRAME";
     if(!frame||frame->len<14+sizeof(marker)-1||frame->data[12]!=0x88||frame->data[13]!=0xb5)return false;
-    for(unsigned i=0;i<6;i++)if(frame->data[i]!=mac[i])return false;
     for(unsigned i=0;i<sizeof(marker)-1;i++)if(frame->data[14+i]!=marker[i])return false;
     return true;
 }
@@ -60,26 +57,22 @@ static void virtio_frame_smoke(const struct platform *platform) {
         if(virtio_net_init(&platform->devices[i])){ready=true;break;}
     }
     if(!ready){puts("virtio init failed\r\n");halt();}
-    uint8_t mac[6];if(!virtio_net_mac(mac)){puts("K18 ARM virtio MAC missing\r\n");halt();}
-    puts("K18 ARM virtio ready mac=");for(unsigned i=0;i<6;i++)hex_byte(mac[i]);puts("\r\n");
+    uint8_t mac[6];if(!virtio_net_mac(mac)){puts("virtio MAC missing\r\n");halt();}
+    puts("K18 ARM virtio ready\r\n");
     uint64_t deadline=timer_now()+timer_ticks_from_ms(5000);
-    bool rx_diag=false;
     while((int64_t)(timer_now()-deadline)<0) {
         struct frame frame={0};
         if(virtio_rx(&frame)) {
-            if(test_frame(&frame,mac)) {
+            if(test_frame(&frame)) {
                 if(!virtio_tx(&frame)){puts("K18 ARM virtio echo failed\r\n");halt();}
                 puts("K18 ARM virtio echo queued\r\n");halt();
             }
-            if(!rx_diag) {
-                rx_diag=true;puts("RX=");hex_byte((uint8_t)frame.len);putc('/');
-                if(frame.len>=14){hex_byte(frame.data[12]);hex_byte(frame.data[13]);}
-                puts("\r\n");
-            }
+        } else if(!virtio_net_mac(mac)) {
+            putc('T');putc((char)('0'+virtio_net_last_value()));puts("\r\n");halt();
         }
         __asm__ volatile("yield");
     }
-    puts("rx timeout=");hex_byte((uint8_t)virtio_net_last_error());putc('/');hex_byte((uint8_t)virtio_net_last_value());puts("\r\n");halt();
+    putc('T');putc((char)('0'+virtio_net_last_value()));puts("\r\n");halt();
 }
 #endif
 

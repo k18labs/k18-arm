@@ -18,7 +18,6 @@ bool virtio_net_init(const struct platform_device *device);
 bool virtio_net_mac(uint8_t mac[6]);
 bool virtio_rx(struct frame *frame);
 bool virtio_tx(const struct frame *frame);
-unsigned virtio_net_last_error(void);
 unsigned virtio_net_last_value(void);
 
 #ifdef K18_VIRTIO_HOST_TEST
@@ -29,6 +28,7 @@ void *virtio_test_dma_alloc(size_t bytes, size_t alignment);
 void virtio_test_dma_clean(const void *address, size_t bytes);
 void virtio_test_dma_invalidate(const void *address, size_t bytes);
 void virtio_test_dmb(void);
+void virtio_test_reset_driver(void);
 #endif
 
 #endif

@@ -37,12 +37,12 @@ enum {
     MMIO_QUEUE_DESC_LOW=0x080, MMIO_QUEUE_DESC_HIGH=0x084,
     MMIO_QUEUE_AVAIL_LOW=0x090, MMIO_QUEUE_AVAIL_HIGH=0x094,
     MMIO_QUEUE_USED_LOW=0x0a0, MMIO_QUEUE_USED_HIGH=0x0a4,
-    MMIO_CONFIG_GENERATION=0x0fc, MMIO_CONFIG=0x100,
+    MMIO_CONFIG_GENERATION=0x0fc, MMIO_CONFIG=0x100, MMIO_STATUS_NEEDS_RESET=64,
     STATUS_ACK=1, STATUS_DRIVER=2, STATUS_DRIVER_OK=4,
     STATUS_FEATURES_OK=8, STATUS_FAILED=128,
     RX_QUEUE=0, TX_QUEUE=1, QUEUE_MAX=8,
     RX_BUFFER_BYTES=2048, TX_BUFFER_BYTES=2048,
-    NET_HEADER_BYTES=10, NET_MRG_HEADER_BYTES=12, ETHERNET_MIN_BYTES=14, ETHERNET_MAX_BYTES=1518,
+    NET_HEADER_BYTES=12, ETHERNET_MIN_BYTES=14, ETHERNET_MAX_BYTES=1518,
     DESC_F_WRITE=2,
 };
 
@@ -67,11 +67,9 @@ struct net_device {
     struct virtqueue rx, tx;
     uint8_t *rx_buffers, *tx_buffers;
     uint8_t mac[6];
-    uint8_t header_bytes;
     int held_rx;
 };
 static struct net_device net;
-static unsigned last_error;
 static unsigned last_value;
 static unsigned queue_error;
 
@@ -81,6 +79,12 @@ static void bytes_zero(void *memory, size_t bytes) {
 static void bytes_copy(void *destination,const void *source,size_t bytes) {
     uint8_t *d=destination;const uint8_t *s=source;while(bytes--)*d++=*s++;
 }
+#ifdef K18_VIRTIO_HOST_TEST
+void virtio_test_reset_driver(void) {
+    bytes_zero(&net, sizeof(net));
+    net.held_rx=-1;last_value=0;queue_error=0;
+}
+#endif
 static uint16_t avail_ring_bytes(uint16_t size) { return (uint16_t)(4+2*size); }
 static uint16_t used_ring_bytes(uint16_t size) { return (uint16_t)(4+8*size); }
 
@@ -88,7 +92,7 @@ static bool queue_alloc(struct virtqueue *q,uint16_t size,bool receive) {
     size_t bytes_desc=(size_t)size*sizeof(*q->desc);
     q->desc=dma_alloc(bytes_desc,16);
     q->avail=dma_alloc(avail_ring_bytes(size),2);
-    q->used=dma_alloc(used_ring_bytes(size),4);
+    q->used=dma_alloc_cache_isolated(used_ring_bytes(size));
     q->posted=dma_alloc(size*sizeof(bool),16);
     q->busy=dma_alloc(size*sizeof(bool),16);
     if(!q->desc||!q->avail||!q->used||!q->posted||!q->busy)return false;
@@ -103,7 +107,7 @@ static bool queue_alloc(struct virtqueue *q,uint16_t size,bool receive) {
     return true;
 }
 
-static bool publish(struct virtqueue *q,uint16_t id,uint32_t queue_index) {
+static bool publish(struct virtqueue *q,uint16_t id,uint32_t queue_index,bool notify) {
     if(id>=q->size)return false;
     uint16_t slot=(uint16_t)(q->next_avail&(q->size-1));
     q->avail->ring[slot]=id;
@@ -113,7 +117,7 @@ static bool publish(struct virtqueue *q,uint16_t id,uint32_t queue_index) {
     q->avail->idx=q->next_avail;
     dma_clean(&q->avail->idx,sizeof(q->avail->idx));
     dma_write_barrier();
-    mmio_write32(net.base,MMIO_QUEUE_NOTIFY,queue_index);
+    if(notify)mmio_write32(net.base,MMIO_QUEUE_NOTIFY,queue_index);
     return true;
 }
 
@@ -136,9 +140,15 @@ static bool fail_device(uint64_t base) {
     return false;
 }
 static bool init_fail(uint64_t base,unsigned reason) {
-    last_error=reason;return fail_device(base);
+    (void)reason;return fail_device(base);
 }
-unsigned virtio_net_last_error(void) { return last_error; }
+static bool healthy_status(uint64_t base,uint32_t required) {
+    uint32_t status=mmio_read32(base,MMIO_STATUS);
+    if((status&(STATUS_FAILED|MMIO_STATUS_NEEDS_RESET))||(status&required)!=required) {
+        last_value=status;return false;
+    }
+    return true;
+}
 unsigned virtio_net_last_value(void) { return last_value; }
 
 static uint16_t choose_queue_size(uint32_t maximum) {
@@ -176,7 +186,7 @@ static bool setup_queue(struct virtqueue *q,uint64_t base,uint32_t index,bool re
     return true;
 }
 
-static bool post_rx(uint16_t id) {
+static bool post_rx(uint16_t id,bool notify) {
     struct virtqueue *q=&net.rx;
     if(id>=q->size||q->posted[id])return false;
     q->desc[id].addr=dma_address(net.rx_buffers+(size_t)id*RX_BUFFER_BYTES);
@@ -184,7 +194,7 @@ static bool post_rx(uint16_t id) {
     dma_clean_invalidate(net.rx_buffers+(size_t)id*RX_BUFFER_BYTES,RX_BUFFER_BYTES);
     dma_clean(&q->desc[id],sizeof(q->desc[id]));dma_write_barrier();
     q->posted[id]=true;
-    return publish(q,id,RX_QUEUE);
+    return publish(q,id,RX_QUEUE,notify);
 }
 
 static bool setup_buffers(void) {
@@ -193,14 +203,14 @@ static bool setup_buffers(void) {
     if(!net.rx_buffers||!net.tx_buffers)return false;
     bytes_zero(net.rx_buffers,(size_t)net.rx.size*RX_BUFFER_BYTES);
     bytes_zero(net.tx_buffers,(size_t)net.tx.size*TX_BUFFER_BYTES);
-    for(uint16_t i=0;i<net.rx.size;i++)if(!post_rx(i))return false;
+    for(uint16_t i=0;i<net.rx.size;i++)if(!post_rx(i,false))return false;
     return true;
 }
 
 bool virtio_net_init(const struct platform_device *device) {
-    last_error=0;last_value=0;
+    last_value=0;
     if(!device||net.online||!device->base||(device->base&3)||device->size<MMIO_CONFIG+6||
-       device->base>UINT64_MAX-device->size){last_error=1;return false;}
+       device->base>UINT64_MAX-device->size)return false;
     uint64_t base=device->base;
     if(mmio_read32(base,MMIO_MAGIC)!=VIRTIO_MMIO_MAGIC)return false;
     if(mmio_read32(base,MMIO_DEVICE_ID)!=VIRTIO_DEVICE_NET)return false;
@@ -216,24 +226,22 @@ bool virtio_net_init(const struct platform_device *device) {
     features|=(uint64_t)mmio_read32(base,MMIO_DEVICE_FEATURES)<<32;
     uint64_t required=VIRTIO_F_VERSION_1|VIRTIO_NET_F_MAC;
     if((features&required)!=required)return init_fail(base,3);
-    uint64_t selected=required|(features&VIRTIO_NET_F_MRG_RXBUF);
-    net.header_bytes=(selected&VIRTIO_NET_F_MRG_RXBUF)?NET_MRG_HEADER_BYTES:NET_HEADER_BYTES;
+    uint64_t selected=required;
     mmio_write32(base,MMIO_DRIVER_FEATURES_SEL,0);
     mmio_write32(base,MMIO_DRIVER_FEATURES,(uint32_t)selected);
     mmio_write32(base,MMIO_DRIVER_FEATURES_SEL,1);
     mmio_write32(base,MMIO_DRIVER_FEATURES,(uint32_t)(selected>>32));
     mmio_write32(base,MMIO_STATUS,STATUS_ACK|STATUS_DRIVER|STATUS_FEATURES_OK);
     dma_write_barrier();
-    if(!(mmio_read32(base,MMIO_STATUS)&STATUS_FEATURES_OK))return init_fail(base,4);
+    if(!healthy_status(base,STATUS_ACK|STATUS_DRIVER|STATUS_FEATURES_OK))return init_fail(base,4);
     if(!read_mac(base,net.mac))return init_fail(base,5);
     if(!setup_queue(&net.rx,base,RX_QUEUE,true))return init_fail(base,queue_error);
     if(!setup_queue(&net.tx,base,TX_QUEUE,false))return init_fail(base,queue_error);
     if(!setup_buffers())return init_fail(base,8);
     mmio_write32(base,MMIO_STATUS,STATUS_ACK|STATUS_DRIVER|STATUS_FEATURES_OK|STATUS_DRIVER_OK);
     dma_write_barrier();
-    if(!(mmio_read32(base,MMIO_STATUS)&STATUS_DRIVER_OK))return init_fail(base,9);
+    if(!healthy_status(base,STATUS_ACK|STATUS_DRIVER|STATUS_FEATURES_OK|STATUS_DRIVER_OK))return init_fail(base,9);
     net.online=true;
-    /* Descriptors were posted before DRIVER_OK; kick RX once the device may consume them. */
     dma_write_barrier();mmio_write32(base,MMIO_QUEUE_NOTIFY,RX_QUEUE);
     return true;
 }
@@ -243,15 +251,36 @@ bool virtio_net_mac(uint8_t mac[6]) {
     bytes_copy(mac,net.mac,6);return true;
 }
 
+static bool runtime_healthy(void) {
+    if(healthy_status(net.base,STATUS_DRIVER_OK))return true;
+    fail_device(net.base);return false;
+}
+
+static bool read_used_index(struct virtqueue *q,uint16_t *device_idx) {
+    dma_invalidate(&q->used->idx,sizeof(q->used->idx));
+    dma_read_barrier();
+    *device_idx=q->used->idx;
+    dma_read_barrier();
+    return (uint16_t)(*device_idx-q->last_used)<=q->size;
+}
+
+static struct virtq_used_elem read_used_elem(struct virtqueue *q,uint16_t index) {
+    struct virtq_used_elem *element=&q->used->ring[index&(q->size-1)];
+    struct virtq_used_elem result;
+    dma_invalidate(element,sizeof(*element));
+    dma_read_barrier();
+    result=*element;
+    return result;
+}
+
 static bool reclaim_tx(void) {
     struct virtqueue *q=&net.tx;
-    dma_invalidate(q->used,used_ring_bytes(q->size));dma_read_barrier();
-    uint16_t device_idx=q->used->idx;
-    if((uint16_t)(device_idx-q->last_used)>q->size)return false;
+    uint16_t device_idx;
+    if(!read_used_index(q,&device_idx))return false;
     while(q->last_used!=device_idx) {
-        struct virtq_used_elem e=q->used->ring[q->last_used&(q->size-1)];
-        dma_read_barrier();q->last_used++;
-        if(e.id>=q->size||!q->busy[e.id])return false;
+        struct virtq_used_elem e=read_used_elem(q,q->last_used);
+        if(e.id>=q->size||!q->busy[e.id]||e.len)return false;
+        q->last_used++;
         q->busy[e.id]=false;
     }
     return true;
@@ -260,44 +289,58 @@ static bool reclaim_tx(void) {
 bool virtio_tx(const struct frame *frame) {
     if(!net.online||!frame||!frame->data||frame->len<ETHERNET_MIN_BYTES||
        frame->len>ETHERNET_MAX_BYTES||frame->len>frame->capacity)return false;
+    if(!runtime_healthy())return false;
     if(!reclaim_tx())return fail_device(net.base);
     struct virtqueue *q=&net.tx;uint16_t id=q->size;
     for(uint16_t i=0;i<q->size;i++)if(!q->busy[i]){id=i;break;}
     if(id==q->size)return false;
     uint8_t *buffer=net.tx_buffers+(size_t)id*TX_BUFFER_BYTES;
-    bytes_zero(buffer,net.header_bytes);bytes_copy(buffer+net.header_bytes,frame->data,frame->len);
-    q->desc[id].addr=dma_address(buffer);q->desc[id].len=(uint32_t)(net.header_bytes+frame->len);
+    bytes_zero(buffer,NET_HEADER_BYTES);bytes_copy(buffer+NET_HEADER_BYTES,frame->data,frame->len);
+    buffer[10]=0;buffer[11]=0;
+    q->desc[id].addr=dma_address(buffer);q->desc[id].len=(uint32_t)(NET_HEADER_BYTES+frame->len);
     q->desc[id].flags=0;q->desc[id].next=0;
-    dma_clean(buffer,net.header_bytes+frame->len);dma_clean(&q->desc[id],sizeof(q->desc[id]));
+    dma_clean(buffer,NET_HEADER_BYTES+frame->len);dma_clean(&q->desc[id],sizeof(q->desc[id]));
     dma_write_barrier();q->busy[id]=true;
-    if(!publish(q,id,TX_QUEUE)){q->busy[id]=false;return fail_device(net.base);}
+    if(!publish(q,id,TX_QUEUE,true)){q->busy[id]=false;return fail_device(net.base);}
     return true;
 }
 
 bool virtio_rx(struct frame *frame) {
     if(!net.online||!frame)return false;
-    if(net.held_rx>=0) {
-        uint16_t old=(uint16_t)net.held_rx;net.held_rx=-1;
-        if(!post_rx(old))return fail_device(net.base);
-    }
+    if(!runtime_healthy())return false;
     struct virtqueue *q=&net.rx;
-    dma_invalidate(q->used,used_ring_bytes(q->size));dma_read_barrier();
-    uint16_t device_idx=q->used->idx;
-    if((uint16_t)(device_idx-q->last_used)>q->size){last_error=20;last_value=device_idx;return fail_device(net.base);}
-    if(q->last_used==device_idx)return false;
-    struct virtq_used_elem e=q->used->ring[q->last_used&(q->size-1)];
-    dma_read_barrier();q->last_used++;
-    if(e.id>=q->size||!q->posted[e.id]||e.len<net.header_bytes||e.len>RX_BUFFER_BYTES) {
-        last_error=21;last_value=e.len;return fail_device(net.base);
+    uint16_t device_idx;
+    if(!read_used_index(q,&device_idx)){last_value=device_idx;return fail_device(net.base);}
+    if(q->last_used==device_idx) {
+        if(net.held_rx>=0) {
+            uint16_t old=(uint16_t)net.held_rx;net.held_rx=-1;
+            if(!post_rx(old,true))return fail_device(net.base);
+        }
+        return false;
+    }
+    struct virtq_used_elem e=read_used_elem(q,q->last_used);
+    if(e.id>=q->size||!q->posted[e.id]||e.len<NET_HEADER_BYTES||e.len>RX_BUFFER_BYTES) {
+        last_value=e.len;return fail_device(net.base);
     }
     uint8_t *buffer=net.rx_buffers+(size_t)e.id*RX_BUFFER_BYTES;
     dma_invalidate(buffer,e.len);dma_read_barrier();
-    if(buffer[0]||buffer[1]||(net.header_bytes==NET_MRG_HEADER_BYTES&&buffer[10]+((unsigned)buffer[11]<<8)!=1)){
-        last_error=22;last_value=((unsigned)buffer[0]<<8)|buffer[1];return fail_device(net.base);
-    } /* no checksum/GSO offload negotiated; only a single merged RX buffer is supported */
-    q->posted[e.id]=false;net.held_rx=(int)e.id;
-    frame->data=buffer+net.header_bytes;frame->capacity=RX_BUFFER_BYTES-net.header_bytes;
-    frame->len=e.len-net.header_bytes;
-    if(frame->len<ETHERNET_MIN_BYTES||frame->len>ETHERNET_MAX_BYTES){last_error=23;last_value=frame->len;return fail_device(net.base);}
+    if(buffer[0]||buffer[1]){last_value=1;return fail_device(net.base);}
+    if(buffer[10]!=1||buffer[11]){
+        last_value=(!buffer[10]&&!buffer[11])?2:3;
+        return fail_device(net.base);
+    }
+    q->last_used++;
+    int previous=net.held_rx;
+    q->posted[e.id]=false;
+    /* Validate this completion before recycling the previous frame: a duplicate
+       completion for that held descriptor must still observe posted=false. */
+    if(previous>=0) {
+        uint16_t old=(uint16_t)previous;
+        if(!post_rx(old,true))return fail_device(net.base);
+    }
+    net.held_rx=(int)e.id;
+    frame->data=buffer+NET_HEADER_BYTES;frame->capacity=RX_BUFFER_BYTES-NET_HEADER_BYTES;
+    frame->len=e.len-NET_HEADER_BYTES;
+    if(frame->len<ETHERNET_MIN_BYTES||frame->len>ETHERNET_MAX_BYTES){last_value=frame->len;return fail_device(net.base);}
     return true;
 }

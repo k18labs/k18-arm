@@ -3,9 +3,9 @@
 ## Changes
 
 - Added the fixed-capacity `struct frame` API, Virtio MMIO network driver, and DMA allocation/cache/barrier helpers.
-- The driver only initializes validated FDT MMIO candidates whose magic and device ID identify a network device. It negotiates Virtio 1.x plus MAC, and negotiates mergeable RX only when offered. Header length follows that negotiated feature; merged RX is bounded to one buffer. Invalid queue ownership, indices, lengths, and unsupported header state reset the device and fail closed.
+- The driver only initializes validated FDT MMIO candidates whose magic and device ID identify a network device. It negotiates only Virtio 1.x and MAC, always uses the modern 12-byte network header, and rejects malformed RX headers. Invalid queue ownership, indices, lengths, and unsupported header state reset the device and fail closed.
 - Added fake-register tests for device discovery, unsupported feature handling, queue wrap, descriptor ownership, and RX reposting.
-- Added a QEMU socket-backend smoke test that sends an Ethernet frame and requires the host socket to observe the echoed Ethernet frame.
+- Added a QEMU socket-backend smoke test for an Ethernet frame and host-observed echo. On installed QEMU 10.2.1 this currently fails closed because RX `num_buffers` is zero when mergeable RX is unselected; do not treat the older passing result below as verification of the current strict driver.
 - Added the net-test image and strict payload checks for both normal and network kernels.
 
 ## Verification
@@ -168,3 +168,12 @@ virtio-mmio fake-register and queue tests passed
 QEMU RX echo was not rerun in this cache-layout-only change; the previous
 recorded QEMU 10.2.1 RX-header limitation still applies. `git diff --check`
 reported no whitespace errors.
+
+## Independent re-review (2026-12-01)
+
+The scoped re-review approved the packet cache-line isolation fix. It confirmed
+runtime cache-line alignment, 2,048-byte buffer strides divisible by the largest
+supported line size (256 bytes), fail-closed rejection outside the supported
+16–256-byte range, and test coverage for 128-, 256-, and 512-byte line sizes.
+No additional issues were found in that scoped fix. The QEMU RX echo remains
+unverified, so only the first three Task 3 plan items are marked complete.

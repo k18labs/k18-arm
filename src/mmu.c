@@ -122,6 +122,13 @@ static bool protected(uint64_t va,bool ro,bool exec,uint64_t attr) {
     return (d&VALID)&&((d>>2)&7)==attr&&(((d>>6)&3)==(ro?2:0))&&
            ((d&PXN)!=0)==!exec&&(d&UXN);
 }
+static bool verify_tables(uint64_t *table,unsigned level) {
+    if(!protected((uintptr_t)table,false,false,1))return false;
+    if(level==3)return true;
+    for(size_t i=0;i<512;i++)if((table[i]&3)==3)
+        if(!verify_tables((uint64_t *)(uintptr_t)(table[i]&UINT64_C(0x0000fffffffff000)),level+1))return false;
+    return true;
+}
 bool mmu_verify(const struct boot_info *info,const struct platform *platform) {
     verify_failure=0;
     if(!root||!info||!platform) { verify_failure=1;return false; }
@@ -135,6 +142,14 @@ bool mmu_verify(const struct boot_info *info,const struct platform *platform) {
     else if(!protected(info->identity_base,true,false,1))verify_failure=9;
     else if(!protected(info->memory_map,true,false,1))verify_failure=10;
     else if(!protected(platform->uart,false,false,0))verify_failure=11;
+    else {
+        for(size_t i=0;i<platform->device_count;i++) {
+            const struct platform_device *d=&platform->devices[i];
+            if(!d->size||d->base>UINT64_MAX-d->size||!protected(d->base,false,false,0)||
+               !protected(d->base+d->size-1,false,false,0)){verify_failure=12;break;}
+        }
+        if(!verify_failure&&!verify_tables(root,1))verify_failure=13;
+    }
     return verify_failure==0;
 }
 unsigned mmu_failure_reason(void) { return verify_failure; }

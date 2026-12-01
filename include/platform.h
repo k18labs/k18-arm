@@ -31,6 +31,7 @@ bool mmu_verify(const struct boot_info *info, const struct platform *platform);
 unsigned mmu_failure_reason(void);
 uint64_t timer_now(void);
 uint64_t timer_frequency(void);
+uint64_t timer_ticks_from_ms_at_frequency(uint64_t frequency, uint64_t milliseconds);
 uint64_t timer_ticks_from_ms(uint64_t milliseconds);
 void vectors_install(void);
 

@@ -7,6 +7,7 @@
 static uint64_t uart_base;
 enum { UART_FLAGS=0x18, UART_TX_FULL=1<<5 };
 extern void k18_vectors(void);
+extern void k18_brk_selftest(void);
 
 static void putc(char c) {
     volatile uint32_t *flags=(volatile uint32_t *)(uintptr_t)(uart_base+UART_FLAGS);
@@ -25,11 +26,11 @@ void vectors_install(void) {
 
 void k18_exception_handler(uint64_t esr,uint64_t elr,uint64_t far) {
     uint64_t ec=esr>>26;
-    if(ec==0x3c) { /* Deliberate BRK self-test, reported and resumed. */
+    if(ec==0x3c&&elr==(uintptr_t)k18_brk_selftest&&(esr&0xffff)==0x18) {
         puts("K18 ARM exception handled\r\n");
         elr+=4;__asm__ volatile("msr elr_el1, %0"::"r"(elr));return;
     }
-    puts("K18 ARM synchronous fault ESR=");hex(esr);puts(" ELR=");hex(elr);puts(" FAR=");hex(far);puts("\r\n");
+    puts("K18 ARM terminal fault ESR=");hex(esr);puts(" ELR=");hex(elr);puts(" FAR=");hex(far);puts("\r\n");
     halt();
 }
 
@@ -44,13 +45,17 @@ void kernel_main(const struct boot_info *info) {
     uart_base=p.uart;
     vectors_install();
     uint64_t first=timer_now(), second=timer_now(), hz=timer_frequency();
-    if(!hz||second<first||timer_ticks_from_ms(1000)<hz) { puts("K18 ARM timer failed\r\n");halt(); }
+    if(!hz||second<first||timer_ticks_from_ms(1000)!=hz) { puts("K18 ARM timer failed\r\n");halt(); }
     puts("K18 ARM timer verified\r\n");
     if(!mmu_init(info,&p)) {
         puts("K18 ARM MMU setup failed, check=");hex(mmu_failure_reason());puts("\r\n");halt();
     }
     if(!mmu_verify(info,&p)) { puts("K18 ARM W^X verification failed\r\n");halt(); }
     puts("K18 ARM W^X map verified\r\n");
-    __asm__ volatile("brk #0x18");
+#ifdef K18_TEST_TERMINAL_FAULT
+    __asm__ volatile("brk #0x19");
+#else
+    k18_brk_selftest();
     puts("K18 ARM boot\r\n");
+#endif
 }

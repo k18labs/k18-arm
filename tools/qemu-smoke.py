@@ -12,13 +12,17 @@ import sys
 import tempfile
 import time
 
-MARKER = re.compile(
+BOOT_MARKER = re.compile(
     rb"K18 ARM timer verified\r?\n.*K18 ARM W\^X map verified\r?\n.*K18 ARM exception handled\r?\n.*K18 ARM boot\r?\n",
+    re.DOTALL,
+)
+FAULT_MARKER = re.compile(
+    rb"K18 ARM timer verified\r?\n.*K18 ARM W\^X map verified\r?\n.*K18 ARM terminal fault ESR=.* ELR=.* FAR=.*\r?\n",
     re.DOTALL,
 )
 
 
-def boot(image, qemu, cpu, firmware, variables, timeout):
+def boot(image, qemu, cpu, firmware, variables, timeout, terminal_fault):
     with tempfile.TemporaryDirectory(prefix="k18-qemu-") as directory:
         writable_vars = Path(directory) / "vars.fd"
         shutil.copyfile(variables, writable_vars)
@@ -46,10 +50,12 @@ def boot(image, qemu, cpu, firmware, variables, timeout):
                     sys.stdout.buffer.write(chunk)
                     sys.stdout.buffer.flush()
                     tail += chunk
-                    if MARKER.search(tail):
+                    expected = FAULT_MARKER if terminal_fault else BOOT_MARKER
+                    if expected.search(tail):
                         return
                     tail = tail[-512:]
-                raise RuntimeError("QEMU ended or timed out without the K18 ARM boot marker")
+                expected_name = "terminal fault report" if terminal_fault else "normal boot markers"
+                raise RuntimeError(f"QEMU ended or timed out without the K18 ARM {expected_name}")
             finally:
                 if process.poll() is None:
                     process.terminate()
@@ -71,9 +77,12 @@ def main():
         "AAVMF_VARS", "/usr/share/AAVMF/AAVMF_VARS.fd",
     ))
     parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--terminal-fault", action="store_true",
+                        help="require and stop after the separate terminal-fault test report")
     args = parser.parse_args()
     try:
-        boot(args.image, args.qemu, args.cpu, args.firmware, args.variables, args.timeout)
+        boot(args.image, args.qemu, args.cpu, args.firmware, args.variables, args.timeout,
+             args.terminal_fault)
     except (OSError, RuntimeError) as error:
         parser.exit(1, f"{error}\n")
 

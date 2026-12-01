@@ -83,6 +83,15 @@ k18_vector_entry:
     add     sp, sp, #256
     eret
 
+    .section .text.brk_test,"ax",%progbits
+    .balign 4
+    .global k18_brk_selftest
+    .type k18_brk_selftest, %function
+k18_brk_selftest:
+    brk     #0x18
+    ret
+    .size k18_brk_selftest, . - k18_brk_selftest
+
     .section .bss.stack,"aw",%nobits
     .balign 16
 boot_stack:

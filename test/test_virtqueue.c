@@ -345,12 +345,21 @@ static void test_needs_reset_rejected(void) {
     assert(!virtio_tx(&(struct frame){(uint8_t[60]){0}, 60, 60}));assert(fake.status == 0);
 }
 
-static void test_rx_num_buffers_must_be_one(void) {
-    fake_reset();struct platform_device d = candidate();assert(virtio_net_init(&d));
-    struct desc *desc = desc_for(0);uint8_t *buffer = (uint8_t *)(uintptr_t)desc[0].addr;
-    memset(buffer, 0, NET_HDR_SIZE);buffer[10]=2;
-    struct used_area *used = used_for(0);
-    used->ring[0]=(struct used_elem){0,NET_HDR_SIZE+60};used->idx=1;
+static void test_rx_num_buffers_when_mrg_unselected(void) {
+    for(unsigned count=0;count<=1;count++) {
+        fake_reset();fake.features|=VIRTIO_NET_F_MRG_RXBUF;
+        struct platform_device d=candidate();assert(virtio_net_init(&d));
+        assert(!(fake.driver_features&VIRTIO_NET_F_MRG_RXBUF));
+        struct desc *desc=desc_for(0);uint8_t *buffer=(uint8_t *)(uintptr_t)desc[0].addr;
+        memset(buffer,0,NET_HDR_SIZE);buffer[10]=(uint8_t)count;
+        struct used_area *used=used_for(0);
+        used->ring[0]=(struct used_elem){0,NET_HDR_SIZE+60};used->idx=1;
+        struct frame rx={0};assert(virtio_rx(&rx));assert(rx.len==60);
+    }
+    fake_reset();struct platform_device d=candidate();assert(virtio_net_init(&d));
+    struct desc *desc=desc_for(0);uint8_t *buffer=(uint8_t *)(uintptr_t)desc[0].addr;
+    memset(buffer,0,NET_HDR_SIZE);buffer[10]=2;
+    struct used_area *used=used_for(0);used->ring[0]=(struct used_elem){0,NET_HDR_SIZE+60};used->idx=1;
     struct frame rx={0};assert(!virtio_rx(&rx));assert(fake.status==0);
     assert(virtio_net_last_value()==3);
 }
@@ -390,7 +399,7 @@ int main(void) {
     test_duplicate_rx_completion_fails_closed();
     test_bad_tx_length_fails_closed();
     test_needs_reset_rejected();
-    test_rx_num_buffers_must_be_one();
+    test_rx_num_buffers_when_mrg_unselected();
     test_avail_and_used_counter_rollover();
     puts("virtio-mmio fake-register and queue tests passed");
     return 0;

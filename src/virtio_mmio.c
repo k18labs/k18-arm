@@ -64,7 +64,7 @@ struct virtqueue {
 };
 struct net_device {
     uint64_t base;
-    bool online;
+    bool online, mergeable_rx;
     struct virtqueue rx, tx;
     uint8_t *rx_buffers, *tx_buffers;
     uint8_t mac[6];
@@ -217,7 +217,7 @@ bool virtio_net_init(const struct platform_device *device) {
     uint64_t base=device->base;
     if(mmio_read32(base,MMIO_MAGIC)!=VIRTIO_MMIO_MAGIC)return false;
     if(mmio_read32(base,MMIO_DEVICE_ID)!=VIRTIO_DEVICE_NET)return false;
-    net.base=base;net.online=false;net.held_rx=-1;
+    net.base=base;net.online=false;net.mergeable_rx=false;net.held_rx=-1;
     reset_device(base);
     if(mmio_read32(base,MMIO_STATUS)!=0||mmio_read32(base,MMIO_VERSION)!=2)return init_fail(base,2);
     mmio_write32(base,MMIO_STATUS,STATUS_ACK);
@@ -230,6 +230,7 @@ bool virtio_net_init(const struct platform_device *device) {
     uint64_t required=VIRTIO_F_VERSION_1|VIRTIO_NET_F_MAC;
     if((features&required)!=required)return init_fail(base,3);
     uint64_t selected=required;
+    net.mergeable_rx=(selected&VIRTIO_NET_F_MRG_RXBUF)!=0;
     mmio_write32(base,MMIO_DRIVER_FEATURES_SEL,0);
     mmio_write32(base,MMIO_DRIVER_FEATURES,(uint32_t)selected);
     mmio_write32(base,MMIO_DRIVER_FEATURES_SEL,1);
@@ -328,7 +329,7 @@ bool virtio_rx(struct frame *frame) {
     uint8_t *buffer=net.rx_buffers+(size_t)e.id*RX_BUFFER_BYTES;
     dma_invalidate(buffer,e.len);dma_read_barrier();
     if(buffer[0]||buffer[1]){last_value=1;return fail_device(net.base);}
-    if(buffer[10]!=1||buffer[11]){
+    if(buffer[10]>1||buffer[11]||(net.mergeable_rx&&!buffer[10])){
         last_value=(!buffer[10]&&!buffer[11])?2:3;
         return fail_device(net.base);
     }

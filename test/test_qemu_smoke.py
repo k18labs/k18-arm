@@ -5,22 +5,22 @@ import tempfile
 import unittest
 
 
+REPORT = (
+    b"K18 ARM timer verified\r\n"
+    b"K18 ARM W^X map verified\r\n"
+    b"K18 ARM terminal fault ESR=00000000f2000019 "
+    b"ELR=000000004ea575a4 FAR=0000000000000000\r\n"
+)
+
+
 class QemuSmokeHarnessTests(unittest.TestCase):
-    def test_repeated_terminal_fault_report_fails_halt_observation(self):
-        report = (
-            b"K18 ARM timer verified\r\n"
-            b"K18 ARM W^X map verified\r\n"
-            b"K18 ARM terminal fault ESR=00000000f2000019 "
-            b"ELR=000000004ea575a4 FAR=0000000000000000\r\n"
-        )
+    def run_fake_qemu(self, *writes):
         script = "\n".join((
             "#!/usr/bin/env python3",
-            "import sys, time",
-            f"sys.stdout.buffer.write({report!r})",
-            "sys.stdout.buffer.flush()",
-            "time.sleep(0.05)",
-            f"sys.stdout.buffer.write({report!r})",
-            "sys.stdout.buffer.flush()",
+            "import os, time",
+            f"for data in {writes!r}:",
+            "    os.write(1, data)",
+            "    time.sleep(0.05)",
             "time.sleep(5)",
         ))
         harness = Path(__file__).parents[1] / "tools" / "qemu-smoke.py"
@@ -32,14 +32,27 @@ class QemuSmokeHarnessTests(unittest.TestCase):
             image, firmware, variables = (root / name for name in ("image", "firmware", "vars"))
             for path in (image, firmware, variables):
                 path.write_bytes(b"fixture")
-            result = subprocess.run(
+            return subprocess.run(
                 [sys.executable, str(harness), str(image), "--qemu", str(fake_qemu),
                  "--firmware", str(firmware), "--variables", str(variables),
                  "--terminal-fault", "--timeout", "2", "--fault-observe-seconds", "0.5"],
                 capture_output=True, text=True, timeout=4,
             )
+
+    def test_repeated_terminal_fault_report_fails_halt_observation(self):
+        result = self.run_fake_qemu(REPORT, REPORT)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("repeated terminal-fault report", result.stderr)
+
+    def test_coalesced_fault_report_and_continuation_fail(self):
+        result = self.run_fake_qemu(REPORT + b"K18 ARM terminal fault continued\r\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("continuation", result.stderr)
+
+    def test_coalesced_fault_report_and_extra_line_fail(self):
+        result = self.run_fake_qemu(REPORT + b"unexpected serial line\r\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected serial output", result.stderr)
 
 
 if __name__ == "__main__":

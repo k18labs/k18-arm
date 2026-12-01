@@ -16,13 +16,13 @@ BOOT_MARKER = re.compile(
     rb"K18 ARM timer verified\r?\n.*K18 ARM W\^X map verified\r?\n.*K18 ARM exception handled\r?\n.*K18 ARM boot\r?\n",
     re.DOTALL,
 )
-FAULT_MARKER = re.compile(
-    rb"K18 ARM timer verified\r?\n.*K18 ARM W\^X map verified\r?\n.*K18 ARM terminal fault ESR=.* ELR=.* FAR=.*\r?\n",
-    re.DOTALL,
+FAULT_PREAMBLE = re.compile(
+    rb"K18 ARM timer verified\r?\n.*K18 ARM W\^X map verified\r?\n", re.DOTALL,
 )
 FAULT_CONTINUATION = b"K18 ARM terminal fault continued\r\n"
 FAULT_REPORT = re.compile(
-    rb"K18 ARM terminal fault ESR=[0-9a-fA-F]+ ELR=[0-9a-fA-F]+ FAR=[0-9a-fA-F]+\r?\n"
+    rb"^K18 ARM terminal fault ESR=[0-9a-fA-F]{16} ELR=[0-9a-fA-F]{16} FAR=[0-9a-fA-F]{16}\r?\n",
+    re.MULTILINE,
 )
 
 
@@ -60,9 +60,7 @@ def boot(image, qemu, cpu, firmware, variables, timeout, terminal_fault, fault_o
                     if fault_observe_deadline is not None:
                         if process.poll() is not None:
                             raise RuntimeError("QEMU exited after the terminal-fault report")
-                        remaining = fault_observe_deadline - time.monotonic()
-                        if remaining <= 0:
-                            return
+                        remaining = max(0, fault_observe_deadline - time.monotonic())
                     else:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
@@ -86,17 +84,13 @@ def boot(image, qemu, cpu, firmware, variables, timeout, terminal_fault, fault_o
                             error = terminal_fault_output_error(chunk)
                             if error:
                                 raise RuntimeError(error)
-                        else:
-                            marker = FAULT_MARKER.search(tail)
-                            if marker:
-                                reports = list(FAULT_REPORT.finditer(tail))
-                                if len(reports) != 1:
-                                    raise RuntimeError("repeated terminal-fault report before halt observation")
-                                if marker.end() != len(tail):
-                                    error = terminal_fault_output_error(tail[marker.end():])
-                                    if error:
-                                        raise RuntimeError(error)
-                                fault_observe_deadline = time.monotonic() + fault_observe_seconds
+                        elif report := FAULT_REPORT.search(tail):
+                            if not FAULT_PREAMBLE.search(tail, 0, report.start()):
+                                raise RuntimeError("terminal fault occurred before timer and W^X verification")
+                            error = terminal_fault_output_error(tail[report.end():])
+                            if error:
+                                raise RuntimeError(error)
+                            fault_observe_deadline = time.monotonic() + fault_observe_seconds
                     elif BOOT_MARKER.search(tail):
                         return
                     tail = tail[-512:]

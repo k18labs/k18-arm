@@ -105,3 +105,17 @@ Passed on 2026-12-01:
 - `git diff --check` — passed.
 
 Task 2 remains subject to independent re-review; Tasks 3–8 remain outstanding.
+
+## Review fix round 4/5
+
+The QEMU runner now identifies the first complete fault report by its line ending and three sixteen-digit register values. It checks the ordered timer and W^X markers before that report. Every subsequent byte passes through the halt-observation check, including bytes received alongside the first report and bytes queued when the observation deadline expires.
+
+The fake QEMU writes each coalesced fixture to the pipe with a single `os.write`. One fixture adds the handler's continuation message and one adds an ordinary line. The previous regression also sends a second report in a later write.
+
+### Verification for round 4
+
+- Before the runner fix, `python3 -m unittest discover -s test -p test_qemu_smoke.py -v` reported `FAILED (failures=2)`. Each coalesced case failed with `AssertionError: 0 == 0` because the runner returned success. The delayed repeated-report case passed.
+- After the runner fix, the same command reported `Ran 3 tests in 0.344s` and `OK`.
+- `make clean all test qemu-check size-check` exited 0. The host fixture output was `FDT bounds, availability, translation, and multi-range tests passed`, `allocator excludes separate loader and live handoff pages`, and `timer deadline conversion tests passed`. Python reported `Ran 11 tests in 1.434s` and `OK`.
+- The normal QEMU run emitted `K18 ARM timer verified`, `K18 ARM W^X map verified`, `K18 ARM exception handled`, and `K18 ARM boot` in order. The fault image emitted the first two markers followed by `K18 ARM terminal fault ESR=00000000f2000019 ELR=000000004ea575ac FAR=0000000000000000`. QEMU stayed alive with a quiet serial pipe through the 1.5-second observation.
+- The normal image measured `System payload 15311 bytes (kernel 15288, identity 23)`. The fault image measured `System payload 15327 bytes (kernel 15304, identity 23)`.

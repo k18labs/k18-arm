@@ -16,7 +16,7 @@ struct arm_drbg_state {
 
 static struct arm_drbg_state drbg;
 
-#if defined(K18_DRBG_HOST_TEST)
+#if defined(K18_DRBG_HOST_TEST) || defined(K18_DRBG_QEMU_TEST)
 extern bool arm_drbg_test_rndr_supported(void);
 extern bool arm_drbg_test_rndr_read(uint64_t *value);
 static bool rndr_supported(void) { return arm_drbg_test_rndr_supported(); }
@@ -26,6 +26,13 @@ extern bool arm_rndr_supported(void);
 extern bool arm_rndr_read(uint64_t *value);
 static bool rndr_supported(void) { return arm_rndr_supported(); }
 static bool rndr_read(uint64_t *value) { return arm_rndr_read(value); }
+#endif
+
+#if defined(__aarch64__) && !defined(K18_DRBG_HOST_TEST)
+extern bool arm_crypto_platform_ready(void);
+static bool crypto_platform_ready(void) { return arm_crypto_platform_ready(); }
+#else
+static bool crypto_platform_ready(void) { return true; }
 #endif
 
 static void secure_zero(void *pointer, size_t bytes)
@@ -118,8 +125,10 @@ static bool reseed_from_rndr(void)
 bool arm_drbg_seed(const uint8_t seed[32])
 {
     uint8_t staged[32];
-    if (!seed)
+    if (!seed || !crypto_platform_ready()) {
+        clear_state();
         return false;
+    }
     for (unsigned i = 0; i < sizeof(staged); ++i)
         staged[i] = seed[i];
     clear_state();
@@ -138,8 +147,10 @@ bool arm_drbg_seed(const uint8_t seed[32])
 bool arm_drbg_reseed(const uint8_t seed[32])
 {
     uint8_t staged[32];
-    if (!seed)
+    if (!seed || !crypto_platform_ready()) {
+        clear_state();
         return false;
+    }
     for (unsigned i = 0; i < sizeof(staged); ++i)
         staged[i] = seed[i];
     if (!drbg.initialized || !bytes_nonzero(staged, sizeof(staged)) ||
@@ -157,10 +168,10 @@ bool arm_drbg_generate(uint8_t *out, size_t length)
 {
     static const uint8_t zero_provided[32] = {0};
     if (length == 0)
-        return true;
+        return crypto_platform_ready();
     if (!out || length > DRBG_MAX_REQUEST_BYTES)
         return false;
-    if (!drbg.initialized) {
+    if (!crypto_platform_ready() || !drbg.initialized) {
         secure_zero(out, length);
         return false;
     }

@@ -24,7 +24,7 @@ _Static_assert(sizeof(struct boot_info) == 15 * sizeof(uint64_t), "boot ABI shap
 _Static_assert(offsetof(struct boot_info, rng_seed) == 11 * sizeof(uint64_t),
                "boot RNG seed ABI offset");
 
-void kernel_entry(const struct boot_info *info);
-void kernel_main(const struct boot_info *info);
+void kernel_entry(struct boot_info *info);
+void kernel_main(struct boot_info *info);
 
 #endif

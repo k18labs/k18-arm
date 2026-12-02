@@ -5,8 +5,8 @@
 
 enum {
     PAGE_SIZE = 4096,
-#ifdef K18_TEST_NET
-    /* Test-only loader for the over-budget protocol smoke kernel. */
+#if defined(K18_TEST_NET) || defined(K18_TEST_CRYPTO)
+    /* Test-only loader for over-budget protocol and crypto smoke kernels. */
     KERNEL_FILE_LIMIT = 65536,
 #else
     KERNEL_FILE_LIMIT = 17999,
@@ -594,7 +594,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system_table)
     if (status == EFI_SUCCESS)
         status = exit_with_map(boot, image, info, &attempted_exit);
     if (status == EFI_SUCCESS) {
-        ((void (*)(const struct boot_info *))(uintptr_t)entry)(info);
+        ((void (*)(struct boot_info *))(uintptr_t)entry)(info);
         halt();
     }
     if (attempted_exit)

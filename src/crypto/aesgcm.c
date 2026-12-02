@@ -17,6 +17,13 @@ extern void arm_aes128_encrypt_block_hw(uint8_t out[16], const uint8_t in[16],
 extern void arm_pmull_64(uint64_t a, uint64_t b, uint64_t product[2]);
 #endif
 
+#if defined(__aarch64__) && !defined(K18_AES_HOST_TEST)
+extern bool arm_crypto_platform_ready(void);
+static bool crypto_hardware_ready(void) { return arm_crypto_platform_ready(); }
+#else
+static bool crypto_hardware_ready(void) { return true; }
+#endif
+
 static void secure_zero(void *p, size_t len);
 
 static uint8_t gf8_mul(uint8_t a, uint8_t b) {
@@ -140,6 +147,7 @@ static void aes128_encrypt(uint8_t out[16], const uint8_t in[16],
 bool arm_aes128_encrypt_block(uint8_t out[16], const uint8_t key[16],
                               const uint8_t input[16]) {
     if (!out || !key || !input) return false;
+    if (!crypto_hardware_ready()) return false;
     uint8_t key_copy[16], input_copy[16], result[16];
     uint8_t round_keys[AES128_RK_BYTES];
     memcpy(key_copy, key, sizeof(key_copy));
@@ -378,6 +386,7 @@ bool arm_aes128_gcm_seal(uint8_t *ciphertext, uint8_t tag[16],
                          const uint8_t *plaintext, size_t plaintext_len) {
     if (!common_args(tag, key, nonce, aad, aad_len, plaintext, plaintext_len, ciphertext))
         return false;
+    if (!crypto_hardware_ready()) return false;
     if (ciphertext != plaintext && range_overlap(ciphertext, plaintext_len, plaintext, plaintext_len))
         return false;
     uint8_t round_keys[AES128_RK_BYTES];
@@ -398,6 +407,7 @@ bool arm_aes128_gcm_open(uint8_t *plaintext, const uint8_t key[16],
                          size_t ciphertext_len, const uint8_t tag[16]) {
     if (!common_args(tag, key, nonce, aad, aad_len, ciphertext, ciphertext_len, plaintext))
         return false;
+    if (!crypto_hardware_ready()) return false;
     if (plaintext != ciphertext && range_overlap(plaintext, ciphertext_len, ciphertext, ciphertext_len))
         return false;
     uint8_t round_keys[AES128_RK_BYTES], expected[16];

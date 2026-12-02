@@ -58,4 +58,8 @@ bool arm_drbg_seed(const uint8_t seed[32]);
 bool arm_drbg_generate(uint8_t *out, size_t len);
 bool arm_drbg_reseed(const uint8_t seed[32]);
 
+/* Validate AES/PMULL/RNDR, enable SIMD at EL1, and seed the DRBG from UEFI. */
+bool arm_crypto_platform_init(const uint8_t seed[32]);
+bool arm_crypto_platform_ready(void);
+
 #endif

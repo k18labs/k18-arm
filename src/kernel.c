@@ -10,6 +10,9 @@
 #include "virtio.h"
 #include "net.h"
 #endif
+#ifdef K18_TEST_CRYPTO
+#include "crypto.h"
+#endif
 
 static uint64_t uart_base;
 enum { UART_FLAGS=0x18, UART_TX_FULL=1<<5 };
@@ -34,8 +37,12 @@ void vectors_install(void) {
 }
 
 void k18_exception_handler(uint64_t esr,uint64_t elr,uint64_t far) {
-#if defined(K18_TEST_VIRTIO)||defined(K18_TEST_NET)
+#if defined(K18_TEST_VIRTIO)||defined(K18_TEST_NET)||defined(K18_TEST_CRYPTO)
+#ifdef K18_TEST_CRYPTO
+    puts("K18 ARM crypto exception ESR=");hex(esr);puts(" ELR=");hex(elr);puts(" FAR=");hex(far);puts("\r\n");
+#else
     (void)esr;(void)elr;(void)far;
+#endif
     halt();
 #else
     uint64_t ec=esr>>26;
@@ -78,6 +85,75 @@ static void network_protocol_smoke(const struct platform *platform) {
 }
 #endif
 
+#ifdef K18_TEST_CRYPTO
+static bool equal_bytes(const uint8_t *a,const uint8_t *b,size_t n) {
+    uint8_t diff=0;for(size_t i=0;i<n;i++)diff|=(uint8_t)(a[i]^b[i]);return diff==0;
+}
+static void clear_seed(uint8_t seed[32]) {
+    volatile uint8_t *p=seed;
+    for(size_t i=0;i<32;i++)p[i]=0;
+}
+static void crypto_smoke(const struct boot_info *info,uint8_t seed[32]) {
+    puts("K18 ARM crypto init start base=");hex(info->kernel_base);puts(" size=");hex(info->kernel_size);puts("\r\n");
+    uint64_t isar0;
+    __asm__ volatile("mrs %0, ID_AA64ISAR0_EL1":"=r"(isar0));
+    puts("K18 ARM crypto AES=");hex((isar0>>4)&15);puts(" DRBG RNG=test-injected\r\n");
+    if(!arm_crypto_platform_init(seed)) {
+        clear_seed(seed);puts("K18 ARM crypto init failed\r\n");halt();
+    }
+    clear_seed(seed);
+    puts("K18 ARM crypto init ready\r\n");
+
+    static const uint8_t abc[]={'a','b','c'};
+    static const uint8_t sha_expected[32]={
+        0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+        0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad};
+    uint8_t digest[32];
+    if(!arm_sha256(digest,abc,sizeof(abc))||!equal_bytes(digest,sha_expected,sizeof(digest)))
+        {puts("K18 ARM crypto SHA failed\r\n");halt();}
+    puts("K18 ARM crypto SHA passed\r\n");
+
+    static const uint8_t aes_cipher_expected[16]={
+        0x03,0x88,0xda,0xce,0x60,0xb6,0xa3,0x92,0xf3,0x28,0xc2,0xb9,0x71,0xb2,0xfe,0x78};
+    static const uint8_t aes_tag_expected[16]={
+        0xab,0x6e,0x47,0xd4,0x2c,0xec,0x13,0xbd,0xf5,0x3a,0x67,0xb2,0x12,0x57,0xbd,0xdf};
+    uint8_t key[16]={0},nonce[12]={0},plain[16]={0},cipher[16],tag[16],opened[16];
+    if(!arm_aes128_gcm_seal(cipher,tag,key,nonce,NULL,0,plain,sizeof(plain))||
+       !equal_bytes(cipher,aes_cipher_expected,sizeof(cipher))||
+       !equal_bytes(tag,aes_tag_expected,sizeof(tag))||
+       !arm_aes128_gcm_open(opened,key,nonce,NULL,0,cipher,sizeof(cipher),tag)||
+       !equal_bytes(opened,plain,sizeof(plain)))
+        {puts("K18 ARM crypto AES/PMULL failed\r\n");halt();}
+    puts("K18 ARM crypto AES/PMULL passed\r\n");
+
+    static const uint8_t x_scalar[32]={
+        0x77,0x07,0x6d,0x0a,0x73,0x18,0xa5,0x7d,0x3c,0x16,0xc1,0x72,0x51,0xb2,0x66,0x45,
+        0xdf,0x4c,0x2f,0x87,0xeb,0xc0,0x99,0x2a,0xb1,0x77,0xfb,0xa5,0x1d,0xb9,0x2c,0x2a};
+    static const uint8_t x_expected[32]={
+        0x85,0x20,0xf0,0x09,0x89,0x30,0xa7,0x54,0x74,0x8b,0x7d,0xdc,0xb4,0x3e,0xf7,0x5a,
+        0x0d,0xbf,0x3a,0x0d,0x26,0x38,0x1a,0xf4,0xeb,0xa4,0xa9,0x8e,0xaa,0x9b,0x4e,0x6a};
+    uint8_t x_public[32];arm_x25519_public(x_public,x_scalar);
+    if(!equal_bytes(x_public,x_expected,sizeof(x_public)))
+        {puts("K18 ARM crypto X25519 failed\r\n");halt();}
+    puts("K18 ARM crypto X25519 passed\r\n");
+
+    uint8_t d[32]={0},k[32]={0},z[32]={0},signature[64];d[31]=1;k[31]=1;
+    if(!arm_p256_sign(signature,d,k,z)||!equal_bytes(signature,signature+32,32))
+        {puts("K18 ARM crypto P-256 failed\r\n");halt();}
+    puts("K18 ARM crypto P-256 passed\r\n");
+
+    uint8_t random[8],any=0;
+    for(unsigned i=0;i<65;i++) {
+        if(!arm_drbg_generate(random,sizeof(random)))
+            {puts("K18 ARM crypto DRBG test RNG failed\r\n");halt();}
+        for(size_t j=0;j<sizeof(random);j++)any|=random[j];
+    }
+    if(!any){puts("K18 ARM crypto DRBG failed\r\n");halt();}
+    puts("K18 ARM crypto verified\r\n");
+    halt();
+}
+#endif
+
 #ifdef K18_TEST_VIRTIO
 static bool test_frame(const struct frame *frame) {
     static const uint8_t marker[]="K18ARM-TEST-FRAME";
@@ -110,20 +186,46 @@ static void virtio_frame_smoke(const struct platform *platform) {
 }
 #endif
 
-void kernel_main(const struct boot_info *info) {
-    if(!info||!info->memory_map||info->descriptor_size<40||
+void kernel_main(struct boot_info *info) {
+#ifdef K18_TEST_CRYPTO
+    if(!info)return;
+    uint8_t crypto_seed[32];
+    for(size_t i=0;i<sizeof(crypto_seed);i++)crypto_seed[i]=info->rng_seed[i];
+    clear_seed(info->rng_seed);
+#else
+    if(!info)return;
+#endif
+    if(!info->memory_map||info->descriptor_size<40||
        info->memory_map_size<info->descriptor_size||
        info->memory_map_size%info->descriptor_size||!info->fdt||!info->fdt_size||
        !info->kernel_base||!info->kernel_size||!info->site_base||!info->site_size||
-       !info->identity_base||!info->identity_size) return;
+       !info->identity_base||!info->identity_size) {
+#ifdef K18_TEST_CRYPTO
+        clear_seed(crypto_seed);
+#endif
+        return;
+    }
     struct platform p;
-    if(!fdt_init((const void *)(uintptr_t)info->fdt,(size_t)info->fdt_size,&p))return;
+    if(!fdt_init((const void *)(uintptr_t)info->fdt,(size_t)info->fdt_size,&p)) {
+#ifdef K18_TEST_CRYPTO
+        clear_seed(crypto_seed);
+#endif
+        return;
+    }
     uart_base=p.uart;
     vectors_install();
     uint64_t first=timer_now(), second=timer_now(), hz=timer_frequency();
-    if(!hz||second<first||timer_ticks_from_ms(1000)!=hz) { puts("K18 ARM timer failed\r\n");halt(); }
+    if(!hz||second<first||timer_ticks_from_ms(1000)!=hz) {
+#ifdef K18_TEST_CRYPTO
+        clear_seed(crypto_seed);
+#endif
+        puts("K18 ARM timer failed\r\n");halt();
+    }
     puts("K18 ARM timer verified\r\n");
     if(!mmu_init(info,&p)) {
+#ifdef K18_TEST_CRYPTO
+        clear_seed(crypto_seed);
+#endif
 #ifdef K18_TEST_VIRTIO
         puts("K18 ARM MMU setup failed\r\n");
 #else
@@ -131,10 +233,17 @@ void kernel_main(const struct boot_info *info) {
 #endif
         halt();
     }
-    if(!mmu_verify(info,&p)) { puts("K18 ARM W^X verification failed\r\n");halt(); }
+    if(!mmu_verify(info,&p)) {
+#ifdef K18_TEST_CRYPTO
+        clear_seed(crypto_seed);
+#endif
+        puts("K18 ARM W^X verification failed\r\n");halt();
+    }
     puts("K18 ARM W^X map verified\r\n");
 #ifdef K18_TEST_NET
     network_protocol_smoke(&p);
+#elif defined(K18_TEST_CRYPTO)
+    crypto_smoke(info,crypto_seed);
 #elif defined(K18_TEST_VIRTIO)
     virtio_frame_smoke(&p);
 #else

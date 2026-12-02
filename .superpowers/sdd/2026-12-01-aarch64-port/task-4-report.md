@@ -73,9 +73,9 @@ The production boot kernel and Task 3 network test kernel pass at 15,311 and 17,
 ## DHCP server-validation and renewal fix
 
 - DHCP input now receives the Ethernet source MAC. An OFFER is accepted only from a direct on-link server whose IPv4 source equals option 54; relay replies (`giaddr != 0`) are explicitly unsupported and ignored. The accepted server MAC is retained for renewals.
-- ACK and NAK messages are checked for a valid direct server identity before lease fields are changed. During SELECTING/REQUESTING and T1 RENEWING, the server identifier must match the selected server. During T2 REBINDING, another direct on-link server may answer, as DHCP rebinding permits; that response must still have a matching source IP/server identifier and on-link subnet.
+- ACK and NAK messages are checked for a valid direct server identity before lease fields are changed. During SELECTING/REQUESTING and T1 RENEWING, both server identifier/source IP and Ethernet source MAC must match the selected server. A NAK is validated by identity alone, so standard `yiaddr=0` NAKs without mask options are accepted. During T2 REBINDING, the selected server still requires its saved MAC; a different direct on-link server may answer, as DHCP rebinding permits, and must have a matching source IP/server identifier and subnet.
 - T1 sends DHCPREQUEST with `ciaddr`, the lease IP as source, and unicast Ethernet/IP destinations to the learned server. T2 sends DHCPREQUEST with `ciaddr`, broadcast flag, and Ethernet/IP broadcast destinations. Neither renewal includes option 50 or 54. Server-provided options 58/59 are honored only when `0 < T1 < T2 < lease`; otherwise ACK is ignored without changing the current lease. Defaults are half lease and seven-eighths lease.
-- Added host coverage for rogue ACK/NAK rejection, selected-server ACK/NAK, renewal ACK, T1 unicast L2/L3 framing, T2 broadcast framing and options, and acceptance of a direct-server ACK while rebinding.
+- Added host coverage for rogue ACK/NAK rejection, same-IP/server-ID replies with a mismatched MAC, selected-server ACK/NAK including a zero-yiaddr/maskless NAK, renewal ACK, T1 unicast L2/L3 framing, T2 broadcast framing/options, and acceptance of a valid alternate direct server while rebinding.
 
 Commands and results:
 
@@ -90,3 +90,20 @@ make size-check
 ```
 
 The QEMU network harness currently advertises a 60-second lease and its protocol kernel halts after TCP success, while the smoke deadline is shorter than T1. QEMU T1/T2 renewal therefore remains unverified. DHCP relay and off-link DHCP servers are unsupported by design; a router or neighbor-resolution path is not implemented for renewal unicast.
+
+### DHCP review follow-up
+
+- Selected-server ACK/NAK validation now compares both source IP/server identifier and Ethernet source MAC against the OFFER's saved server identity during REQUESTING and RENEWING. During REBINDING, the same server still requires its saved MAC; a different direct on-link server can answer if its identifier/source IP and subnet match.
+- NAKs validate server identity without requiring `yiaddr` or subnet options, allowing the standard zero-yiaddr, maskless NAK form. Added regressions for same-IP/server-ID wrong-MAC ACK, realistic NAK acceptance/lease clearing, and alternate direct-server ACK during T2.
+
+Follow-up verification:
+
+```sh
+make clean all test net-objects qemu-check
+# exit 0; host suite, QEMU boot/fault, Virtio echo, and DHCP/TCP protocol smoke passed
+clang -DK18_NET_HOST_TEST -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g -Iinclude -Isrc/net test/test_net.c src/net/arp.c src/net/checksum.c src/net/dhcp.c src/net/ethernet.c src/net/ipv4.c src/net/memory.c src/net/tcp.c -o build/test_net_asan && build/test_net_asan
+# Ethernet, DHCP, IPv4, TCP, checksum tests passed
+make size-check
+# expected exit 2; production 15,311 bytes and Task3 network image 17,999 bytes;
+# Task4 test payload 24,111 bytes (6,111 over the strict cap)
+```

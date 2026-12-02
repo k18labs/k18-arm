@@ -111,15 +111,24 @@ static void set_dhcp_reply_server(uint8_t *f,uint32_t ip,const uint8_t mac[6]) {
         if(code==54&&n==4){b[i]=(uint8_t)(ip>>24);b[i+1]=(uint8_t)(ip>>16);b[i+2]=(uint8_t)(ip>>8);b[i+3]=(uint8_t)ip;return;}i+=n; }
     assert(!"missing DHCP server identifier");
 }
+static void make_minimal_nak(uint8_t *f) {
+    uint8_t *b=f+42;b[16]=b[17]=b[18]=b[19]=0;
+    size_t i=240;b[i++]=53;b[i++]=1;b[i++]=6;b[i++]=54;b[i++]=4;
+    b[i++]=192;b[i++]=0;b[i++]=2;b[i++]=1;b[i]=255;
+}
 static void test_dhcp_server_validation_and_timers(void) {
     uint8_t f[400],other_mac[6]={0x02,1,2,3,4,5};uint32_t address=0;
     reset();size_t n=dhcp_reply(f,DHCP_OFFER);net_input(f,n);
+    n=dhcp_reply(f,DHCP_ACK);set_dhcp_reply_server(f,ip4(192,0,2,1),other_mac);f[58]=192;f[59]=0;f[60]=2;f[61]=77;net_input(f,n);
+    assert(!net_address(&address,NULL,NULL)); /* matching server ID/IP but wrong L2 identity */
     n=dhcp_reply(f,DHCP_ACK);set_dhcp_reply_server(f,ip4(192,0,2,9),other_mac);net_input(f,n);
     assert(!net_address(&address,NULL,NULL)); /* rogue ACK cannot bind */
     n=dhcp_reply(f,DHCP_ACK);net_input(f,n);assert(net_address(&address,NULL,NULL));
     now_ms=30000;sent_len=0;net_poll();assert(!memcmp(sent,peer_mac,6));
     n=dhcp_reply(f,6);set_dhcp_reply_server(f,ip4(192,0,2,9),other_mac);net_input(f,n);
     assert(net_address(&address,NULL,NULL)&&address==ip4(192,0,2,55)); /* rogue NAK cannot clear a renewing lease */
+    n=dhcp_reply(f,DHCP_ACK);set_dhcp_reply_server(f,ip4(192,0,2,1),other_mac);f[58]=192;f[59]=0;f[60]=2;f[61]=77;net_input(f,n);
+    assert(net_address(&address,NULL,NULL)&&address==ip4(192,0,2,55)); /* selected IP/ID with the wrong MAC is rejected */
     n=dhcp_reply(f,DHCP_ACK);set_dhcp_reply_server(f,ip4(192,0,2,9),other_mac);f[58]=192;f[59]=0;f[60]=2;f[61]=77;net_input(f,n);
     assert(net_address(&address,NULL,NULL)&&address==ip4(192,0,2,55)); /* rogue ACK cannot replace the lease */
     n=dhcp_reply(f,DHCP_ACK);sent_len=0;net_input(f,n);assert(net_address(&address,NULL,NULL)); /* selected-server renewal ACK */
@@ -128,7 +137,7 @@ static void test_dhcp_server_validation_and_timers(void) {
 
     reset();n=dhcp_reply(f,DHCP_OFFER);net_input(f,n);n=dhcp_reply(f,DHCP_ACK);net_input(f,n);
     now_ms=30000;net_poll();
-    n=dhcp_reply(f,6);sent_len=0;net_input(f,n);assert(sent_len>42);assert(!net_address(&address,NULL,NULL)); /* selected-server NAK accepted */
+    n=dhcp_reply(f,6);make_minimal_nak(f);sent_len=0;net_input(f,n);assert(sent_len>42);assert(!net_address(&address,NULL,NULL)); /* zero-yiaddr, no-mask selected-server NAK accepted */
 
     reset();n=dhcp_reply(f,DHCP_OFFER);net_input(f,n);n=dhcp_reply(f,DHCP_ACK);net_input(f,n);
     now_ms=52000;sent_len=0;net_poll();assert(sent_len>42);
@@ -138,7 +147,8 @@ static void test_dhcp_server_validation_and_timers(void) {
     uint8_t opt[4];size_t optlen=0;
     assert(!dhcp_option(sent,sent_len,50,opt,sizeof(opt),&optlen));
     assert(!dhcp_option(sent,sent_len,54,opt,sizeof(opt),&optlen));
-    n=dhcp_reply(f,DHCP_ACK);net_input(f,n);assert(net_address(&address,NULL,NULL)); /* rebinding ACK */
+    n=dhcp_reply(f,DHCP_ACK);set_dhcp_reply_server(f,ip4(192,0,2,9),other_mac);net_input(f,n);
+    assert(net_address(&address,NULL,NULL)); /* valid alternate on-link server ACK during rebinding */
 }
 static size_t tcp_packet(uint8_t *f,uint32_t seq,uint32_t ack,uint8_t flags,const uint8_t *data,size_t n) {
     uint8_t t[64]={0};t[0]=0x30;t[1]=0x39;t[2]=0;t[3]=80;

@@ -57,12 +57,16 @@ static bool read_options(const uint8_t *p,size_t len,uint8_t *type,uint32_t *ser
     }
     return end&&seen[53];
 }
-static bool valid_direct_server(uint32_t src,uint32_t server,const uint8_t *mac,
-                                uint32_t offered,uint32_t mask,const uint8_t *b) {
+static bool valid_server_identity(uint32_t src,uint32_t server,const uint8_t *mac,const uint8_t *b) {
     uint8_t any=0;for(unsigned i=0;i<6;i++)any|=mac[i];
     /* Relayed DHCP is deliberately unsupported: accept only a direct, on-link server. */
-    return src&&src==server&&server&&any&&!(mac[0]&1)&&!net_be32(b+24)&&
-           offered&&mask&&((server&mask)==(offered&mask));
+    return src&&src==server&&server&&any&&!(mac[0]&1)&&!net_be32(b+24);
+}
+static bool server_on_lease_subnet(uint32_t server,uint32_t offered,uint32_t mask) {
+    return offered&&mask&&((server&mask)==(offered&mask));
+}
+static bool same_server_mac(const uint8_t *a,const uint8_t *b) {
+    return memcmp(a,b,6)==0;
 }
 bool net_dhcp_input(uint32_t src,uint32_t dst,const uint8_t *eth_src,const uint8_t *udp,size_t len) {
     (void)dst;
@@ -75,7 +79,7 @@ bool net_dhcp_input(uint32_t src,uint32_t dst,const uint8_t *eth_src,const uint8
     if(!read_options(b+240,blen-240,&type,&server,&mask,&router,&lease,&t1,&t2))return false;
     uint32_t offered=net_be32(b+16);if(!offered)offered=net_ctx.address;
     if(type==DHCP_OFFER&&net_ctx.dhcp_state==DHCP_SELECTING) {
-        if(!valid_direct_server(src,server,eth_src,offered,mask,b))return false;
+        if(!valid_server_identity(src,server,eth_src,b)||!server_on_lease_subnet(server,offered,mask))return false;
         net_ctx.address=offered;net_ctx.server_id=server;memcpy(net_ctx.server_mac,eth_src,6);net_ctx.have_server_mac=1;
         net_ctx.dhcp_state=DHCP_REQUESTING;net_ctx.dhcp_retries=0;
         net_ctx.dhcp_deadline=net_now()+millis(1);return emit_message(DHCP_REQUEST,true);
@@ -86,13 +90,19 @@ bool net_dhcp_input(uint32_t src,uint32_t dst,const uint8_t *eth_src,const uint8
     if((type!=DHCP_ACK&&type!=DHCP_NAK)||(!selecting&&!renewing&&!rebinding))return false;
     /* ACK/NAK changes no lease state until its server identity and L2 path validate. */
     uint32_t lease_mask=mask?mask:net_ctx.mask;
-    if(!valid_direct_server(src,server,eth_src,offered,lease_mask,b))return false;
-    if(!rebinding&&server!=net_ctx.server_id)return false;
+    if(!valid_server_identity(src,server,eth_src,b))return false;
+    if(!rebinding) {
+        if(server!=net_ctx.server_id||!net_ctx.have_server_mac||!same_server_mac(eth_src,net_ctx.server_mac))return false;
+    } else if(server==net_ctx.server_id) {
+        if(!net_ctx.have_server_mac||!same_server_mac(eth_src,net_ctx.server_mac))return false;
+    }
     if(type==DHCP_NAK) {
+        /* A NAK normally has yiaddr=0 and omits subnet options; identity is enough. */
+        if(rebinding&&server!=net_ctx.server_id&&!server_on_lease_subnet(server,net_ctx.address,net_ctx.mask))return false;
         net_ctx.address=net_ctx.mask=net_ctx.gateway=net_ctx.server_id=0;
         net_ctx.lease_expiry=net_ctx.lease_t1=net_ctx.lease_t2=0;net_dhcp_start();return true;
     }
-    if(!offered)return false;
+    if(!server_on_lease_subnet(server,offered,lease_mask))return false;
     uint32_t accepted_lease=lease?lease:60;
     if(accepted_lease>DHCP_LEASE_MAX)accepted_lease=DHCP_LEASE_MAX;
     uint32_t default_t1=accepted_lease/2,default_t2=(uint32_t)(((uint64_t)accepted_lease*7)/8);

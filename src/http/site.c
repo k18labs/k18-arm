@@ -1,6 +1,6 @@
 #include "http.h"
 
-enum { HASH_ENTRY_SIZE = 8, RESPONSE_ENTRY_SIZE = 16, PATH_ENTRY_HEADER_SIZE = 10,
+enum { HASH_ENTRY_SIZE = 8, RESPONSE_ENTRY_SIZE = 16, PATH_ENTRY_HEADER_SIZE = 14,
        RESPONSE_CLOSE = 1 };
 
 static void http_zero(void *dst, size_t n)
@@ -119,51 +119,142 @@ static bool http_ascii_equal(const uint8_t *a, const uint8_t *b, size_t n)
     return true;
 }
 
-static bool q_zero(const uint8_t *p, size_t n)
+static bool parse_quality(const uint8_t *p, size_t n, uint16_t *quality)
 {
     while (n && (*p == ' ' || *p == '\t')) { ++p; --n; }
     while (n && (p[n - 1] == ' ' || p[n - 1] == '\t')) --n;
-    if (n < 2 || p[0] != ';') return false;
+    if (n < 3 || (p[0] != 'q' && p[0] != 'Q')) return false;
     size_t i = 1;
-    while (i < n && (p[i] == ' ' || p[i] == '\t')) ++i;
-    if (i >= n || (p[i] != 'q' && p[i] != 'Q')) return false;
-    ++i;
     while (i < n && (p[i] == ' ' || p[i] == '\t')) ++i;
     if (i >= n || p[i++] != '=') return false;
     while (i < n && (p[i] == ' ' || p[i] == '\t')) ++i;
-    if (i >= n || p[i++] != '0') return false;
+    if (i >= n || (p[i] != '0' && p[i] != '1')) return false;
+    unsigned whole = (unsigned)(p[i++] - '0'), fraction = 0, digits = 0;
     if (i < n && p[i] == '.') {
         ++i;
-        if (i == n) return false;
-        while (i < n && p[i] == '0') ++i;
+        while (i < n && p[i] >= '0' && p[i] <= '9') {
+            if (digits == 3) return false;
+            fraction = fraction * 10u + (unsigned)(p[i++] - '0');
+            ++digits;
+        }
     }
     while (i < n && (p[i] == ' ' || p[i] == '\t')) ++i;
-    return i == n;
+    if (i != n || (whole && fraction)) return false;
+    while (digits++ < 3) fraction *= 10u;
+    *quality = (uint16_t)(whole * 1000u + fraction);
+    return true;
 }
 
-static void scan_accept_encoding(const uint8_t *p, size_t n, bool *gzip_yes,
-                                 bool *gzip_no, bool *wild_yes, bool *wild_no)
+struct encoding_preferences {
+    uint16_t br, gzip, wildcard, identity;
+    bool br_seen, gzip_seen, wildcard_seen, identity_seen;
+};
+
+static void keep_lower_quality(uint16_t *current, bool *seen, uint16_t quality)
+{
+    if (!*seen || quality < *current) *current = quality;
+    *seen = true;
+}
+
+static void scan_accept_encoding(const uint8_t *p, size_t n,
+                                 struct encoding_preferences *preferences)
 {
     size_t i = 0;
     while (i < n) {
         while (i < n && (p[i] == ' ' || p[i] == '\t' || p[i] == ',')) ++i;
+        if (i == n) break;
         size_t start = i;
         while (i < n && p[i] != ',' && p[i] != ';') ++i;
         size_t end = i;
         while (end > start && (p[end - 1] == ' ' || p[end - 1] == '\t')) --end;
-        bool zero = false;
+        uint16_t quality = 1000;
+        bool valid = true;
         if (i < n && p[i] == ';') {
-            size_t param = i;
+            size_t param = ++i;
             while (i < n && p[i] != ',') ++i;
-            zero = q_zero(p + param, i - param);
+            valid = parse_quality(p + param, i - param, &quality);
         }
-        if (end - start == 4 && http_ascii_equal(p + start, (const uint8_t *)"gzip", 4)) {
-            if (zero) *gzip_no = true; else *gzip_yes = true;
-        } else if (end - start == 1 && p[start] == '*') {
-            if (zero) *wild_no = true; else *wild_yes = true;
-        }
+        if (!valid) quality = 0;
+        if (end - start == 2 && http_ascii_equal(p + start, (const uint8_t *)"br", 2))
+            keep_lower_quality(&preferences->br, &preferences->br_seen, quality);
+        else if (end - start == 4 && http_ascii_equal(p + start, (const uint8_t *)"gzip", 4))
+            keep_lower_quality(&preferences->gzip, &preferences->gzip_seen, quality);
+        else if (end - start == 1 && p[start] == '*')
+            keep_lower_quality(&preferences->wildcard, &preferences->wildcard_seen, quality);
+        else if (end - start == 8 && http_ascii_equal(p + start, (const uint8_t *)"identity", 8))
+            keep_lower_quality(&preferences->identity, &preferences->identity_seen, quality);
         if (i < n && p[i] == ',') ++i;
     }
+}
+
+static void trim_ows(const uint8_t **bytes, size_t *length)
+{
+    while (*length && (**bytes == ' ' || **bytes == '\t')) {
+        ++*bytes;
+        --*length;
+    }
+    while (*length && ((*bytes)[*length - 1] == ' ' || (*bytes)[*length - 1] == '\t'))
+        --*length;
+}
+
+static bool entity_tag_content(const uint8_t *tag, size_t length,
+                               const uint8_t **content, size_t *content_length)
+{
+    trim_ows(&tag, &length);
+    if (length >= 2 && tag[0] == 'W' && tag[1] == '/') {
+        tag += 2;
+        length -= 2;
+    }
+    if (length < 2 || tag[0] != '"' || tag[length - 1] != '"') return false;
+    for (size_t i = 1; i + 1 < length; ++i) {
+        uint8_t c = tag[i];
+        if (!(c == 0x21 || (c >= 0x23 && c <= 0x7e) || c >= 0x80)) return false;
+    }
+    *content = tag + 1;
+    *content_length = length - 2;
+    return true;
+}
+
+static bool request_etag_field_matches(const uint8_t *field, size_t length,
+                                       const uint8_t *current, size_t current_length,
+                                       bool *matched)
+{
+    trim_ows(&field, &length);
+    if (!length) return false;
+    if (length == 1 && field[0] == '*') {
+        *matched = true;
+        return true;
+    }
+
+    size_t i = 0;
+    bool have_tag = false;
+    while (i < length) {
+        while (i < length && (field[i] == ' ' || field[i] == '\t')) ++i;
+        if (i == length) return false;
+        if (field[i] == '*') return false;
+
+        if (i + 2 <= length && field[i] == 'W' && field[i + 1] == '/') i += 2;
+        if (i == length || field[i] != '"') return false;
+        ++i;
+        size_t content_start = i;
+        while (i < length && field[i] != '"') {
+            uint8_t c = field[i++];
+            if (!(c == 0x21 || (c >= 0x23 && c <= 0x7e) || c >= 0x80)) return false;
+        }
+        if (i == length) return false;
+        size_t content_length = i - content_start;
+        ++i;
+        have_tag = true;
+        if (content_length == current_length &&
+            http_compare(field + content_start, current, content_length) == 0)
+            *matched = true;
+
+        while (i < length && (field[i] == ' ' || field[i] == '\t')) ++i;
+        if (i == length) break;
+        if (field[i++] != ',') return false;
+        if (i == length) return false;
+    }
+    return have_tag;
 }
 
 static bool response_etag_matches(const struct http_site *site, uint16_t response,
@@ -179,20 +270,24 @@ static bool response_etag_matches(const struct http_site *site, uint16_t respons
         size_t end = i;
         if (end - start >= 6 && http_ascii_equal(p + start, (const uint8_t *)"ETag:", 5)) {
             size_t v = start + 5;
-            while (v < end && p[v] == ' ') ++v;
+            while (v < end && (p[v] == ' ' || p[v] == '\t')) ++v;
+            const uint8_t *current;
+            size_t current_length;
+            if (!entity_tag_content(p + v, end - v, &current, &current_length)) return false;
+            bool matched = false, wildcard = false;
             for (size_t t = 0; t < count; ++t) {
-                size_t k = 0;
-                while (k < lengths[t]) {
-                    while (k < lengths[t] && (tags[t][k] == ' ' || tags[t][k] == ',')) ++k;
-                    size_t a = k;
-                    while (k < lengths[t] && tags[t][k] != ',') ++k;
-                    size_t b = k;
-                    while (b > a && tags[t][b - 1] == ' ') --b;
-                    if ((b - a == 1 && tags[t][a] == '*') ||
-                        (b - a == end - v && http_compare(tags[t] + a, p + v, b - a) == 0)) return true;
+                const uint8_t *field = tags[t];
+                size_t field_length = lengths[t];
+                trim_ows(&field, &field_length);
+                if (field_length == 1 && field[0] == '*') {
+                    wildcard = true;
+                    continue;
                 }
+                if (!request_etag_field_matches(tags[t], lengths[t], current,
+                                                current_length, &matched)) return false;
             }
-            return false;
+            if (wildcard) return count == 1;
+            return matched;
         }
         i += 2;
     }
@@ -223,7 +318,7 @@ bool http_site_init(struct http_site *site, const void *bytes, size_t size)
     http_zero(site, sizeof(*site));
     if (!bytes || size < HTTP_SITE_HEADER_SIZE || size > HTTP_SITE_MAX_SIZE) return false;
     const uint8_t *data = (const uint8_t *)bytes;
-    if (http_compare(data, "K18S", 4) != 0 || le16(data + 4) != 1 ||
+    if (http_compare(data, "K18S", 4) != 0 || le16(data + 4) != 2 ||
         le16(data + 6) != HTTP_SITE_HEADER_SIZE || le32(data + 8) != size)
         return false;
 
@@ -233,6 +328,7 @@ bool http_site_init(struct http_site *site, const void *bytes, size_t size)
     uint32_t blob_offset = le32(data + 36);
     uint32_t p80 = le32(data + 40), not_found = le32(data + 44);
     uint32_t method = le32(data + 48), bad = le32(data + 52);
+    uint32_t not_acceptable = le32(data + 56);
     if (!power_of_two(slots) || slots > (1u << 20) || routes > slots / 2 ||
         !responses || responses > 32767 || hash_offset != HTTP_SITE_HEADER_SIZE ||
         !range_ok(size, hash_offset, (size_t)slots * HASH_ENTRY_SIZE) ||
@@ -240,7 +336,8 @@ bool http_site_init(struct http_site *site, const void *bytes, size_t size)
         !range_ok(size, response_offset, (size_t)responses * RESPONSE_ENTRY_SIZE) ||
         path_offset != response_offset + responses * RESPONSE_ENTRY_SIZE ||
         blob_offset < path_offset || blob_offset > size ||
-        p80 >= responses || not_found >= responses || method >= responses || bad >= responses)
+        p80 >= responses || not_found >= responses || method >= responses || bad >= responses ||
+        not_acceptable >= responses)
         return false;
 
     for (uint32_t i = 0; i < responses; ++i) {
@@ -268,7 +365,7 @@ bool http_site_init(struct http_site *site, const void *bytes, size_t size)
         if (!path_length || !range_ok(blob_offset, path_record_offset,
                                       PATH_ENTRY_HEADER_SIZE + (size_t)path_length))
             return false;
-        for (unsigned j = 0; j < 4; ++j) {
+        for (unsigned j = 0; j < 6; ++j) {
             uint16_t index = le16(record + 2 + j * 2);
             if (index != HTTP_SITE_NO_RESPONSE && index >= responses) return false;
             if (j == 0 && index == HTTP_SITE_NO_RESPONSE) return false;
@@ -293,12 +390,13 @@ bool http_site_init(struct http_site *site, const void *bytes, size_t size)
     site->not_found_response = (uint16_t)not_found;
     site->method_not_allowed_response = (uint16_t)method;
     site->bad_request_response = (uint16_t)bad;
+    site->not_acceptable_response = (uint16_t)not_acceptable;
     site->valid = true;
     return true;
 }
 
 static bool find_route(const struct http_site *site, const uint8_t *path,
-                       size_t path_length, uint16_t indices[4])
+                       size_t path_length, uint16_t indices[6])
 {
     uint32_t hash = path_hash(path, path_length);
     uint32_t slot = hash & (site->table_slots - 1u);
@@ -311,7 +409,7 @@ static bool find_route(const struct http_site *site, const uint8_t *path,
         uint16_t stored_length = le16(record);
         if (stored_hash == hash && stored_length == path_length &&
             http_compare(record + PATH_ENTRY_HEADER_SIZE, path, path_length) == 0) {
-            for (unsigned i = 0; i < 4; ++i) indices[i] = le16(record + 2 + i * 2);
+            for (unsigned i = 0; i < 6; ++i) indices[i] = le16(record + 2 + i * 2);
             return true;
         }
         slot = (slot + 1u) & (site->table_slots - 1u);
@@ -406,8 +504,8 @@ bool http_respond(const struct http_site *site, const uint8_t *request,
         }
     }
 
-    bool host_seen = false, gzip_accepted = false, gzip_denied = false;
-    bool wildcard_accepted = false, wildcard_denied = false;
+    bool host_seen = false;
+    struct encoding_preferences preferences = {0};
     const uint8_t *if_none_match[16];
     size_t if_none_match_len[16], inm_count = 0;
     bool content_length_seen = false;
@@ -445,9 +543,7 @@ bool http_respond(const struct http_site *site, const uint8_t *request,
             if (content_length_seen || value_length != 1 || request[value_start] != '0') bad = true;
             content_length_seen = true;
         } else if (HEADER_IS("accept-encoding")) {
-            scan_accept_encoding(request + value_start, value_length,
-                                 &gzip_accepted, &gzip_denied,
-                                 &wildcard_accepted, &wildcard_denied);
+            scan_accept_encoding(request + value_start, value_length, &preferences);
         } else if (HEADER_IS("if-none-match")) {
             if (inm_count == sizeof(if_none_match) / sizeof(if_none_match[0])) bad = true;
             else {
@@ -463,13 +559,43 @@ bool http_respond(const struct http_site *site, const uint8_t *request,
     if (!method_ok && !head_only)
         return set_response(site, site->method_not_allowed_response, false, out);
 
-    bool use_gzip = (gzip_accepted && !gzip_denied) ||
-                    (!gzip_denied && !gzip_accepted && wildcard_accepted && !wildcard_denied);
-    uint16_t indices[4];
+    uint16_t indices[6];
     if (!find_route(site, path, path_length, indices))
         return set_response(site, site->not_found_response, head_only, out);
-    uint16_t response_index = use_gzip && indices[1] != HTTP_SITE_NO_RESPONSE ? indices[1] : indices[0];
-    uint16_t modified_index = use_gzip && indices[1] != HTTP_SITE_NO_RESPONSE ? indices[3] : indices[2];
+    uint16_t q_br = preferences.br_seen ? preferences.br :
+                    preferences.wildcard_seen ? preferences.wildcard : 0;
+    uint16_t q_gzip = preferences.gzip_seen ? preferences.gzip :
+                      preferences.wildcard_seen ? preferences.wildcard : 0;
+    uint16_t q_identity = preferences.identity_seen ? preferences.identity :
+                          preferences.wildcard_seen && preferences.wildcard == 0 ? 0 : 1000;
+
+    /* Prefer a compressed form over identity at equal quality, and Brotli over
+       gzip when both are equally acceptable. Explicit coding qualities override '*'. */
+    uint16_t response_index = HTTP_SITE_NO_RESPONSE;
+    uint16_t modified_index = HTTP_SITE_NO_RESPONSE;
+    uint16_t selected_quality = 0;
+    unsigned selected_rank = 0;
+    if (q_identity) {
+        response_index = indices[0];
+        modified_index = indices[3];
+        selected_quality = q_identity;
+    }
+    if (indices[1] != HTTP_SITE_NO_RESPONSE && q_gzip &&
+        (q_gzip > selected_quality || (q_gzip == selected_quality && selected_rank < 1))) {
+        response_index = indices[1];
+        modified_index = indices[4];
+        selected_quality = q_gzip;
+        selected_rank = 1;
+    }
+    if (indices[2] != HTTP_SITE_NO_RESPONSE && q_br &&
+        (q_br > selected_quality || (q_br == selected_quality && selected_rank < 2))) {
+        response_index = indices[2];
+        modified_index = indices[5];
+        selected_quality = q_br;
+        selected_rank = 2;
+    }
+    if (response_index == HTTP_SITE_NO_RESPONSE)
+        return set_response(site, site->not_acceptable_response, head_only, out);
     if (inm_count && modified_index != HTTP_SITE_NO_RESPONSE &&
         response_etag_matches(site, response_index, if_none_match, if_none_match_len, inm_count))
         response_index = modified_index;

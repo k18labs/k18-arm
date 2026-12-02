@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define HTTP_SITE_HEADER_SIZE 56u
+#define HTTP_SITE_HEADER_SIZE 60u
 #define HTTP_SITE_MAX_SIZE (768u * 1024u * 1024u)
 #define HTTP_REQUEST_MAX_SIZE 4096u
 #define HTTP_SITE_NO_RESPONSE UINT16_MAX
@@ -24,6 +24,7 @@ struct http_site {
     uint16_t not_found_response;
     uint16_t method_not_allowed_response;
     uint16_t bad_request_response;
+    uint16_t not_acceptable_response;
     bool valid;
 };
 

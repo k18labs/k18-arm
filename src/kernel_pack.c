@@ -33,17 +33,27 @@ static bool read_bits(struct bit_reader *reader, unsigned count, uint32_t *value
     return true;
 }
 
-static bool build_huffman(struct huffman *table, const uint8_t *lengths, unsigned symbols)
+static bool build_huffman(struct huffman *table, const uint8_t *lengths,
+                          unsigned symbols, bool allow_empty, bool allow_single)
 {
     uint16_t offsets[MAX_CODE_BITS + 1];
-    for (unsigned i = 0; i <= MAX_CODE_BITS; ++i)
+    unsigned max_bits = 0;
+    for (unsigned i = 0; i <= MAX_CODE_BITS; ++i) {
         table->count[i] = 0;
+        table->first[i] = 0;
+        table->first_symbol[i] = 0;
+    }
     for (unsigned symbol = 0; symbol < symbols; ++symbol) {
         if (lengths[symbol] > MAX_CODE_BITS)
             return false;
-        if (lengths[symbol])
+        if (lengths[symbol]) {
             ++table->count[lengths[symbol]];
+            max_bits = lengths[symbol] > max_bits ? lengths[symbol] : max_bits;
+        }
     }
+
+    if (!max_bits)
+        return allow_empty;
 
     int32_t left = 1;
     uint32_t code = 0;
@@ -61,7 +71,12 @@ static bool build_huffman(struct huffman *table, const uint8_t *lengths, unsigne
         offset = (uint16_t)(offset + table->count[bits]);
     }
     if (!offset)
-        return false;
+        return allow_empty;
+    int32_t remaining = 1;
+    for (unsigned bits = 1; bits <= max_bits; ++bits)
+        remaining = (remaining << 1) - table->count[bits];
+    if (remaining && !(allow_single && offset == 1 && max_bits == 1))
+        return false; /* incomplete trees are valid only for one one-bit code */
     for (unsigned symbol = 0; symbol < symbols; ++symbol) {
         unsigned bits = lengths[symbol];
         if (bits)
@@ -96,8 +111,73 @@ static void fixed_tables(struct huffman *literal, struct huffman *distance,
     for (unsigned i = 256; i <= 279; ++i) literal_lengths[i] = 7;
     for (unsigned i = 280; i <= 287; ++i) literal_lengths[i] = 8;
     for (unsigned i = 0; i < 32; ++i) distance_lengths[i] = 5;
-    (void)build_huffman(literal, literal_lengths, 288);
-    (void)build_huffman(distance, distance_lengths, 32);
+    (void)build_huffman(literal, literal_lengths, 288, false, false);
+    (void)build_huffman(distance, distance_lengths, 32, false, false);
+}
+
+static bool dynamic_tables(struct bit_reader *reader, struct huffman *literal,
+                           struct huffman *distance)
+{
+    static const uint8_t code_order[19] = {
+        16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
+    };
+    uint32_t value;
+    if (!read_bits(reader, 5, &value)) return false;
+    unsigned literal_count = value + 257u;
+    if (literal_count > 286u) return false;
+    if (!read_bits(reader, 5, &value)) return false;
+    unsigned distance_count = value + 1u;
+    if (!read_bits(reader, 4, &value)) return false;
+    unsigned code_count = value + 4u;
+
+    uint8_t code_lengths[19] = {0};
+    for (unsigned i = 0; i < code_count; ++i) {
+        if (!read_bits(reader, 3, &value)) return false;
+        code_lengths[code_order[i]] = (uint8_t)value;
+    }
+    struct huffman code_table;
+    /* RFC 1951 requires the code-length alphabet to form a complete tree. */
+    if (!build_huffman(&code_table, code_lengths, 19, false, false))
+        return false;
+
+    uint8_t lengths[286 + 32];
+    unsigned total = literal_count + distance_count;
+    unsigned position = 0;
+    while (position < total) {
+        uint16_t symbol;
+        if (!decode_symbol(reader, &code_table, &symbol)) return false;
+        if (symbol <= 15) {
+            lengths[position++] = (uint8_t)symbol;
+            continue;
+        }
+
+        unsigned repeat;
+        uint8_t repeated;
+        if (symbol == 16) {
+            if (!position || !read_bits(reader, 2, &value)) return false;
+            repeat = value + 3u;
+            repeated = lengths[position - 1];
+        } else if (symbol == 17) {
+            if (!read_bits(reader, 3, &value)) return false;
+            repeat = value + 3u;
+            repeated = 0;
+        } else if (symbol == 18) {
+            if (!read_bits(reader, 7, &value)) return false;
+            repeat = value + 11u;
+            repeated = 0;
+        } else {
+            return false;
+        }
+        if (repeat > total - position) return false;
+        for (unsigned i = 0; i < repeat; ++i)
+            lengths[position++] = repeated;
+    }
+
+    if (!lengths[256] ||
+        !build_huffman(literal, lengths, literal_count, false, true) ||
+        !build_huffman(distance, lengths + literal_count, distance_count, true, true))
+        return false;
+    return true;
 }
 
 static bool emit_byte(uint8_t *output, size_t capacity, size_t *written, uint8_t value)
@@ -167,8 +247,6 @@ static bool decode_deflate(const uint8_t *input, size_t input_size,
 {
     struct bit_reader reader = { input, input_size, 0 };
     struct huffman literal, distance;
-    uint8_t literal_lengths[288], distance_lengths[32];
-    fixed_tables(&literal, &distance, literal_lengths, distance_lengths);
     bool final = false;
     *written = 0;
 
@@ -193,11 +271,18 @@ static bool decode_deflate(const uint8_t *input, size_t input_size,
                     return false;
             }
         } else if (value == 1) {
+            uint8_t literal_lengths[288], distance_lengths[32];
+            fixed_tables(&literal, &distance, literal_lengths, distance_lengths);
             if (!decode_compressed_block(&reader, output, output_capacity, written,
                                          &literal, &distance))
                 return false;
+        } else if (value == 2) {
+            if (!dynamic_tables(&reader, &literal, &distance) ||
+                !decode_compressed_block(&reader, output, output_capacity, written,
+                                         &literal, &distance))
+                return false;
         } else {
-            /* Dynamic trees and reserved BTYPE 3 are intentionally unsupported. */
+            /* BTYPE 3 is reserved by DEFLATE. */
             return false;
         }
     }

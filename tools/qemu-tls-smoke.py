@@ -14,6 +14,7 @@ it is a release smoke check, not a general-purpose TCP implementation.
 from __future__ import annotations
 
 import argparse
+import brotli
 import gzip
 import importlib.util
 import os
@@ -77,6 +78,7 @@ def run(image: Path, trust: Path, *, qemu: str, firmware: Path,
         variables: Path, timeout: float, cpu: str, cpus: int, server_name: str,
         path: str, expected: bytes | None, method: str = "GET",
         status_expected: int = 200, accept_gzip: bool = False,
+        accept_brotli: bool = False,
         slow_http_prefix: bool = False, stall_response: bool = False) -> bytes:
     if not trust.is_file():
         raise RuntimeError(f"trust certificate does not exist: {trust}")
@@ -157,9 +159,10 @@ def run(image: Path, trust: Path, *, qemu: str, firmware: Path,
                         if slow_http_prefix:
                             request = b"H"
                         else:
+                            encoding = "br" if accept_brotli else "gzip" if accept_gzip else ""
                             request = (f"{method} {path} HTTP/1.1\r\nHost: {server_name}\r\n"
                                        "Connection: close\r\n" +
-                                       ("Accept-Encoding: gzip\r\n" if accept_gzip else "") + "\r\n").encode("ascii")
+                                       (f"Accept-Encoding: {encoding}\r\n" if encoding else "") + "\r\n").encode("ascii")
                         tls.write(request)
                         request_sent = True
                     while True:
@@ -292,6 +295,10 @@ def run(image: Path, trust: Path, *, qemu: str, firmware: Path,
                                         if content_encoding != b"gzip":
                                             raise RuntimeError("TLS site did not select the requested gzip representation")
                                         body = gzip.decompress(body)
+                                    elif accept_brotli:
+                                        if content_encoding != b"br":
+                                            raise RuntimeError("TLS site did not select the requested Brotli representation")
+                                        body = brotli.decompress(body)
                                     result = bytes(response)
                                     if expected and expected not in body:
                                         raise RuntimeError("TLS fetch completed but expected page marker was missing")
@@ -349,18 +356,23 @@ def main() -> None:
     parser.add_argument("--method", choices=("GET", "HEAD"), default="GET")
     parser.add_argument("--status", type=int, default=200)
     parser.add_argument("--accept-gzip", action="store_true")
+    parser.add_argument("--accept-br", action="store_true",
+                        help="request and verify the precompressed Brotli representation")
     parser.add_argument("--slow-http-prefix", action="store_true",
                         help="verify an incomplete TLS HTTP request is reset after its deadline")
     parser.add_argument("--stall-response", action="store_true",
                         help="advertise a zero receive window and verify a stalled response is reset")
     parser.add_argument("--expect", help="optional byte/string that must appear in response")
     args = parser.parse_args()
+    if args.accept_gzip and args.accept_br:
+        parser.error("choose only one --accept-gzip or --accept-br")
     try:
         run(args.image, args.trust_certificate, qemu=args.qemu,
             firmware=args.firmware, variables=args.variables,
             timeout=args.timeout, cpu=args.cpu, cpus=args.cpus, server_name=args.server_name,
             path=args.path, expected=args.expect.encode() if args.expect else None,
             method=args.method, status_expected=args.status, accept_gzip=args.accept_gzip,
+            accept_brotli=args.accept_br,
             slow_http_prefix=args.slow_http_prefix, stall_response=args.stall_response)
     except (OSError, RuntimeError, ssl.SSLError, ValueError) as error:
         parser.exit(1, f"{error}\n")

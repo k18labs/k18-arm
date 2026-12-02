@@ -5,7 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { NET_TCP_SLOTS=4, NET_TCP_MSS=1200, NET_TCP_RX_BYTES=1024, NET_TCP_TX_SLOTS=4 };
+enum { NET_TCP_SLOTS=4, NET_TCP_MSS=1200, NET_TCP_RX_BYTES=1024,
+       NET_TCP_RX_BITMAP_BYTES=(NET_TCP_RX_BYTES+7)/8, NET_TCP_TX_SLOTS=4 };
 
 /* cookie_key must be 32 unpredictable bytes from the runtime DRBG; initial_sequence must also be random. */
 bool net_init(const uint8_t mac[6],uint32_t xid,uint32_t initial_sequence,

@@ -17,11 +17,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld llvm make mtools python3 python3-cryptography \
-            openssl qemu-system-arm qemu-efi-aarch64 valgrind
+            python3-venv openssl qemu-system-arm qemu-efi-aarch64 valgrind
+      - name: Install pinned site packer dependency
+        run: |
+          python3 -m venv --system-site-packages .venv
+          .venv/bin/python -m pip install --disable-pip-version-check -r requirements-build.txt
+      - name: Install pinned TLS fuzz dependencies
+        run: .venv/bin/python -m pip install --disable-pip-version-check -r requirements-tls-fuzz.txt
       - name: Build and run host tests
-        run: make clean test
+        run: make clean test PYTHON=.venv/bin/python
+      - name: Fuzz TLS ClientHello parser
+        run: make tls-fuzz PYTHON=.venv/bin/python
       - name: Run UEFI QEMU integration matrix
         env:
           AAVMF_CODE: /usr/share/AAVMF/AAVMF_CODE.no-secboot.fd
           AAVMF_VARS: /usr/share/AAVMF/AAVMF_VARS.fd
-        run: make qemu-check
+        run: make qemu-check PYTHON=.venv/bin/python

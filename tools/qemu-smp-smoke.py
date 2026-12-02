@@ -12,7 +12,7 @@ import tempfile
 import time
 
 
-EXPECTED = b"K18 ARM SMP verified CPUs=4 workers=3 jobs=3\r\n"
+EXPECTED = b"K18 ARM SMP verified CPUs=4 workers=3 jobs=36 per_worker=12 queue_wraps=3 wx=3\r\n"
 
 
 def run(image, qemu, firmware, variables, timeout, cpus):
@@ -48,7 +48,9 @@ def run(image, qemu, firmware, variables, timeout, cpus):
                     output.extend(chunk)
                     if EXPECTED in output:
                         return
-                raise RuntimeError("QEMU did not prove four CPUs processed distinct queued jobs")
+                raise RuntimeError(
+                    "QEMU did not prove per-worker queue wrap, post-SMP W^X, and distinct completions"
+                )
             finally:
                 if process.poll() is None:
                     process.terminate()

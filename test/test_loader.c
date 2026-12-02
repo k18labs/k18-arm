@@ -5,6 +5,91 @@
 
 #include "../src/uefi/loader.c"
 
+#ifdef K18_TEST_PIN_CHECK
+static uint8_t *read_bytes(const char *path, size_t *bytes)
+{
+    FILE *file = fopen(path, "rb");
+    assert(file);
+    assert(!fseek(file, 0, SEEK_END));
+    long size = ftell(file);
+    assert(size > 0);
+    assert(!fseek(file, 0, SEEK_SET));
+    uint8_t *data = malloc((size_t)size);
+    assert(data);
+    assert(fread(data, 1, (size_t)size, file) == (size_t)size);
+    assert(fgetc(file) == EOF && !ferror(file));
+    fclose(file);
+    *bytes = (size_t)size;
+    return data;
+}
+
+static void test_artifact_pins(const char *kernel_path, const char *site_path,
+                               const char *identity_path)
+{
+    size_t kernel_size, site_size, identity_size;
+    uint8_t *kernel = read_bytes(kernel_path, &kernel_size);
+    uint8_t *site = read_bytes(site_path, &site_size);
+    uint8_t *identity = read_bytes(identity_path, &identity_size);
+    assert(artifact_pins_match(kernel, kernel_size, site, site_size,
+                               identity, identity_size));
+
+    uint8_t *changed = malloc(kernel_size > site_size ?
+                              (kernel_size > identity_size ? kernel_size : identity_size) :
+                              (site_size > identity_size ? site_size : identity_size));
+    assert(changed);
+    memcpy(changed, kernel, kernel_size);
+    changed[kernel_size / 2] ^= 1;
+    assert(!artifact_pins_match(changed, kernel_size, site, site_size,
+                                identity, identity_size));
+    memcpy(changed, site, site_size);
+    changed[site_size / 2] ^= 1;
+    assert(!artifact_pins_match(kernel, kernel_size, changed, site_size,
+                                identity, identity_size));
+    memcpy(changed, identity, identity_size);
+    changed[identity_size / 2] ^= 1;
+    assert(!artifact_pins_match(kernel, kernel_size, site, site_size,
+                                changed, identity_size));
+
+    free(changed);
+    free(identity);
+    free(site);
+    free(kernel);
+}
+#endif
+
+static void test_identity_bounds(void)
+{
+    uint8_t identity[IDENTITY_FILE_LIMIT] = {0};
+    static const uint8_t magic[8] = {'K','1','8','I','D','1',0,0};
+    assert(KERNEL_FILE_LIMIT > 18000);
+    assert(SITE_FILE_LIMIT > 18000);
+    assert(IDENTITY_FILE_LIMIT == 44 + 8192);
+
+    memcpy(identity, magic, sizeof(magic));
+    identity[43] = 1;
+    assert(identity_bounds_valid(identity, IDENTITY_HEADER_SIZE + 1));
+    assert(!identity_bounds_valid(identity, IDENTITY_HEADER_SIZE));
+    assert(!identity_bounds_valid(identity, IDENTITY_HEADER_SIZE + 2));
+
+    identity[40] = 0;
+    identity[41] = 0;
+    identity[42] = 0x20;
+    identity[43] = 0;
+    assert(identity_bounds_valid(identity, IDENTITY_FILE_LIMIT));
+    identity[40] = 0;
+    identity[41] = 0;
+    identity[42] = 0x20;
+    identity[43] = 1;
+    assert(!identity_bounds_valid(identity, IDENTITY_FILE_LIMIT));
+    identity[40] = 0;
+    identity[41] = 0;
+    identity[42] = 0;
+    identity[43] = 1;
+    identity[0] ^= 1;
+    assert(!identity_bounds_valid(identity, IDENTITY_HEADER_SIZE + 1));
+    assert(!identity_bounds_valid(identity, IDENTITY_FILE_LIMIT + 1));
+}
+
 static void test_elf(void)
 {
     unsigned char source[1024] = {0};
@@ -255,7 +340,8 @@ static void test_rng_seed_handoff(void)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2 || argc == 3);
+    assert(argc == 2 || argc == 3 || argc == 5);
+    test_identity_bounds();
     test_elf();
     test_retry();
     test_rng_seed_handoff();
@@ -280,7 +366,7 @@ int main(int argc, char **argv)
     }
     assert(elf_validate(actual, size, &layout));
 
-    if (argc == 3) {
+    if (argc >= 3) {
         FILE *packed_file = fopen(argv[2], "rb");
         assert(packed_file);
         assert(!fseek(packed_file, 0, SEEK_END));
@@ -345,6 +431,11 @@ int main(int argc, char **argv)
                              &loader_buffer, &loader_size) == EFI_OUT_OF_RESOURCES);
         pool_allocation_fails = false;
         assert(loader_buffer == NULL && loader_size == 0 && free_attempts == frees_before);
+
+#ifdef K18_TEST_PIN_CHECK
+        assert(argc == 5);
+        test_artifact_pins(argv[2], argv[3], argv[4]);
+#endif
         free(corrupt);
         free(unpacked);
         free(packed);

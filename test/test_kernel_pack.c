@@ -27,6 +27,88 @@ static void put32(uint8_t *p, uint32_t n)
     p[3] = (uint8_t)(n >> 24);
 }
 
+struct bit_writer { uint8_t data[128]; size_t bits; };
+
+static void write_bits(struct bit_writer *w, uint32_t value, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i, ++w->bits)
+        if ((value >> i) & 1u)
+            w->data[w->bits >> 3] |= (uint8_t)(1u << (w->bits & 7u));
+}
+
+static void write_code(struct bit_writer *w, uint32_t code, unsigned count)
+{
+    for (unsigned i = count; i > 0; --i)
+        write_bits(w, (code >> (i - 1u)) & 1u, 1);
+}
+
+enum dynamic_fixture { DYNAMIC_VALID, DYNAMIC_REPEAT16_FIRST,
+                       DYNAMIC_REPEAT_OVERFLOW, DYNAMIC_OVERSUBSCRIBED,
+                       DYNAMIC_CL_INCOMPLETE };
+
+static size_t make_dynamic_fixture(uint8_t *blob, enum dynamic_fixture kind)
+{
+    static const uint8_t order[18] = {
+        16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1
+    };
+    struct bit_writer w = {{0}, 0};
+    write_bits(&w, 1, 1); /* final block */
+    write_bits(&w, 2, 2); /* dynamic Huffman */
+    write_bits(&w, 0, 5); /* 257 literal/length codes */
+    write_bits(&w, 0, 5); /* one distance code */
+    write_bits(&w, kind == DYNAMIC_OVERSUBSCRIBED ? 0 : 14, 4);
+
+    uint8_t code_lengths[19] = {0};
+    if (kind == DYNAMIC_OVERSUBSCRIBED) {
+        code_lengths[16] = code_lengths[17] = code_lengths[18] = code_lengths[0] = 1;
+        for (unsigned i = 0; i < 4; ++i) write_bits(&w, 1, 3);
+    } else if (kind == DYNAMIC_CL_INCOMPLETE) {
+        code_lengths[18] = 1;
+        for (unsigned i = 0; i < 18; ++i) write_bits(&w, code_lengths[order[i]], 3);
+    } else if (kind == DYNAMIC_REPEAT16_FIRST) {
+        code_lengths[0] = code_lengths[1] = code_lengths[16] = code_lengths[18] = 2;
+        for (unsigned i = 0; i < 18; ++i) write_bits(&w, code_lengths[order[i]], 3);
+    } else {
+        code_lengths[18] = 1;
+        code_lengths[0] = code_lengths[1] = 2;
+        for (unsigned i = 0; i < 18; ++i) write_bits(&w, code_lengths[order[i]], 3);
+    }
+    if (kind == DYNAMIC_OVERSUBSCRIBED) goto envelope;
+    if (kind == DYNAMIC_CL_INCOMPLETE) {
+        /* A one-symbol code-length alphabet cannot define a complete tree. */
+        write_code(&w, 0, 1); write_bits(&w, 127, 7); /* repeat 138 zero lengths */
+        write_code(&w, 0, 1); write_bits(&w, 109, 7); /* repeat 120 to alphabet end */
+        goto envelope;
+    }
+
+    if (kind == DYNAMIC_REPEAT16_FIRST) {
+        /* Complete four-symbol code-length tree: 0=00, 1=01, 16=10, 18=11. */
+        write_code(&w, 2, 2); /* repeat-previous before any previous length */
+        goto envelope;
+    }
+
+    /* Complete code-length tree: 18=0, 0=10, 1=11. */
+    write_code(&w, 0, 1); write_bits(&w, 54, 7); /* 65 zero lengths */
+    write_code(&w, 3, 2); /* literal 'A' has one bit */
+    write_code(&w, 0, 1); write_bits(&w, 127, 7); /* 138 zero lengths */
+    write_code(&w, 0, 1); write_bits(&w, 41, 7); /* 52 zero lengths */
+    write_code(&w, 3, 2); /* end-of-block has one bit */
+    if (kind == DYNAMIC_REPEAT_OVERFLOW) {
+        write_code(&w, 0, 1); write_bits(&w, 0, 7); /* 11 zeros exceed total */
+        goto envelope;
+    }
+    write_code(&w, 2, 2); /* the sole distance code is absent */
+    write_code(&w, 0, 1); /* literal 'A' */
+    write_code(&w, 1, 1); /* end-of-block */
+envelope:
+    memcpy(blob, "K18Z", 4); blob[4] = 1;
+    memset(blob + 5, 0, 3);
+    put32(blob + 8, kind == DYNAMIC_VALID ? 1u : 1u);
+    put32(blob + 12, 0xd3d99e8bu); /* CRC-32("A") */
+    memcpy(blob + K18_KERNEL_PACK_HEADER_SIZE, w.data, (w.bits + 7u) / 8u);
+    return K18_KERNEL_PACK_HEADER_SIZE + (w.bits + 7u) / 8u;
+}
+
 static int expect_reject(const uint8_t *blob, size_t blob_size, uint8_t *output,
                          size_t capacity)
 {
@@ -76,6 +158,32 @@ int main(int argc, char **argv)
         ok = 0;
     }
 
+    uint8_t dynamic_blob[160], dynamic_output[4] = {0};
+    size_t dynamic_size = 0, dynamic_output_size = 0;
+    dynamic_size = make_dynamic_fixture(dynamic_blob, DYNAMIC_VALID);
+    if (!k18_kernel_unpack(dynamic_blob, dynamic_size, dynamic_output,
+                           sizeof(dynamic_output), &dynamic_output_size) ||
+        dynamic_output_size != 1 || dynamic_output[0] != 'A') {
+        fprintf(stderr, "valid literal-only dynamic tree failed to decode\n");
+        ok = 0;
+    }
+    enum dynamic_fixture invalid_dynamic[] = {
+        DYNAMIC_REPEAT16_FIRST, DYNAMIC_REPEAT_OVERFLOW, DYNAMIC_OVERSUBSCRIBED,
+        DYNAMIC_CL_INCOMPLETE
+    };
+    const char *invalid_dynamic_names[] = {
+        "repeat-previous before first length", "code-length repeat past alphabet end",
+        "oversubscribed code-length tree", "incomplete code-length tree"
+    };
+    for (size_t i = 0; i < sizeof(invalid_dynamic) / sizeof(invalid_dynamic[0]); ++i) {
+        dynamic_size = make_dynamic_fixture(dynamic_blob, invalid_dynamic[i]);
+        if (!expect_reject(dynamic_blob, dynamic_size, dynamic_output,
+                           sizeof(dynamic_output))) {
+            fprintf(stderr, "accepted malformed dynamic stream: %s\n", invalid_dynamic_names[i]);
+            ok = 0;
+        }
+    }
+
 #define REJECT(label, size, capacity) do { \
     if (!expect_reject(mutated, (size), output, (capacity))) { \
         fprintf(stderr, "accepted malformed input: %s\n", (label)); ok = 0; \
@@ -97,8 +205,8 @@ int main(int argc, char **argv)
     put32(mutated + 8, (uint32_t)(original_size + 1));
     REJECT("declared size too large", packed_size, original_size);
     memcpy(mutated, packed, packed_size);
-    mutated[K18_KERNEL_PACK_HEADER_SIZE] = 0x05; /* BFINAL=1, reserved BTYPE=2. */
-    REJECT("unsupported dynamic Huffman block", packed_size, original_size);
+    mutated[K18_KERNEL_PACK_HEADER_SIZE] = 0x07; /* BFINAL=1, reserved BTYPE=3. */
+    REJECT("reserved DEFLATE block type", packed_size, original_size);
     memcpy(mutated, packed, packed_size);
     REJECT("output capacity too small", packed_size, original_size - 1);
     memcpy(mutated, packed, packed_size);

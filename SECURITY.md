@@ -2,17 +2,26 @@
 
 ## Status and scope
 
-K18 ARM is under active development. Its HTTP and TLS service has passed host tests
-and QEMU integration tests, but it is not yet a production release. The full packed
-system payload exceeds the documented 18,000-byte limit, and deployment artifacts are
-not authenticated by the boot chain.
+K18 ARM is an open-source source release under active development. Its HTTP and TLS
+service has passed host tests and QEMU integration tests, but the project has not been
+validated for production hardware deployment. Public source releases do not include
+signed EFI or disk-image binaries.
 
-The loader checks K18Z bounds and CRC, validates the AArch64 ELF layout and supported
-relocations, and enforces W^X mappings. The CRC detects accidental corruption; it does
-not prove who produced `KERNEL.KZ`. UEFI Secure Boot authenticates the EFI loader only
-when configured with an enrolled trust chain; this project does not yet verify a
-signature over the separately loaded kernel, site, or identity. Do not treat volume
-integrity as guaranteed.
+The production sealed loader checks compile-time SHA-256 pins for the exact
+`KERNEL.KZ`, `SITE.BIN`, and `IDENTITY.BIN` bytes before unpacking or copying the kernel.
+The image builder also checks that inputs still match the generated pins. These hashes
+bind artifacts to the loader build; they are not signatures by themselves. They provide
+an authenticity chain only when the sealed EFI application is signed by a trusted key
+and firmware Secure Boot is enforced with that key enrolled. This repository does not
+provide or enroll a signing key. Development and test EFI applications are intentionally
+unsealed and must not be used for deployment.
+
+The K18Z CRC remains an accidental-corruption check, while SHA-256 pin checks enforce
+the build-time artifact match. There is no rollback protection: an older, correctly
+signed loader and its matching artifacts may still boot. The QEMU pin test verifies
+matching and tampered artifact behavior with test firmware; it does not validate Secure
+Boot key enrollment or signature enforcement. The loader also validates the AArch64 ELF
+layout and supported relocations, and enforces W^X mappings.
 
 ## Security invariants
 

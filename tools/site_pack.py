@@ -13,10 +13,11 @@ import sys
 import zlib
 from urllib.parse import quote
 
+import brotli
 
 MAGIC = b"K18S"
-VERSION = 1
-HEADER_SIZE = 56
+VERSION = 2
+HEADER_SIZE = 60
 SITE_LIMIT = 768 << 20
 FILE_LIMIT = 128 << 20
 RECORD_BYTES = 1418
@@ -141,11 +142,13 @@ def _gzip(data: bytes) -> bytes:
             struct.pack("<II", zlib.crc32(data), len(data) & 0xFFFFFFFF))
 
 
-def _response(status: str, body: bytes, headers: list[bytes], *, close: bool = False) -> tuple[bytes, int, bool]:
+def _response(status: str, body: bytes, headers: list[bytes], *, close: bool = False,
+              include_content_length: bool = True) -> tuple[bytes, int, bool]:
     if close:
         headers = headers + [b"Connection: close"]
-    head = b"\r\n".join([f"HTTP/1.1 {status}".encode("ascii"), *headers,
-                           f"Content-Length: {len(body)}".encode("ascii"), b"", b""])
+    if include_content_length:
+        headers = headers + [f"Content-Length: {len(body)}".encode("ascii")]
+    head = b"\r\n".join([f"HTTP/1.1 {status}".encode("ascii"), *headers, b"", b""])
     return head + body, len(head), close
 
 
@@ -154,14 +157,20 @@ def _etag(head_without_tag: bytes, body: bytes) -> bytes:
     return b'"' + digest + b'"'
 
 
-def _path_record(path: bytes, indices: tuple[int, int, int, int]) -> bytes:
+def _brotli(data: bytes) -> bytes:
+    """Return deterministic Brotli output using the pinned build dependency."""
+    return brotli.compress(data, mode=brotli.MODE_GENERIC, quality=11, lgwin=22)
+
+
+def _path_record(path: bytes, indices: tuple[int, int, int, int, int, int]) -> bytes:
     if not path or len(path) > 0xFFFF or not path.startswith(b"/"):
         raise SiteError("invalid or oversized URL path")
     if any(byte < 0x21 or byte > 0x7e or byte in b"?#\\" for byte in path):
         raise SiteError("URL paths must be printable ASCII without query, fragment, or backslash")
-    if any(index < 0 or index >= 0xFFFF for index in indices if index != NO_RESPONSE):
+    if len(indices) != 6 or any(index < 0 or index >= 0xFFFF
+                                for index in indices if index != NO_RESPONSE):
         raise SiteError("site has too many response records")
-    return struct.pack("<HHHHH", len(path), *indices) + path
+    return struct.pack("<HHHHHHH", len(path), *indices) + path
 
 
 def build_site(site_dir: Path, *, p80: str = "page", name: str = "",
@@ -197,7 +206,7 @@ def build_site(site_dir: Path, *, p80: str = "page", name: str = "",
             responses.append(response)
         return response_dedupe[response]
 
-    paths: dict[bytes, tuple[int, int, int, int]] = {}
+    paths: dict[bytes, tuple[int, int, int, int, int, int]] = {}
     root_front: tuple[str, bytes] | None = None
     not_found_file: tuple[str, bytes] | None = None
     packed_size = 0
@@ -215,19 +224,24 @@ def build_site(site_dir: Path, *, p80: str = "page", name: str = "",
         variants: list[tuple[str | None, bytes]] = [(None, body)]
         if compress and ext not in ALREADY_COMPRESSED and len(body) >= 512:
             gz = _gzip(body)
-            plain_est = page_response("200 OK", body, content_type)
-            gzip_est = page_response("200 OK", gz, content_type,
-                                     (b"Content-Encoding: gzip", b"Vary: Accept-Encoding"))
-            if (10 * len(gz) <= 9 * len(body) and
-                    (len(gzip_est[0]) + RECORD_BYTES - 1) // RECORD_BYTES <
-                    (len(plain_est[0]) + RECORD_BYTES - 1) // RECORD_BYTES):
-                variants.append(("gzip", gz))
+            def wire_records(coding: str | None, packed: bytes) -> int:
+                extra = ((b"Content-Encoding: " + coding.encode("ascii"),
+                          b"Vary: Accept-Encoding") if coding else ())
+                response, _, _ = page_response("200 OK", packed, content_type, extra)
+                return (len(response) + RECORD_BYTES - 1) // RECORD_BYTES
 
-        made: list[tuple[int, int]] = []
-        plain_304 = NO_RESPONSE
-        gzip_304 = NO_RESPONSE
+            plain_records = wire_records(None, body)
+            if 10 * len(gz) <= 9 * len(body) and wire_records("gzip", gz) < plain_records:
+                variants.append(("gzip", gz))
+            br = _brotli(body)
+            if 10 * len(br) <= 9 * len(body) and len(br) < len(variants[-1][1]):
+                variants.append(("br", br))
+
+        made: dict[str | None, tuple[int, int]] = {}
+        modified_indices: dict[str | None, int] = {}
         for coding, variant_body in variants:
-            extra: tuple[bytes, ...] = ((b"Content-Encoding: gzip",) if coding else ())
+            extra: tuple[bytes, ...] = ((b"Content-Encoding: " + coding.encode("ascii"),)
+                                        if coding else ())
             if len(variants) > 1:
                 extra += (b"Vary: Accept-Encoding",)
             plain_bytes, header_len, _ = page_response("200 OK", variant_body,
@@ -235,18 +249,15 @@ def build_site(site_dir: Path, *, p80: str = "page", name: str = "",
             tag = _etag(plain_bytes[:header_len], variant_body)
             ok_index = add(page_response("200 OK", variant_body, content_type,
                                          extra + (b"ETag: " + tag,)))
-            not_modified = _response("304 Not Modified", b"",
-                                     [b"Server: k18", b"ETag: " + tag, *common,
-                                      *([b"Vary: Accept-Encoding"] if len(variants) > 1 else [])])
-            made.append((ok_index, header_len))
-            modified_index = add(not_modified)
-            if coding is None:
-                plain_304 = modified_index
-            else:
-                gzip_304 = modified_index
-        plain = made[0][0]
-        gzip_index = made[1][0] if len(made) > 1 else NO_RESPONSE
-        return plain, gzip_index, plain_304, gzip_304
+            not_modified_response = _response("304 Not Modified", b"",
+                                               [b"ETag: " + tag, *common,
+                                                *([b"Vary: Accept-Encoding"] if len(variants) > 1 else [])],
+                                               include_content_length=False)
+            made[coding] = (ok_index, header_len)
+            modified_indices[coding] = add(not_modified_response)
+        return (made[None][0], made.get("gzip", (NO_RESPONSE, 0))[0],
+                made.get("br", (NO_RESPONSE, 0))[0], modified_indices[None],
+                modified_indices.get("gzip", NO_RESPONSE), modified_indices.get("br", NO_RESPONSE))
 
     for rel, body in files:
         content_type = MIME_TYPES.get(Path(rel).suffix.lower(), "application/octet-stream")
@@ -264,8 +275,8 @@ def build_site(site_dir: Path, *, p80: str = "page", name: str = "",
             if folder != b"/":
                 redirect = _response("301 Moved Permanently", b"",
                                      [b"Server: k18", b"Location: " + folder, *strict])
-                paths.setdefault(folder[:-1], (add(redirect), NO_RESPONSE,
-                                                NO_RESPONSE, NO_RESPONSE))
+                paths.setdefault(folder[:-1], (add(redirect), NO_RESPONSE, NO_RESPONSE,
+                                                NO_RESPONSE, NO_RESPONSE, NO_RESPONSE))
 
     # Error responses are immutable records too, so runtime parsing only needs pointers.
     if not_found_file:
@@ -281,6 +292,9 @@ def build_site(site_dir: Path, *, p80: str = "page", name: str = "",
         b"Server: k18", b"Allow: GET, HEAD", *strict,
     ], close=True))
     bad_request_idx = add(_response("400 Bad Request", b"", [b"Server: k18", *strict], close=True))
+    not_acceptable_idx = add(_response("406 Not Acceptable", b"", [
+        b"Server: k18", *strict,
+    ], close=True))
 
     if p80 == "redirect":
         host = f"[{name}]" if ":" in name else name
@@ -328,10 +342,10 @@ def build_site(site_dir: Path, *, p80: str = "page", name: str = "",
             index = (index + 1) & (slots - 1)
         table[index] = (hashed, offset)
     hash_table = b"".join(struct.pack("<II", *item) for item in table)
-    header = struct.pack("<4sHH12I", MAGIC, VERSION, HEADER_SIZE, total, slots,
+    header = struct.pack("<4sHH13I", MAGIC, VERSION, HEADER_SIZE, total, slots,
                          route_count, len(responses), hash_offset, response_offset,
                          path_offset, blob_offset, p80_idx, not_found_idx,
-                         method_idx, bad_request_idx)
+                         method_idx, bad_request_idx, not_acceptable_idx)
     if len(header) != HEADER_SIZE:
         raise AssertionError("site header size mismatch")
     result = header + hash_table + response_table + path_records + blobs

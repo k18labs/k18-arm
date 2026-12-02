@@ -17,6 +17,15 @@ class KernelPackTests(unittest.TestCase):
         self.assertLess(len(first), len(source))
         self.assertEqual(kernel_pack.unpack(first), source)
 
+    def test_dynamic_huffman_stream_is_used_when_profitable(self):
+        # A varied, repetitive corpus makes zlib select a dynamic block rather
+        # than a fixed Huffman block. The EFI-side C decoder consumes this same
+        # artifact in the normal packer integration test.
+        source = (b"kernel: AArch64 UEFI virtio TLS HTTP payload\n" * 4096)
+        packed = kernel_pack.pack(source)
+        self.assertEqual((packed[kernel_pack.HEADER.size] >> 1) & 0x3, 2)
+        self.assertEqual(kernel_pack.unpack(packed), source)
+
     def test_random_data_round_trip(self):
         source = bytes((i * 73 + 19) & 0xFF for i in range(4096))
         self.assertEqual(kernel_pack.unpack(kernel_pack.pack(source)), source)

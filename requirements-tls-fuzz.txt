@@ -1,0 +1,5 @@
+# Upstream TLS test conversations, pinned to an immutable commit.
+tlsfuzzer @ git+https://github.com/tlsfuzzer/tlsfuzzer.git@51aad6e9ae42f5b045fa9b76129fe0746631784d
+# Exact runtime dependencies declared by tlsfuzzer.
+ecdsa==0.19.2
+tlslite-ng @ git+https://github.com/tlsfuzzer/tlslite-ng.git@7e95ea1a86c0d42d8d931ff14134d31f01ce1d76

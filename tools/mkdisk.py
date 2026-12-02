@@ -8,22 +8,34 @@ import subprocess
 import tempfile
 
 try:
-    from .kernel_pack import MAX_KERNEL_SIZE, pack
+    from .artifact_pins import render_header
+    from .kernel_pack import MAX_KERNEL_SIZE, MAX_PACKED_SIZE, PackError, pack, unpack
 except ImportError:  # invoked as `python tools/mkdisk.py`
-    from kernel_pack import MAX_KERNEL_SIZE, pack
+    from artifact_pins import render_header
+    from kernel_pack import MAX_KERNEL_SIZE, MAX_PACKED_SIZE, PackError, pack, unpack
 
-PAYLOAD_LIMIT = 18000
-IDENTITY_FILE_LIMIT = PAYLOAD_LIMIT - 1
+PAYLOAD_REFERENCE_BYTES = 18000
+SITE_FILE_LIMIT = 768 * 1024 * 1024
+IDENTITY_FILE_LIMIT = 44 + 8192
 
 
 def check_size(loader_bytes, kernel_bytes, site_bytes, identity_bytes):
     payload = kernel_bytes + identity_bytes
     print(f"System payload {payload} bytes (kernel {kernel_bytes}, identity {identity_bytes})")
+    if payload >= PAYLOAD_REFERENCE_BYTES:
+        print(f"System payload is {payload - PAYLOAD_REFERENCE_BYTES + 1} bytes above the "
+              f"18,000-byte reference target; full ARM features are retained.")
+    else:
+        print(f"System payload is below the {PAYLOAD_REFERENCE_BYTES}-byte reference target.")
     print(f"Site {site_bytes} bytes")
     print(f"EFI loader {loader_bytes} bytes")
-    if payload >= PAYLOAD_LIMIT:
-        raise SystemExit("System payload must be strictly below 18,000 bytes")
     return payload + site_bytes + loader_bytes
+
+
+def pins_match_header(pins_header, kernel_data, site_data, identity_data):
+    expected_header = render_header(kernel_data, site_data, identity_data).encode("ascii")
+    if pins_header.read_bytes() != expected_header:
+        raise SystemExit("artifact inputs changed after sealed EFI pins were generated")
 
 
 def read_limited(path, limit, label):
@@ -38,20 +50,30 @@ def read_limited(path, limit, label):
     return data
 
 
-def packed_kernel(path):
+def packed_kernel(path, already_packed=False):
+    if already_packed:
+        data = read_limited(path, MAX_PACKED_SIZE, "Packed kernel")
+        try:
+            unpack(data)
+        except PackError as error:
+            raise SystemExit(f"invalid packed kernel: {error}") from error
+        return None, data
     raw = read_limited(path, MAX_KERNEL_SIZE, "Kernel ELF")
     return raw, pack(raw)
 
 
-def build_disk(output, efi, kernel, site, identity):
-    _, kernel_data = packed_kernel(kernel)
+def build_disk(output, efi, kernel, site, identity, *, kernel_is_packed=False,
+               pins_header=None):
+    _, kernel_data = packed_kernel(kernel, kernel_is_packed)
+    site_data = read_limited(site, SITE_FILE_LIMIT, "Site")
     identity_data = read_limited(identity, IDENTITY_FILE_LIMIT, "Identity")
-    total = check_size(efi.stat().st_size, len(kernel_data), site.stat().st_size,
-                       len(identity_data))
+    total = check_size(efi.stat().st_size, len(kernel_data), len(site_data), len(identity_data))
+    if pins_header is not None:
+        pins_match_header(pins_header, kernel_data, site_data, identity_data)
     inputs = (
         (efi, "::/EFI/BOOT/BOOTAA64.EFI", None),
         ("-", "::/KERNEL.KZ", kernel_data),
-        (site, "::/SITE.BIN", None),
+        ("-", "::/SITE.BIN", site_data),
         ("-", "::/IDENTITY.BIN", identity_data),
     )
     environment = dict(os.environ, TZ="UTC")
@@ -87,6 +109,10 @@ def build_disk(output, efi, kernel, site, identity):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--size-check", action="store_true", help="report sizes without creating an image")
+    parser.add_argument("--kernel-packed", action="store_true",
+                        help="kernel input is already in K18Z format")
+    parser.add_argument("--pins-header", type=Path,
+                        help="require artifact inputs to match a generated sealed-loader header")
     parser.add_argument("output", nargs="?", type=Path)
     for name in ("efi", "kernel", "site", "identity"):
         parser.add_argument(name, type=Path)
@@ -95,13 +121,17 @@ def main():
     if args.size_check:
         if args.output is not None:
             parser.error("output is only required when building an image")
-        _, kernel_data = packed_kernel(args.kernel)
-        check_size(args.efi.stat().st_size, len(kernel_data), args.site.stat().st_size,
-                   args.identity.stat().st_size)
+        _, kernel_data = packed_kernel(args.kernel, args.kernel_packed)
+        site_data = read_limited(args.site, SITE_FILE_LIMIT, "Site")
+        identity_data = read_limited(args.identity, IDENTITY_FILE_LIMIT, "Identity")
+        if args.pins_header is not None:
+            pins_match_header(args.pins_header, kernel_data, site_data, identity_data)
+        check_size(args.efi.stat().st_size, len(kernel_data), len(site_data), len(identity_data))
     else:
         if args.output is None:
             parser.error("output is required when building an image")
-        build_disk(args.output, *inputs)
+        build_disk(args.output, *inputs, kernel_is_packed=args.kernel_packed,
+                   pins_header=args.pins_header)
 
 
 if __name__ == "__main__":

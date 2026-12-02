@@ -12,6 +12,7 @@
 #endif
 #ifdef K18_TEST_CRYPTO
 #include "crypto.h"
+#include "crypto_internal.h"
 #endif
 #ifdef K18_TEST_SMP
 #include "smp.h"
@@ -38,23 +39,30 @@ static void hex(uint64_t n) { static const char d[]="0123456789abcdef";for(int i
 static void halt(void);
 
 #ifdef K18_TEST_SMP
+struct smp_test_context {
+    const struct boot_info *info;
+    const struct platform *platform;
+};
+
 static void smp_test_worker(unsigned cpu, void *context) {
-    (void)context;
+    const struct smp_test_context *test = context;
     for(;;) {
         struct smp_job job;
         if(!smp_take_job(cpu,&job)){smp_wait_for_work();continue;}
         struct smp_completion result;volatile uint8_t *clear=(volatile uint8_t *)&result;
         for(size_t i=0;i<sizeof(result);i++)clear[i]=0;
         result.connection=job.connection;result.generation=job.generation;
-        result.status=(uint16_t)cpu;result.length=job.length;
+        result.status=(job.flags==1 && mmu_verify(test->info,test->platform))
+            ? (uint16_t)cpu : (job.flags==0 ? (uint16_t)cpu : UINT16_MAX);
+        result.length=job.length;
         for(size_t i=0;i<job.length;i++)result.bytes[i]=job.bytes[i];
         while(!smp_submit_completion(cpu,&result))__asm__ volatile("yield" ::: "memory");
     }
 }
 
-static void smp_protocol_smoke(const struct platform *p) {
+static void smp_protocol_smoke(const struct boot_info *info,const struct platform *p) {
     if(!p||p->cpu_count!=4||p->psci_conduit==PLATFORM_PSCI_NONE||
-       !smp_start(p,smp_test_worker,NULL)) {
+       !smp_start(p,smp_test_worker,&(struct smp_test_context){info,p})) {
         puts("K18 ARM SMP start failed\r\n");halt();
     }
     uint64_t deadline=timer_now()+timer_ticks_from_ms(10000);
@@ -69,30 +77,42 @@ static void smp_protocol_smoke(const struct platform *p) {
         if(cpu!=SMP_NO_WORKER&&!seen&&worker_count<3)workers[worker_count++]=cpu;
     }
     if(worker_count!=3){puts("K18 ARM SMP topology failed\r\n");halt();}
-    for(size_t i=0;i<worker_count;i++) {
-        struct smp_job job;volatile uint8_t *clear=(volatile uint8_t *)&job;
-        for(size_t j=0;j<sizeof(job);j++)clear[j]=0;
-        job.connection=(uint16_t)i;job.generation=0x18;job.length=8;
-        job.bytes[0]='K';job.bytes[1]='1';job.bytes[2]='8';job.bytes[3]='S';
-        job.bytes[4]=(uint8_t)i;job.bytes[5]=(uint8_t)workers[i];job.bytes[6]=0xa5;job.bytes[7]=0x5a;
-        if(!smp_submit_job(workers[i],&job)){puts("K18 ARM SMP queue full\r\n");halt();}
-    }
-    bool completed[3];for(size_t i=0;i<3;i++)completed[i]=false;size_t done=0;
-    deadline=timer_now()+timer_ticks_from_ms(10000);
-    while(done<worker_count&&(int64_t)(timer_now()-deadline)<0) {
-        unsigned cpu;struct smp_completion result;
-        if(!smp_take_completion(&cpu,&result)){__asm__ volatile("yield" ::: "memory");continue;}
-        size_t i=0;while(i<worker_count&&workers[i]!=cpu)i++;
-        if(i==worker_count||completed[i]||result.status!=cpu||result.connection!=i||
-           result.generation!=0x18||result.length!=8||result.bytes[0]!='K'||
-           result.bytes[1]!='1'||result.bytes[2]!='8'||result.bytes[3]!='S'||
-           result.bytes[4]!=i||result.bytes[5]!=cpu||result.bytes[6]!=0xa5||result.bytes[7]!=0x5a) {
-            puts("K18 ARM SMP completion failed\r\n");halt();
+    enum { JOBS_PER_WORKER = 12 };
+    for(size_t cycle=0;cycle<JOBS_PER_WORKER;cycle++) {
+        for(size_t i=0;i<worker_count;i++) {
+            struct smp_job job;volatile uint8_t *clear=(volatile uint8_t *)&job;
+            for(size_t j=0;j<sizeof(job);j++)clear[j]=0;
+            job.connection=(uint16_t)i;
+            job.generation=(uint16_t)(0x1800u+cycle);
+            job.flags=cycle==0?1:0; /* First job per worker checks W^X after SMP starts. */
+            job.length=8;
+            job.bytes[0]='K';job.bytes[1]='1';job.bytes[2]='8';job.bytes[3]='S';
+            job.bytes[4]=(uint8_t)i;job.bytes[5]=(uint8_t)workers[i];
+            job.bytes[6]=(uint8_t)cycle;job.bytes[7]=0x5a;
+            if(!smp_submit_job(workers[i],&job)){
+                puts("K18 ARM SMP queue full\r\n");halt();
+            }
+            bool completed=false;
+            deadline=timer_now()+timer_ticks_from_ms(10000);
+            while(!completed&&(int64_t)(timer_now()-deadline)<0) {
+                unsigned cpu;struct smp_completion result;
+                if(!smp_take_completion(&cpu,&result)){
+                    __asm__ volatile("yield" ::: "memory");continue;
+                }
+                if(cpu!=workers[i]||result.status!=cpu||result.connection!=i||
+                   result.generation!=(uint16_t)(0x1800u+cycle)||result.length!=8||
+                   result.bytes[0]!='K'||result.bytes[1]!='1'||result.bytes[2]!='8'||
+                   result.bytes[3]!='S'||result.bytes[4]!=i||result.bytes[5]!=cpu||
+                   result.bytes[6]!=cycle||result.bytes[7]!=0x5a) {
+                    puts("K18 ARM SMP completion failed\r\n");halt();
+                }
+                completed=true;
+            }
+            if(!completed){puts("K18 ARM SMP worker timeout\r\n");halt();}
         }
-        completed[i]=true;done++;
     }
-    if(done!=3||smp_online_count()!=4){puts("K18 ARM SMP worker timeout\r\n");halt();}
-    puts("K18 ARM SMP verified CPUs=4 workers=3 jobs=3\r\n");
+    if(smp_online_count()!=4){puts("K18 ARM SMP worker timeout\r\n");halt();}
+    puts("K18 ARM SMP verified CPUs=4 workers=3 jobs=36 per_worker=12 queue_wraps=3 wx=3\r\n");
     halt();
 }
 #endif
@@ -188,6 +208,10 @@ static void crypto_smoke(const struct boot_info *info,uint8_t seed[32]) {
     }
     clear_seed(seed);
     puts("K18 ARM crypto init ready\r\n");
+#ifdef K18_TEST_CRYPTO_HW
+    if(!arm_sha256_asm_active())
+        {puts("K18 ARM crypto SHA2 acceleration unavailable\r\n");halt();}
+#endif
 
     static const uint8_t abc[]={'a','b','c'};
     static const uint8_t sha_expected[32]={
@@ -196,6 +220,17 @@ static void crypto_smoke(const struct boot_info *info,uint8_t seed[32]) {
     uint8_t digest[32];
     if(!arm_sha256(digest,abc,sizeof(abc))||!equal_bytes(digest,sha_expected,sizeof(digest)))
         {puts("K18 ARM crypto SHA failed\r\n");halt();}
+#ifdef K18_TEST_CRYPTO_HW
+    static const uint8_t sha_long_expected[32]={
+        0x47,0x1f,0xb9,0x43,0xaa,0x23,0xc5,0x11,0xf6,0xf7,0x2f,0x8d,0x16,0x52,0xd9,0xc8,
+        0x80,0xcf,0xa3,0x92,0xad,0x80,0x50,0x31,0x20,0x54,0x77,0x03,0xe5,0x6a,0x2b,0xe5};
+    uint8_t long_input[128];
+    for(size_t i=0;i<sizeof(long_input);i++)long_input[i]=(uint8_t)i;
+    if(!arm_sha256(digest,long_input,sizeof(long_input))||
+       !equal_bytes(digest,sha_long_expected,sizeof(digest)))
+        {puts("K18 ARM crypto SHA2 multi-block failed\r\n");halt();}
+    puts("K18 ARM crypto SHA2 multi-block passed\r\n");
+#endif
     puts("K18 ARM crypto SHA passed\r\n");
 
     static const uint8_t aes_cipher_expected[16]={
@@ -331,7 +366,7 @@ void kernel_main(struct boot_info *info) {
 #ifdef K18_TEST_NET
     network_protocol_smoke(&p);
 #elif defined(K18_TEST_SMP)
-    smp_protocol_smoke(&p);
+    smp_protocol_smoke(info,&p);
 #elif defined(K18_TEST_CRYPTO)
     crypto_smoke(info,crypto_seed);
 #elif defined(K18_PRODUCT_SERVICE)

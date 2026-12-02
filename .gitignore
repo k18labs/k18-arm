@@ -1,7 +1,16 @@
 .superpowers/
 /build/
 /build-*/
+/.venv/
 /out/
 /cert/
 __pycache__/
 *.py[cod]
+
+# Local deployment credentials and generated site/identity inputs.
+*.key
+*.pem
+*.p12
+*.pfx
+IDENTITY.BIN
+SITE.BIN

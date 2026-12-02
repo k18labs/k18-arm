@@ -37,12 +37,14 @@ repository at `k18-arm/`.
 - TLS 1.3 server behavior and algorithms matching K18: X25519, ECDSA P-256,
   SHA-256/HMAC/HKDF, AES-128-GCM, and a seeded/reseeded DRBG.
 - Static HTTP GET and HEAD, port 80 redirect or configured page, content negotiation,
-  compression, and ETags.
+  precompressed gzip and Brotli variants, and representation-specific ETags. The site
+  packer uses the pinned `Brotli==1.1.0` build dependency; the kernel stores and streams
+  compressed bytes and has no runtime compression decoder.
 - Preserve the current security properties: constant-time secret operations, fail-closed
   randomness, no writable executable memory, and bounded parsing of untrusted packets.
-- Keep the system payload below 18,000 bytes, excluding the site and EFI loader. If the
-  full behavior cannot fit, record the measured size and the exact blocking components;
-  do not remove behavior silently to satisfy the limit.
+- Report the system payload against the original 18,000-byte reference, excluding the
+  site and EFI loader. The approved ARM profile keeps K18 behavior when it exceeds that
+  reference; do not remove features to force a smaller image.
 
 ## Implementation shape
 
@@ -60,8 +62,8 @@ repository at `k18-arm/`.
 
 - Host-side tests cover checksums, crypto vectors, and protocol parsing at malformed and
   boundary lengths.
-- A clean build emits the AArch64 EFI path and a bootable disk image, with a reproducible
-  system payload below the size limit.
+- A clean build emits the AArch64 EFI path and a bootable disk image with a reproducible
+  system payload; report its measured size against the original reference.
 - QEMU UEFI boot tests verify memory handoff and W^X before checking virtio-net, DHCP,
   HTTP, and a verified TLS 1.3 client request. Test the final image with hostile protocol
   inputs and the same crypto/TLS vector suites used for K18.

@@ -32,7 +32,7 @@ def pack(data: bytes) -> bytes:
 
     compressor = zlib.compressobj(level=9, method=zlib.DEFLATED,
                                   wbits=-zlib.MAX_WBITS, memLevel=9,
-                                  strategy=zlib.Z_FIXED)
+                                  strategy=zlib.Z_DEFAULT_STRATEGY)
     compressed = compressor.compress(data) + compressor.flush(zlib.Z_FINISH)
     result = HEADER.pack(MAGIC, VERSION, len(data), zlib.crc32(data)) + compressed
     if len(result) > MAX_PACKED_SIZE:

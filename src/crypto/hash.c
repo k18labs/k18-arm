@@ -1,4 +1,7 @@
 #include "crypto.h"
+#if defined(K18_SHA2_ASM)
+#include "crypto_internal.h"
+#endif
 
 #include <limits.h>
 #include <stdint.h>
@@ -18,6 +21,16 @@ static const uint32_t initial_state[8] = {
     0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
     0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
 };
+
+#if defined(K18_SHA2_ASM)
+bool arm_sha256_asm_active(void)
+{
+    /* Read the current CPU: an SMP machine may have heterogeneous cores. */
+    uint64_t isar0;
+    __asm__ volatile("mrs %0, ID_AA64ISAR0_EL1" : "=r"(isar0));
+    return ((isar0 >> 12) & 0xfu) != 0;
+}
+#endif
 
 /* Keep lifecycle validity in public metadata, never in secret-derived chaining state. */
 #define SHA_CTX_ACTIVE ((size_t)1u << (sizeof(size_t) * CHAR_BIT - 1u))
@@ -79,6 +92,12 @@ static bool context_valid(const arm_sha256_ctx *ctx)
 
 static void transform(arm_sha256_ctx *ctx, const uint8_t block[64])
 {
+#if defined(K18_SHA2_ASM)
+    if (arm_sha256_asm_active()) {
+        arm_sha256_compress_sha2(ctx->state, block);
+        return;
+    }
+#endif
     uint32_t w[16];
     uint32_t a=ctx->state[0], b=ctx->state[1], c=ctx->state[2], d=ctx->state[3];
     uint32_t e=ctx->state[4], f=ctx->state[5], g=ctx->state[6], h=ctx->state[7];

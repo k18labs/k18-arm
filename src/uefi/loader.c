@@ -3,6 +3,13 @@
 #include "boot_info.h"
 #include "efi.h"
 #include "kernel_pack.h"
+#if defined(K18_SEALED) || defined(K18_TEST_PIN_CHECK)
+#include "crypto.h"
+#ifndef K18_ARTIFACT_PINS_HEADER
+#define K18_ARTIFACT_PINS_HEADER "artifact_pins.h"
+#endif
+#include K18_ARTIFACT_PINS_HEADER
+#endif
 
 /* The EFI link currently treats the loader as one translation unit. */
 #include "../kernel_pack.c"
@@ -16,10 +23,13 @@ enum {
     /* Test-only loader for over-budget protocol and crypto smoke kernels. */
     KERNEL_FILE_LIMIT = 65536,
 #else
-    KERNEL_FILE_LIMIT = 17999,
+    KERNEL_FILE_LIMIT = K18_KERNEL_MAX_SIZE,
 #endif
     KERNEL_MAPPING_LIMIT = 64 * 1024 * 1024,
-    SYSTEM_PAYLOAD_LIMIT = 18000,
+    SITE_FILE_LIMIT = 768 * 1024 * 1024,
+    IDENTITY_FILE_LIMIT = 44 + 8192,
+    IDENTITY_HEADER_SIZE = 44,
+    IDENTITY_CERT_BODY_LIMIT = 8192,
     FDT_SIZE_LIMIT = 16 * 1024 * 1024,
     MAX_ELF_PROGRAMS = 32,
     ELF_LOAD = 1,
@@ -144,6 +154,30 @@ static bool bytes_equal(const void *first, const void *second, size_t bytes)
             return false;
     return true;
 }
+
+#if defined(K18_SEALED) || defined(K18_TEST_PIN_CHECK)
+static bool sha256_matches(const uint8_t *data, size_t bytes,
+                           const uint8_t expected[32])
+{
+    uint8_t actual[32] = {0};
+    bool hashed = arm_sha256(actual, data, bytes);
+    uint8_t difference = 0;
+    for (size_t i = 0; i < sizeof(actual); ++i)
+        difference |= (uint8_t)(actual[i] ^ expected[i]);
+    zero_bytes(actual, sizeof(actual));
+    return hashed && difference == 0;
+}
+
+static bool artifact_pins_match(const uint8_t *kernel, size_t kernel_size,
+                                const uint8_t *site, size_t site_size,
+                                const uint8_t *identity, size_t identity_size)
+{
+    return kernel && kernel_size && site && site_size && identity && identity_size &&
+           sha256_matches(kernel, kernel_size, k18_kernel_sha256) &&
+           sha256_matches(site, site_size, k18_site_sha256) &&
+           sha256_matches(identity, identity_size, k18_identity_sha256);
+}
+#endif
 
 static bool range_ok(uint64_t offset, uint64_t bytes, uint64_t limit)
 {
@@ -458,6 +492,19 @@ static uint32_t big_endian_u32(const uint8_t *value)
            (uint32_t)value[2] << 8 | value[3];
 }
 
+#if defined(K18_SEALED) || defined(K18_TEST_PIN_CHECK)
+static bool identity_bounds_valid(const uint8_t *identity, size_t bytes)
+{
+    static const uint8_t magic[8] = {'K','1','8','I','D','1',0,0};
+    if (!identity || bytes < IDENTITY_HEADER_SIZE || bytes > IDENTITY_FILE_LIMIT ||
+        !bytes_equal(identity, magic, sizeof(magic)))
+        return false;
+    uint32_t body_bytes = big_endian_u32(identity + 40);
+    return body_bytes != 0 && body_bytes <= IDENTITY_CERT_BODY_LIMIT &&
+           bytes == IDENTITY_HEADER_SIZE + (size_t)body_bytes;
+}
+#endif
+
 static EFI_STATUS copy_fdt(EFI_SYSTEM_TABLE *system, struct boot_info *info)
 {
     for (size_t i = 0; i < system->table_count; ++i) {
@@ -583,17 +630,28 @@ static EFI_STATUS load_files(EFI_BOOT_SERVICES *boot, EFI_HANDLE image,
     uint64_t kernel_file = 0, kernel_bytes = 0;
     status = read_file(boot, root, kernel_name, KERNEL_FILE_LIMIT, &kernel_file, &kernel_bytes);
     if (status == EFI_SUCCESS)
-        status = read_file(boot, root, site_name, SIZE_MAX, &info->site_base, &info->site_size);
+        status = read_file(boot, root, site_name, SITE_FILE_LIMIT,
+                           &info->site_base, &info->site_size);
     if (status == EFI_SUCCESS)
-        status = read_file(boot, root, identity_name, SYSTEM_PAYLOAD_LIMIT - 1,
+        status = read_file(boot, root, identity_name, IDENTITY_FILE_LIMIT,
                            &info->identity_base, &info->identity_size);
     EFI_STATUS close_status = root->close(root);
     if (status == EFI_SUCCESS)
         status = close_status;
-#if !defined(K18_TEST_NET) && !defined(K18_TEST_CRYPTO) && !defined(K18_TEST_SERVICE)
+#if defined(K18_SEALED)
     if (status == EFI_SUCCESS &&
-        (kernel_bytes >= SYSTEM_PAYLOAD_LIMIT ||
-         info->identity_size >= SYSTEM_PAYLOAD_LIMIT - kernel_bytes))
+        !artifact_pins_match((const uint8_t *)(uintptr_t)kernel_file,
+                             (size_t)kernel_bytes,
+                             (const uint8_t *)(uintptr_t)info->site_base,
+                             info->site_size,
+                             (const uint8_t *)(uintptr_t)info->identity_base,
+                             info->identity_size))
+        status = EFI_COMPROMISED_DATA;
+#endif
+#if defined(K18_SEALED)
+    if (status == EFI_SUCCESS &&
+        !identity_bounds_valid((const uint8_t *)(uintptr_t)info->identity_base,
+                               info->identity_size))
         status = EFI_COMPROMISED_DATA;
 #endif
     if (status == EFI_SUCCESS) {

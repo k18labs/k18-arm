@@ -19,22 +19,27 @@ enum { ETH_LEN=14, ETH_ARP=0x0806, ETH_IP=0x0800, IP_LEN=20,
 struct net_tx_segment {
     uint32_t seq;
     uint16_t len;
-    uint8_t retries,sent;
+    uint8_t retries,sent,sacked,fast_retransmitted;
     uint64_t deadline;
     uint8_t data[NET_TCP_MSS];
 };
 
 struct net_conn {
     uint8_t state,tx_head,tx_count,fin_sent,fin_acked,close_requested,fin_retries,is_ipv6;
-    uint32_t generation,tx_acknowledged;
+    uint8_t sack_permitted,rx_fin_pending,rx_fin_received,sack_recent_valid;
+    uint8_t peer_scale,timestamps,dup_acks,in_fast_recovery;
+    uint32_t generation,tx_acknowledged,rx_read_seq,rx_fin_seq,sack_recent_seq;
+    uint32_t congestion_window,slow_start_threshold,recovery_seq,ca_credit,peer_ts_recent;
     uint8_t peer_mac[6];
     uint32_t peer_ip,recv_next,send_una,send_next;
     uint8_t peer_ip6[16];
-    uint16_t peer_port,local_port,peer_window,peer_mss;
+    uint16_t peer_port,local_port,peer_mss;
+    uint32_t peer_window;
     uint64_t deadline,idle_deadline,timewait_deadline;
     struct net_tx_segment tx[NET_TCP_TX_SLOTS];
     uint8_t rx[NET_TCP_RX_BYTES];
-    uint16_t rx_head,rx_len;
+    uint16_t rx_head,rx_len,rx_used;
+    uint8_t rx_present[NET_TCP_RX_BITMAP_BYTES];
 };
 
 struct net_context {

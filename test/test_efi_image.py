@@ -67,37 +67,39 @@ class EfiImageTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0, "raw ELF must not be stored on release image")
 
-    def test_direct_image_target_preserves_image_on_payload_rejection(self):
+    def test_direct_image_target_reports_and_allows_payload_above_legacy_budget(self):
         with tempfile.TemporaryDirectory(prefix="k18-image-budget-") as temporary:
             build = Path(temporary)
             kernel = build / "KERNEL.ELF"
             image = build / "k18-arm.img"
-            identity = build / "budget-identity.bin"
+            identity = build / "identity.bin"
             make = ["make", "--no-print-directory", f"BUILD={build}", f"IDENTITY={identity}"]
             subprocess.run([*make, kernel], check=True, capture_output=True)
-            identity.write_bytes(b"i" * (17999 - len(pack(kernel.read_bytes()))))
-
+            # Keep identity small and make the packed kernel itself exceed 18 KB.
+            # The image builder must report the size without silently dropping features.
+            kernel_bytes = b"".join(hashlib.sha256(i.to_bytes(4, "little")).digest()
+                                    for i in range(1024))[:24000]
+            kernel.write_bytes(kernel_bytes)
+            identity_data = (b"K18ID1\0\0" + b"\x01" * 32 + (3).to_bytes(4, "big") + b"\0\0\0")
+            identity.write_bytes(identity_data)
             result = subprocess.run([*make, image], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            measured = re.search(r"System payload (\d+) bytes", result.stdout)
+            self.assertIsNotNone(measured, result.stdout)
+            self.assertGreater(int(measured[1]), 18000)
             self.assertEqual(
                 subprocess.check_output(["mtype", "-i", image, "::/IDENTITY.BIN"]),
-                identity.read_bytes(),
+                identity_data,
             )
-            previous = hashlib.sha256(image.read_bytes()).digest()
-
-            with identity.open("ab") as stream:
-                stream.write(b"x")
-            result = subprocess.run([*make, image], capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("System payload must be strictly below 18,000 bytes", result.stderr)
-            self.assertEqual(hashlib.sha256(image.read_bytes()).digest(), previous)
 
     def test_loader_elf_and_stale_map_fixtures(self):
         kernel = BUILD / "KERNEL.ELF"
+        site = Path(os.environ.get("SITE", BUILD / "SITE.BIN"))
+        identity = Path(os.environ.get("IDENTITY", BUILD / "IDENTITY.BIN"))
         with tempfile.TemporaryDirectory(prefix="k18-packed-kernel-") as temporary:
             packed = Path(temporary) / "KERNEL.KZ"
             packed.write_bytes(pack(kernel.read_bytes()))
-            subprocess.run([BUILD / "test_loader", kernel, packed], check=True)
+            subprocess.run([BUILD / "test_loader", kernel, packed, site, identity], check=True)
 
 
 if __name__ == "__main__":

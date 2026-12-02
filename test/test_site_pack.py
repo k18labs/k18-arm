@@ -1,4 +1,5 @@
 import gzip
+import brotli
 import hashlib
 import struct
 import sys
@@ -12,8 +13,9 @@ import site_pack
 
 
 def unpack(data):
-    fields = struct.unpack_from("<4sHH12I", data)
-    _, _, _, total, slots, routes, responses, hash_off, resp_off, path_off, blob_off, p80, nf, method, bad = fields
+    fields = struct.unpack_from("<4sHH13I", data)
+    _, version, header_size, total, slots, routes, responses, hash_off, resp_off, path_off, blob_off, p80, nf, method, bad, not_acceptable = fields
+    assert version == 2 and header_size == 60
     assert total == len(data)
     recs = []
     for i in range(responses):
@@ -24,11 +26,11 @@ def unpack(data):
         hashed, off = struct.unpack_from("<II", data, hash_off + slot * 8)
         if not off:
             continue
-        n, plain, zipped, plain304, zipped304 = struct.unpack_from("<HHHHH", data, off)
-        key = data[off+10:off+10+n]
-        paths[key] = (plain, zipped, plain304, zipped304)
+        n, plain, zipped, br, plain304, zipped304, br304 = struct.unpack_from("<HHHHHHH", data, off)
+        key = data[off+14:off+14+n]
+        paths[key] = (plain, zipped, br, plain304, zipped304, br304)
         assert site_pack.fnv1a(key) == hashed
-    return recs, paths, (p80, nf, method, bad), blob_off
+    return recs, paths, (p80, nf, method, bad, not_acceptable), blob_off
 
 
 class SitePackerTests(unittest.TestCase):
@@ -51,18 +53,30 @@ class SitePackerTests(unittest.TestCase):
             self.assertIn(b"/assets/", paths)
             self.assertIn(b"/assets", paths)
             self.assertIn(b"/assets/large.txt", paths)
-            plain, zipped, p304, z304 = paths[b"/assets/large.txt"]
+            plain, zipped, brotli_index, p304, z304, br304 = paths[b"/assets/large.txt"]
             self.assertNotEqual(zipped, site_pack.NO_RESPONSE)
             raw, head, _ = records[zipped]
             self.assertIn(b"Content-Encoding: gzip\r\n", raw[:head])
             self.assertIn(b"Vary: Accept-Encoding\r\n", records[plain][0][:records[plain][1]])
             self.assertEqual(gzip.decompress(raw[head:]), (b"static text " * 200) + b"end")
+            self.assertNotEqual(brotli_index, site_pack.NO_RESPONSE)
+            br_raw, br_head, _ = records[brotli_index]
+            self.assertIn(b"Content-Encoding: br\r\n", br_raw[:br_head])
+            self.assertEqual(brotli.decompress(br_raw[br_head:]), (b"static text " * 200) + b"end")
             self.assertIn(b"ETag: \"", records[plain][0][:records[plain][1]])
             self.assertTrue(records[p304][0].startswith(b"HTTP/1.1 304"))
             self.assertTrue(records[z304][0].startswith(b"HTTP/1.1 304"))
+            self.assertTrue(records[br304][0].startswith(b"HTTP/1.1 304"))
+            for index in (p304, z304, br304):
+                header = records[index][0][:records[index][1]]
+                self.assertNotIn(b"Content-Length:", header)
+                self.assertEqual(header.count(b"Server: k18\r\n"), 1)
+            self.assertIn(b"Vary: Accept-Encoding\r\n", records[brotli_index][0][:br_head])
+            self.assertNotEqual(records[z304][0], records[br304][0])
             self.assertGreaterEqual(blob, 56)
             self.assertIn(b"home page", records[specials[0]][0])
             self.assertIn(b"gone", records[specials[1]][0])
+            self.assertTrue(records[specials[4]][0].startswith(b"HTTP/1.1 406"))
 
     def test_redirect_mode_and_input_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -96,7 +110,7 @@ class SitePackerTests(unittest.TestCase):
             root = Path(tmp); root.mkdir(exist_ok=True)
             (root / "x.png").write_bytes(b"x" * 2048)
             _, routes, _, _ = unpack(site_pack.build_site(root))
-            self.assertEqual(routes[b"/x.png"][1], site_pack.NO_RESPONSE)
+            self.assertEqual(routes[b"/x.png"][1:3], (site_pack.NO_RESPONSE, site_pack.NO_RESPONSE))
 
 
 if __name__ == "__main__":

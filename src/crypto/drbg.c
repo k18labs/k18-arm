@@ -15,6 +15,21 @@ struct arm_drbg_state {
 };
 
 static struct arm_drbg_state drbg;
+static uint32_t drbg_lock_word;
+
+static void drbg_lock(void)
+{
+    while (__atomic_exchange_n(&drbg_lock_word, 1u, __ATOMIC_ACQUIRE)) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    }
+}
+
+static void drbg_unlock(void)
+{
+    __atomic_store_n(&drbg_lock_word, 0u, __ATOMIC_RELEASE);
+}
 
 #if defined(K18_DRBG_HOST_TEST) || defined(K18_DRBG_QEMU_TEST)
 extern bool arm_drbg_test_rndr_supported(void);
@@ -125,8 +140,10 @@ static bool reseed_from_rndr(void)
 bool arm_drbg_seed(const uint8_t seed[32])
 {
     uint8_t staged[32];
+    drbg_lock();
     if (!seed || !crypto_platform_ready()) {
         clear_state();
+        drbg_unlock();
         return false;
     }
     for (unsigned i = 0; i < sizeof(staged); ++i)
@@ -136,19 +153,23 @@ bool arm_drbg_seed(const uint8_t seed[32])
         !update_state(staged)) {
         clear_state();
         secure_zero(staged, sizeof(staged));
+        drbg_unlock();
         return false;
     }
     drbg.initialized = 1;
     drbg.requests = 0;
     secure_zero(staged, sizeof(staged));
+    drbg_unlock();
     return true;
 }
 
 bool arm_drbg_reseed(const uint8_t seed[32])
 {
     uint8_t staged[32];
+    drbg_lock();
     if (!seed || !crypto_platform_ready()) {
         clear_state();
+        drbg_unlock();
         return false;
     }
     for (unsigned i = 0; i < sizeof(staged); ++i)
@@ -157,10 +178,12 @@ bool arm_drbg_reseed(const uint8_t seed[32])
         !rndr_supported() || !update_state(staged)) {
         clear_state();
         secure_zero(staged, sizeof(staged));
+        drbg_unlock();
         return false;
     }
     drbg.requests = 0;
     secure_zero(staged, sizeof(staged));
+    drbg_unlock();
     return true;
 }
 
@@ -171,14 +194,17 @@ bool arm_drbg_generate(uint8_t *out, size_t length)
         return crypto_platform_ready();
     if (!out || length > DRBG_MAX_REQUEST_BYTES)
         return false;
+    drbg_lock();
     if (!crypto_platform_ready() || !drbg.initialized) {
         secure_zero(out, length);
+        drbg_unlock();
         return false;
     }
 
     if (drbg.requests >= DRBG_RESEED_INTERVAL && !reseed_from_rndr()) {
         clear_state();
         secure_zero(out, length);
+        drbg_unlock();
         return false;
     }
 
@@ -190,6 +216,7 @@ bool arm_drbg_generate(uint8_t *out, size_t length)
             secure_zero(block, sizeof(block));
             clear_state();
             secure_zero(out, length);
+            drbg_unlock();
             return false;
         }
         size_t take = length - offset;
@@ -204,8 +231,10 @@ bool arm_drbg_generate(uint8_t *out, size_t length)
     if (!update_state(zero_provided)) {
         clear_state();
         secure_zero(out, length);
+        drbg_unlock();
         return false;
     }
     ++drbg.requests;
+    drbg_unlock();
     return true;
 }

@@ -2,16 +2,24 @@
 
 #include "boot_info.h"
 #include "efi.h"
+#include "kernel_pack.h"
+
+/* The EFI link currently treats the loader as one translation unit. */
+#include "../kernel_pack.c"
 
 enum {
     PAGE_SIZE = 4096,
-#if defined(K18_TEST_NET) || defined(K18_TEST_CRYPTO)
+#if defined(K18_TEST_SERVICE)
+    /* Raw, over-budget ELF is permitted only for the QEMU service test image. */
+    KERNEL_FILE_LIMIT = 1024 * 1024,
+#elif defined(K18_TEST_NET) || defined(K18_TEST_CRYPTO)
     /* Test-only loader for over-budget protocol and crypto smoke kernels. */
     KERNEL_FILE_LIMIT = 65536,
 #else
     KERNEL_FILE_LIMIT = 17999,
 #endif
     KERNEL_MAPPING_LIMIT = 64 * 1024 * 1024,
+    SYSTEM_PAYLOAD_LIMIT = 18000,
     FDT_SIZE_LIMIT = 16 * 1024 * 1024,
     MAX_ELF_PROGRAMS = 32,
     ELF_LOAD = 1,
@@ -524,11 +532,47 @@ static EFI_STATUS exit_with_map(EFI_BOOT_SERVICES *boot, EFI_HANDLE image,
     return status;
 }
 
+#if !defined(K18_TEST_NET) && !defined(K18_TEST_CRYPTO) && !defined(K18_TEST_SERVICE)
+static EFI_STATUS unpack_kernel(EFI_BOOT_SERVICES *boot, const uint8_t *packed,
+                                size_t packed_size, void **unpacked,
+                                size_t *unpacked_size)
+{
+    if (unpacked) *unpacked = NULL;
+    if (unpacked_size) *unpacked_size = 0;
+    if (!boot || !unpacked || !unpacked_size || !packed ||
+        packed_size < K18_KERNEL_PACK_HEADER_SIZE ||
+        packed[0] != 'K' || packed[1] != '1' || packed[2] != '8' || packed[3] != 'Z' ||
+        packed[4] != 1 || packed[5] || packed[6] || packed[7])
+        return EFI_COMPROMISED_DATA;
+
+    uint32_t expected = get_le32(packed + 8);
+    if (!expected || expected > KERNEL_MAPPING_LIMIT)
+        return EFI_COMPROMISED_DATA;
+
+    EFI_STATUS status = boot->allocate_pool(EFI_LOADER_DATA, expected, unpacked);
+    if (status != EFI_SUCCESS)
+        return status;
+    if (!*unpacked)
+        return EFI_OUT_OF_RESOURCES;
+    if (!k18_kernel_unpack(packed, packed_size, *unpacked, expected, unpacked_size)) {
+        boot->free_pool(*unpacked);
+        *unpacked = NULL;
+        *unpacked_size = 0;
+        return EFI_COMPROMISED_DATA;
+    }
+    return EFI_SUCCESS;
+}
+#endif
+
 static EFI_STATUS load_files(EFI_BOOT_SERVICES *boot, EFI_HANDLE image,
                              struct boot_info *info, uint64_t *entry)
 {
-    /* UTF-16 names identify the files in the root of the source FAT volume. */
+    /* Host protocol-test images still use raw ELF; release images use K18Z. */
+#if defined(K18_TEST_NET) || defined(K18_TEST_CRYPTO) || defined(K18_TEST_SERVICE)
     static const CHAR16 kernel_name[] = {'K','E','R','N','E','L','.','E','L','F',0};
+#else
+    static const CHAR16 kernel_name[] = {'K','E','R','N','E','L','.','K','Z',0};
+#endif
     static const CHAR16 site_name[] = {'S','I','T','E','.','B','I','N',0};
     static const CHAR16 identity_name[] = {'I','D','E','N','T','I','T','Y','.','B','I','N',0};
     EFI_FILE_PROTOCOL *root;
@@ -541,25 +585,48 @@ static EFI_STATUS load_files(EFI_BOOT_SERVICES *boot, EFI_HANDLE image,
     if (status == EFI_SUCCESS)
         status = read_file(boot, root, site_name, SIZE_MAX, &info->site_base, &info->site_size);
     if (status == EFI_SUCCESS)
-        status = read_file(boot, root, identity_name, SIZE_MAX, &info->identity_base, &info->identity_size);
+        status = read_file(boot, root, identity_name, SYSTEM_PAYLOAD_LIMIT - 1,
+                           &info->identity_base, &info->identity_size);
     EFI_STATUS close_status = root->close(root);
     if (status == EFI_SUCCESS)
         status = close_status;
+#if !defined(K18_TEST_NET) && !defined(K18_TEST_CRYPTO) && !defined(K18_TEST_SERVICE)
+    if (status == EFI_SUCCESS &&
+        (kernel_bytes >= SYSTEM_PAYLOAD_LIMIT ||
+         info->identity_size >= SYSTEM_PAYLOAD_LIMIT - kernel_bytes))
+        status = EFI_COMPROMISED_DATA;
+#endif
     if (status == EFI_SUCCESS) {
+#if !defined(K18_TEST_NET) && !defined(K18_TEST_CRYPTO) && !defined(K18_TEST_SERVICE)
         const uint8_t *file = (const void *)(uintptr_t)kernel_file;
+#endif
+        uint64_t elf_file = kernel_file, elf_bytes = kernel_bytes;
+#if !defined(K18_TEST_NET) && !defined(K18_TEST_CRYPTO) && !defined(K18_TEST_SERVICE)
+        void *unpacked = NULL;
+        size_t unpacked_bytes = 0;
+        status = unpack_kernel(boot, file, (size_t)kernel_bytes,
+                               &unpacked, &unpacked_bytes);
+        if (status == EFI_SUCCESS) {
+            elf_file = (uintptr_t)unpacked;
+            elf_bytes = unpacked_bytes;
+        }
+#endif
+        const uint8_t *elf = (const void *)(uintptr_t)elf_file;
         struct elf_layout layout;
-        if (!elf_validate(file, kernel_bytes, &layout))
+        if (status == EFI_SUCCESS && !elf_validate(elf, elf_bytes, &layout))
             status = EFI_LOAD_ERROR;
-        else {
+        else if (status == EFI_SUCCESS) {
             status = boot->allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_CODE,
                                           layout.size / PAGE_SIZE, &info->kernel_base);
             if (status == EFI_SUCCESS) {
                 info->kernel_size = layout.size;
-                elf_copy(file, &layout, (void *)(uintptr_t)info->kernel_base);
+                elf_copy(elf, &layout, (void *)(uintptr_t)info->kernel_base);
                 *entry = info->kernel_base + (layout.header.entry - layout.start);
                 sync_loaded_code(info->kernel_base, info->kernel_size);
             }
         }
+        if (elf_file != kernel_file)
+            boot->free_pool((void *)(uintptr_t)elf_file);
     }
     if (kernel_file)
         boot->free_pool((void *)(uintptr_t)kernel_file);

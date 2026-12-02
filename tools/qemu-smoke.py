@@ -20,6 +20,7 @@ CRYPTO_MARKER = re.compile(
     rb"K18 ARM timer verified\r?\n.*K18 ARM W\^X map verified\r?\n.*K18 ARM crypto verified\r?\n",
     re.DOTALL,
 )
+RNDR_MARKER = b"K18 ARM crypto RNDR verified\r\n"
 FAULT_PREAMBLE = re.compile(
     rb"K18 ARM timer verified\r?\n.*K18 ARM W\^X map verified\r?\n", re.DOTALL,
 )
@@ -41,7 +42,7 @@ def terminal_fault_output_error(chunk):
 
 
 def boot(image, qemu, cpu, firmware, variables, timeout, terminal_fault, fault_observe_seconds,
-         crypto_test):
+         crypto_test, require_rndr):
     with tempfile.TemporaryDirectory(prefix="k18-qemu-") as directory:
         writable_vars = Path(directory) / "vars.fd"
         shutil.copyfile(variables, writable_vars)
@@ -97,10 +98,14 @@ def boot(image, qemu, cpu, firmware, variables, timeout, terminal_fault, fault_o
                             if error:
                                 raise RuntimeError(error)
                             fault_observe_deadline = time.monotonic() + fault_observe_seconds
-                    elif (CRYPTO_MARKER if crypto_test else BOOT_MARKER).search(tail):
+                    elif crypto_test:
+                        if CRYPTO_MARKER.search(tail) and (not require_rndr or RNDR_MARKER in tail):
+                            return
+                    elif BOOT_MARKER.search(tail):
                         return
                     tail = tail[-512:]
                 expected_name = ("terminal fault report" if terminal_fault else
+                                 "RNDR verification and crypto verification" if require_rndr else
                                  "crypto verification" if crypto_test else "normal boot markers")
                 raise RuntimeError(f"QEMU ended or timed out without the K18 ARM {expected_name}")
             finally:
@@ -128,6 +133,8 @@ def main():
                         help="require the fault report, then check for a continuation marker")
     parser.add_argument("--crypto-test", action="store_true",
                         help="require the AArch64 AES/PMULL/RNDR crypto test marker")
+    parser.add_argument("--require-rndr", action="store_true",
+                        help="require the crypto smoke to execute RNDR and pass its reseed check")
     parser.add_argument("--fault-observe-seconds", type=float, default=1.5,
                         help="how long QEMU must stay halted after the terminal-fault report")
     args = parser.parse_args()
@@ -135,9 +142,11 @@ def main():
         parser.error("--fault-observe-seconds must be positive")
     if args.terminal_fault and args.crypto_test:
         parser.error("--terminal-fault and --crypto-test cannot be combined")
+    if args.require_rndr and not args.crypto_test:
+        parser.error("--require-rndr requires --crypto-test")
     try:
         boot(args.image, args.qemu, args.cpu, args.firmware, args.variables, args.timeout,
-             args.terminal_fault, args.fault_observe_seconds, args.crypto_test)
+             args.terminal_fault, args.fault_observe_seconds, args.crypto_test, args.require_rndr)
     except (OSError, RuntimeError) as error:
         parser.exit(1, f"{error}\n")
 

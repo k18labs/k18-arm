@@ -7,6 +7,10 @@ import subprocess
 import tempfile
 import unittest
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.kernel_pack import pack
+
 
 BUILD = Path(os.environ.get("BUILD_DIR", "build"))
 
@@ -46,7 +50,7 @@ class EfiImageTests(unittest.TestCase):
     def test_fat_contains_exact_boot_inputs(self):
         files = {
             "::/EFI/BOOT/BOOTAA64.EFI": BUILD / "BOOTAA64.EFI",
-            "::/KERNEL.ELF": BUILD / "KERNEL.ELF",
+            "::/KERNEL.KZ": pack((BUILD / "KERNEL.ELF").read_bytes()),
             "::/SITE.BIN": Path(os.environ.get("SITE", BUILD / "SITE.BIN")),
             "::/IDENTITY.BIN": Path(os.environ.get("IDENTITY", BUILD / "IDENTITY.BIN")),
         }
@@ -55,7 +59,13 @@ class EfiImageTests(unittest.TestCase):
                 data = subprocess.check_output(
                     ["mtype", "-i", BUILD / "k18-arm.img", fat_path],
                 )
-                self.assertEqual(data, source.read_bytes())
+                expected = source if isinstance(source, bytes) else source.read_bytes()
+                self.assertEqual(data, expected)
+        result = subprocess.run(
+            ["mtype", "-i", BUILD / "k18-arm.img", "::/KERNEL.ELF"],
+            capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0, "raw ELF must not be stored on release image")
 
     def test_direct_image_target_preserves_image_on_payload_rejection(self):
         with tempfile.TemporaryDirectory(prefix="k18-image-budget-") as temporary:
@@ -65,7 +75,7 @@ class EfiImageTests(unittest.TestCase):
             identity = build / "budget-identity.bin"
             make = ["make", "--no-print-directory", f"BUILD={build}", f"IDENTITY={identity}"]
             subprocess.run([*make, kernel], check=True, capture_output=True)
-            identity.write_bytes(b"i" * (17999 - kernel.stat().st_size))
+            identity.write_bytes(b"i" * (17999 - len(pack(kernel.read_bytes()))))
 
             result = subprocess.run([*make, image], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -83,7 +93,11 @@ class EfiImageTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(image.read_bytes()).digest(), previous)
 
     def test_loader_elf_and_stale_map_fixtures(self):
-        subprocess.run([BUILD / "test_loader", BUILD / "KERNEL.ELF"], check=True)
+        kernel = BUILD / "KERNEL.ELF"
+        with tempfile.TemporaryDirectory(prefix="k18-packed-kernel-") as temporary:
+            packed = Path(temporary) / "KERNEL.KZ"
+            packed.write_bytes(pack(kernel.read_bytes()))
+            subprocess.run([BUILD / "test_loader", kernel, packed], check=True)
 
 
 if __name__ == "__main__":

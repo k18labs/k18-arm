@@ -9,11 +9,14 @@ enum { DISABLE_UART=1, DISABLE_VIRTIO=2, MULTI_RAM=4, NESTED_NONIDENTITY=8,
        BAD_TOKEN=16, BAD_NAME=32, TRAILING_TOKEN=64, ENABLE_CPU=128,
        NESTED_IDENTITY=256, NESTED_MISSING_RANGES=512,
        DISABLED_ANCESTOR=1024, OUT_OF_WINDOW_REG=2048,
-       NESTED_OUTER_OUT_OF_WINDOW=4096 };
+       NESTED_OUTER_OUT_OF_WINDOW=4096, ENABLE_PSCI=8192,
+       BAD_PSCI_METHOD=16384, SMC_PSCI=32768, SPIN_TABLE_CPU=65536,
+       MISSING_CPU_RELEASE=131072 };
 static uint8_t blob[2048], structure[1024];
 static size_t pos;
-static const char strings[]="#address-cells\0#size-cells\0device_type\0reg\0compatible\0ranges\0status\0";
-enum { AC=0, SC=15, TYPE=27, REG=39, COMPAT=43, RANGES=54, STATUS=61 };
+static const char strings[]="#address-cells\0#size-cells\0device_type\0reg\0compatible\0ranges\0status\0method\0enable-method\0cpu-release-addr\0";
+enum { AC=0, SC=15, TYPE=27, REG=39, COMPAT=43, RANGES=54, STATUS=61,
+       METHOD=68, ENABLE_METHOD=75, RELEASE_ADDR=89 };
 enum { FDT_END=9 };
 
 static void be32(uint8_t *p,uint32_t v){p[0]=(uint8_t)(v>>24);p[1]=(uint8_t)(v>>16);p[2]=(uint8_t)(v>>8);p[3]=(uint8_t)v;}
@@ -60,8 +63,16 @@ static size_t fixture(unsigned flags){
     }
     begin("uart@9000000");propstr(COMPAT,"arm,pl011");propcells(REG,0x09000000,0x1000);prop_status(flags&DISABLE_UART);endnode();
     begin("virtio_mmio@a000000");propstr(COMPAT,"virtio,mmio");propcells(REG,0x0a000000,0x200);prop_status(flags&DISABLE_VIRTIO);endnode();
+    if(flags&ENABLE_PSCI) {
+        begin("psci");propstr(COMPAT,"arm,psci-1.0");
+        propstr(METHOD,(flags&SMC_PSCI)?"smc":(flags&BAD_PSCI_METHOD)?"fast":"hvc");
+        endnode();
+    }
     begin("cpus");uint8_t one[4],zero[4]={0};be32(one,1);prop(AC,one,4);prop(SC,zero,4);
-    begin("cpu@0");propstr(TYPE,"cpu");be32(one,0);prop(REG,one,4);propstr(STATUS,(flags&ENABLE_CPU)?"okay":"disabled");endnode();endnode();
+    begin("cpu@0");propstr(TYPE,"cpu");be32(one,0);prop(REG,one,4);
+    if(flags&(ENABLE_PSCI|SPIN_TABLE_CPU))propstr(ENABLE_METHOD,(flags&SPIN_TABLE_CPU)?"spin-table":"psci");
+    if((flags&SPIN_TABLE_CPU)&&!(flags&MISSING_CPU_RELEASE)){uint8_t release[8];be32(release,0);be32(release+4,0x40001000);prop(RELEASE_ADDR,release,8);}
+    propstr(STATUS,(flags&ENABLE_CPU)?"okay":"disabled");endnode();endnode();
     endnode();word(FDT_END);
     if(flags&BAD_TOKEN)be32(structure+pos-4,42);
     if(flags&TRAILING_TOKEN)word(4); /* NOP after END is outside the valid structure. */
@@ -79,19 +90,28 @@ int main(int argc,char **argv){
         FILE *f=fopen(argv[1],"rb");assert(f);assert(!fseek(f,0,SEEK_END));long size=ftell(f);assert(size>0);rewind(f);
         uint8_t *actual=malloc((size_t)size);assert(actual);assert(fread(actual,1,(size_t)size,f)==(size_t)size);fclose(f);
         bool valid=fdt_init(actual,(size_t)size,&p);
-        fprintf(stderr,"actual DTB: valid=%d RAM=%zu devices=%zu UART=%llx CPUs=%zu\n",valid,p.ram_count,p.device_count,(unsigned long long)p.uart,p.cpu_count);
+        fprintf(stderr,"actual DTB: valid=%d RAM=%zu devices=%zu UART=%llx CPUs=%zu PSCI=%u CPU0-method=%u\n",valid,p.ram_count,p.device_count,(unsigned long long)p.uart,p.cpu_count,(unsigned)p.psci_conduit,p.cpu_enable_method[0]);
         free(actual);return valid?0:1;
     }
     size_t n=fixture(0);assert(fdt_init(blob,n,&p));
     assert(p.ram_count==1&&p.ram[0].base==0x40000000&&p.ram[0].size==0x10000000);
     assert(p.uart==0x09000000&&p.device_count==1&&p.devices[0].base==0x0a000000&&p.cpu_count==0);
     n=fixture(ENABLE_CPU);assert(fdt_init(blob,n,&p));assert(p.cpu_count==1&&p.cpu_id[0]==0);
+    n=fixture(ENABLE_CPU|ENABLE_PSCI);assert(fdt_init(blob,n,&p));
+    assert(p.psci_conduit==PLATFORM_PSCI_HVC&&p.cpu_enable_method[0]==PLATFORM_CPU_ENABLE_PSCI);
+    n=fixture(ENABLE_CPU|ENABLE_PSCI|SMC_PSCI);assert(fdt_init(blob,n,&p));
+    assert(p.psci_conduit==PLATFORM_PSCI_SMC);
+    n=fixture(ENABLE_CPU|SPIN_TABLE_CPU);assert(fdt_init(blob,n,&p));
+    assert(p.cpu_enable_method[0]==PLATFORM_CPU_ENABLE_SPIN_TABLE&&
+           p.cpu_release_addr[0]==0x40001000&&p.psci_conduit==PLATFORM_PSCI_NONE);
     n=fixture(MULTI_RAM);assert(fdt_init(blob,n,&p));
     assert(p.ram_count==2&&p.ram[0].size==0x08000000&&p.ram[1].base==0x48000000);
     n=fixture(DISABLE_VIRTIO);assert(fdt_init(blob,n,&p));assert(p.device_count==0);
     n=fixture(NESTED_IDENTITY);assert(fdt_init(blob,n,&p));
     assert(p.device_count==2&&p.devices[0].base==0x09000000&&p.devices[0].size==0x200);
     expect_invalid(DISABLE_UART);
+    expect_invalid(ENABLE_PSCI|BAD_PSCI_METHOD);
+    expect_invalid(ENABLE_CPU|SPIN_TABLE_CPU|MISSING_CPU_RELEASE);
     expect_invalid(NESTED_NONIDENTITY);
     expect_invalid(NESTED_MISSING_RANGES);
     expect_invalid(OUT_OF_WINDOW_REG);

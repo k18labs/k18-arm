@@ -13,6 +13,12 @@
 #ifdef K18_TEST_CRYPTO
 #include "crypto.h"
 #endif
+#ifdef K18_TEST_SMP
+#include "smp.h"
+#endif
+#ifdef K18_PRODUCT_SERVICE
+#include "service.h"
+#endif
 
 static uint64_t uart_base;
 enum { UART_FLAGS=0x18, UART_TX_FULL=1<<5 };
@@ -28,6 +34,67 @@ static void putc(char c) {
 static void puts(const char *s) { while(*s)putc(*s++); }
 #ifndef K18_TEST_VIRTIO
 static void hex(uint64_t n) { static const char d[]="0123456789abcdef";for(int i=60;i>=0;i-=4)putc(d[(n>>i)&15]); }
+#endif
+static void halt(void);
+
+#ifdef K18_TEST_SMP
+static void smp_test_worker(unsigned cpu, void *context) {
+    (void)context;
+    for(;;) {
+        struct smp_job job;
+        if(!smp_take_job(cpu,&job)){smp_wait_for_work();continue;}
+        struct smp_completion result;volatile uint8_t *clear=(volatile uint8_t *)&result;
+        for(size_t i=0;i<sizeof(result);i++)clear[i]=0;
+        result.connection=job.connection;result.generation=job.generation;
+        result.status=(uint16_t)cpu;result.length=job.length;
+        for(size_t i=0;i<job.length;i++)result.bytes[i]=job.bytes[i];
+        while(!smp_submit_completion(cpu,&result))__asm__ volatile("yield" ::: "memory");
+    }
+}
+
+static void smp_protocol_smoke(const struct platform *p) {
+    if(!p||p->cpu_count!=4||p->psci_conduit==PLATFORM_PSCI_NONE||
+       !smp_start(p,smp_test_worker,NULL)) {
+        puts("K18 ARM SMP start failed\r\n");halt();
+    }
+    uint64_t deadline=timer_now()+timer_ticks_from_ms(10000);
+    while(smp_online_count()!=4&&(int64_t)(timer_now()-deadline)<0)
+        __asm__ volatile("yield" ::: "memory");
+    if(smp_online_count()!=4){puts("K18 ARM SMP online timeout\r\n");halt();}
+
+    unsigned workers[3];size_t worker_count=0;
+    for(unsigned slot=0;slot<SMP_MAX_CPUS;slot++) {
+        unsigned cpu=smp_connection_worker(slot);bool seen=false;
+        for(size_t i=0;i<worker_count;i++)if(workers[i]==cpu)seen=true;
+        if(cpu!=SMP_NO_WORKER&&!seen&&worker_count<3)workers[worker_count++]=cpu;
+    }
+    if(worker_count!=3){puts("K18 ARM SMP topology failed\r\n");halt();}
+    for(size_t i=0;i<worker_count;i++) {
+        struct smp_job job;volatile uint8_t *clear=(volatile uint8_t *)&job;
+        for(size_t j=0;j<sizeof(job);j++)clear[j]=0;
+        job.connection=(uint16_t)i;job.generation=0x18;job.length=8;
+        job.bytes[0]='K';job.bytes[1]='1';job.bytes[2]='8';job.bytes[3]='S';
+        job.bytes[4]=(uint8_t)i;job.bytes[5]=(uint8_t)workers[i];job.bytes[6]=0xa5;job.bytes[7]=0x5a;
+        if(!smp_submit_job(workers[i],&job)){puts("K18 ARM SMP queue full\r\n");halt();}
+    }
+    bool completed[3];for(size_t i=0;i<3;i++)completed[i]=false;size_t done=0;
+    deadline=timer_now()+timer_ticks_from_ms(10000);
+    while(done<worker_count&&(int64_t)(timer_now()-deadline)<0) {
+        unsigned cpu;struct smp_completion result;
+        if(!smp_take_completion(&cpu,&result)){__asm__ volatile("yield" ::: "memory");continue;}
+        size_t i=0;while(i<worker_count&&workers[i]!=cpu)i++;
+        if(i==worker_count||completed[i]||result.status!=cpu||result.connection!=i||
+           result.generation!=0x18||result.length!=8||result.bytes[0]!='K'||
+           result.bytes[1]!='1'||result.bytes[2]!='8'||result.bytes[3]!='S'||
+           result.bytes[4]!=i||result.bytes[5]!=cpu||result.bytes[6]!=0xa5||result.bytes[7]!=0x5a) {
+            puts("K18 ARM SMP completion failed\r\n");halt();
+        }
+        completed[i]=true;done++;
+    }
+    if(done!=3||smp_online_count()!=4){puts("K18 ARM SMP worker timeout\r\n");halt();}
+    puts("K18 ARM SMP verified CPUs=4 workers=3 jobs=3\r\n");
+    halt();
+}
 #endif
 static void halt(void) { for(;;)__asm__ volatile("wfe"); }
 
@@ -67,7 +134,14 @@ static void network_protocol_smoke(const struct platform *platform) {
     if(!ready||!virtio_net_mac(mac)||!net_init(mac,0x12345678,0x10203040,test_cookie_key)) {
         puts("K18 ARM network init failed\r\n");halt();
     }
+    static const uint8_t test_ipv6_address[16]={
+        0x20,0x01,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,0x55
+    };
+    if(!net_set_ipv6_address(test_ipv6_address)) {
+        puts("K18 ARM IPv6 test setup failed\r\n");halt();
+    }
     puts("K18 ARM network ready\r\n");
+    puts("K18 ARM IPv6 ready\r\n");
     bool announced=false;uint64_t end=timer_now()+timer_ticks_from_ms(30000);
     while((int64_t)(timer_now()-end)<0) {
         net_poll();uint32_t address;
@@ -88,19 +162,27 @@ static void network_protocol_smoke(const struct platform *platform) {
 }
 #endif
 
-#ifdef K18_TEST_CRYPTO
-static bool equal_bytes(const uint8_t *a,const uint8_t *b,size_t n) {
-    uint8_t diff=0;for(size_t i=0;i<n;i++)diff|=(uint8_t)(a[i]^b[i]);return diff==0;
-}
+#if defined(K18_TEST_CRYPTO) || defined(K18_PRODUCT_SERVICE)
 static void clear_seed(uint8_t seed[32]) {
     volatile uint8_t *p=seed;
     for(size_t i=0;i<32;i++)p[i]=0;
+}
+#endif
+
+#ifdef K18_TEST_CRYPTO
+static bool equal_bytes(const uint8_t *a,const uint8_t *b,size_t n) {
+    uint8_t diff=0;for(size_t i=0;i<n;i++)diff|=(uint8_t)(a[i]^b[i]);return diff==0;
 }
 static void crypto_smoke(const struct boot_info *info,uint8_t seed[32]) {
     puts("K18 ARM crypto init start base=");hex(info->kernel_base);puts(" size=");hex(info->kernel_size);puts("\r\n");
     uint64_t isar0;
     __asm__ volatile("mrs %0, ID_AA64ISAR0_EL1":"=r"(isar0));
-    puts("K18 ARM crypto AES=");hex((isar0>>4)&15);puts(" DRBG RNG=test-injected\r\n");
+    puts("K18 ARM crypto AES=");hex((isar0>>4)&15);puts(" RNDR=");hex(isar0>>60);
+#ifdef K18_TEST_CRYPTO_HW
+    puts(" DRBG RNG=RNDR\r\n");
+#else
+    puts(" DRBG RNG=test-injected\r\n");
+#endif
     if(!arm_crypto_platform_init(seed)) {
         clear_seed(seed);puts("K18 ARM crypto init failed\r\n");halt();
     }
@@ -152,6 +234,9 @@ static void crypto_smoke(const struct boot_info *info,uint8_t seed[32]) {
         for(size_t j=0;j<sizeof(random);j++)any|=random[j];
     }
     if(!any){puts("K18 ARM crypto DRBG failed\r\n");halt();}
+#ifdef K18_TEST_CRYPTO_HW
+    puts("K18 ARM crypto RNDR verified\r\n");
+#endif
     puts("K18 ARM crypto verified\r\n");
     halt();
 }
@@ -190,7 +275,7 @@ static void virtio_frame_smoke(const struct platform *platform) {
 #endif
 
 void kernel_main(struct boot_info *info) {
-#ifdef K18_TEST_CRYPTO
+#if defined(K18_TEST_CRYPTO) || defined(K18_PRODUCT_SERVICE)
     if(!info)return;
     uint8_t crypto_seed[32];
     for(size_t i=0;i<sizeof(crypto_seed);i++)crypto_seed[i]=info->rng_seed[i];
@@ -203,14 +288,14 @@ void kernel_main(struct boot_info *info) {
        info->memory_map_size%info->descriptor_size||!info->fdt||!info->fdt_size||
        !info->kernel_base||!info->kernel_size||!info->site_base||!info->site_size||
        !info->identity_base||!info->identity_size) {
-#ifdef K18_TEST_CRYPTO
+#if defined(K18_TEST_CRYPTO) || defined(K18_PRODUCT_SERVICE)
         clear_seed(crypto_seed);
 #endif
         return;
     }
     struct platform p;
     if(!fdt_init((const void *)(uintptr_t)info->fdt,(size_t)info->fdt_size,&p)) {
-#ifdef K18_TEST_CRYPTO
+#if defined(K18_TEST_CRYPTO) || defined(K18_PRODUCT_SERVICE)
         clear_seed(crypto_seed);
 #endif
         return;
@@ -219,14 +304,14 @@ void kernel_main(struct boot_info *info) {
     vectors_install();
     uint64_t first=timer_now(), second=timer_now(), hz=timer_frequency();
     if(!hz||second<first||timer_ticks_from_ms(1000)!=hz) {
-#ifdef K18_TEST_CRYPTO
+#if defined(K18_TEST_CRYPTO) || defined(K18_PRODUCT_SERVICE)
         clear_seed(crypto_seed);
 #endif
         puts("K18 ARM timer failed\r\n");halt();
     }
     puts("K18 ARM timer verified\r\n");
     if(!mmu_init(info,&p)) {
-#ifdef K18_TEST_CRYPTO
+#if defined(K18_TEST_CRYPTO) || defined(K18_PRODUCT_SERVICE)
         clear_seed(crypto_seed);
 #endif
 #ifdef K18_TEST_VIRTIO
@@ -237,7 +322,7 @@ void kernel_main(struct boot_info *info) {
         halt();
     }
     if(!mmu_verify(info,&p)) {
-#ifdef K18_TEST_CRYPTO
+#if defined(K18_TEST_CRYPTO) || defined(K18_PRODUCT_SERVICE)
         clear_seed(crypto_seed);
 #endif
         puts("K18 ARM W^X verification failed\r\n");halt();
@@ -245,8 +330,14 @@ void kernel_main(struct boot_info *info) {
     puts("K18 ARM W^X map verified\r\n");
 #ifdef K18_TEST_NET
     network_protocol_smoke(&p);
+#elif defined(K18_TEST_SMP)
+    smp_protocol_smoke(&p);
 #elif defined(K18_TEST_CRYPTO)
     crypto_smoke(info,crypto_seed);
+#elif defined(K18_PRODUCT_SERVICE)
+    if(!service_run(info,&p,crypto_seed)) {
+        clear_seed(crypto_seed);puts("K18 ARM service startup failed\r\n");halt();
+    }
 #elif defined(K18_TEST_VIRTIO)
     virtio_frame_smoke(&p);
 #else

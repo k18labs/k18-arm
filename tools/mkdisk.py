@@ -7,8 +7,13 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+try:
+    from .kernel_pack import MAX_KERNEL_SIZE, pack
+except ImportError:  # invoked as `python tools/mkdisk.py`
+    from kernel_pack import MAX_KERNEL_SIZE, pack
 
 PAYLOAD_LIMIT = 18000
+IDENTITY_FILE_LIMIT = PAYLOAD_LIMIT - 1
 
 
 def check_size(loader_bytes, kernel_bytes, site_bytes, identity_bytes):
@@ -21,23 +26,31 @@ def check_size(loader_bytes, kernel_bytes, site_bytes, identity_bytes):
     return payload + site_bytes + loader_bytes
 
 
-def read_payload(path):
-    # Keep the checked bytes for mcopy even if the original file changes during the build.
+def read_limited(path, limit, label):
+    # Keep the checked bytes for mcopy even if the original file changes mid-build.
     with path.open("rb") as stream:
         size = os.fstat(stream.fileno()).st_size
-        if size >= PAYLOAD_LIMIT:
-            return size, None
-        data = stream.read(PAYLOAD_LIMIT)
-    return len(data), data
+        if not size or size > limit:
+            raise SystemExit(f"{label} exceeds its {limit}-byte input limit")
+        data = stream.read(size)
+        if len(data) != size or stream.read(1):
+            raise SystemExit(f"{label} changed while it was being read")
+    return data
+
+
+def packed_kernel(path):
+    raw = read_limited(path, MAX_KERNEL_SIZE, "Kernel ELF")
+    return raw, pack(raw)
 
 
 def build_disk(output, efi, kernel, site, identity):
-    kernel_bytes, kernel_data = read_payload(kernel)
-    identity_bytes, identity_data = read_payload(identity)
-    total = check_size(efi.stat().st_size, kernel_bytes, site.stat().st_size, identity_bytes)
+    _, kernel_data = packed_kernel(kernel)
+    identity_data = read_limited(identity, IDENTITY_FILE_LIMIT, "Identity")
+    total = check_size(efi.stat().st_size, len(kernel_data), site.stat().st_size,
+                       len(identity_data))
     inputs = (
         (efi, "::/EFI/BOOT/BOOTAA64.EFI", None),
-        ("-", "::/KERNEL.ELF", kernel_data),
+        ("-", "::/KERNEL.KZ", kernel_data),
         (site, "::/SITE.BIN", None),
         ("-", "::/IDENTITY.BIN", identity_data),
     )
@@ -82,7 +95,9 @@ def main():
     if args.size_check:
         if args.output is not None:
             parser.error("output is only required when building an image")
-        check_size(*(path.stat().st_size for path in inputs))
+        _, kernel_data = packed_kernel(args.kernel)
+        check_size(args.efi.stat().st_size, len(kernel_data), args.site.stat().st_size,
+                   args.identity.stat().st_size)
     else:
         if args.output is None:
             parser.error("output is required when building an image")

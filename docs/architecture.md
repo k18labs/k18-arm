@@ -21,10 +21,17 @@ repository at `k18-arm/`.
 - The initial supported CPU feature set requires AArch64 AES and polynomial-multiply
   crypto instructions plus the RNDR instruction. The boot path must detect missing
   features and stop before serving TLS.
+- The TLS 1.3 server uses TLS_AES_128_GCM_SHA256, X25519, and ECDSA P-256 signatures.
+  TLS stream state is fixed-size and bounded per TCP slot; the caller retries queued
+  writes through the TCP streaming API and wipes stream state when a slot closes.
 
 ## Behavior to preserve
 
 - Build a bootable image from a certificate, static site, and optional fixed IP settings.
+  `IDENTITY.BIN` stores an 8-byte `K18ID1\0\0` magic, a 32-byte big-endian P-256
+  private scalar, a 4-byte big-endian TLS Certificate-body length, and the leaf-first
+  Certificate body. `tools/mkidentity.py` checks that the key matches the leaf
+  certificate and writes the private output atomically with private-file permissions.
 - DHCP/ARP and IPv4/TCP support, bounded connection memory, retransmission, and streaming
   responses; retain IPv6 when the image is built with an IPv6 address.
 - TLS 1.3 server behavior and algorithms matching K18: X25519, ECDSA P-256,

@@ -87,7 +87,9 @@ static void test_elf(void)
 static unsigned map_successes;
 static unsigned exit_attempts;
 static unsigned alloc_attempts;
+static unsigned free_attempts;
 static bool never_accept;
+static bool pool_allocation_fails;
 
 static EFI_STATUS EFIAPI fixture_get_map(size_t *bytes, void *map, size_t *key,
                                          size_t *stride, uint32_t *version)
@@ -109,12 +111,15 @@ static EFI_STATUS EFIAPI fixture_allocate(uint32_t type, size_t bytes, void **re
 {
     assert(type == EFI_LOADER_DATA);
     ++alloc_attempts;
+    if (pool_allocation_fails)
+        return EFI_OUT_OF_RESOURCES;
     *result = malloc(bytes);
     return *result ? EFI_SUCCESS : EFI_OUT_OF_RESOURCES;
 }
 
 static EFI_STATUS EFIAPI fixture_free(void *buffer)
 {
+    ++free_attempts;
     free(buffer);
     return EFI_SUCCESS;
 }
@@ -250,7 +255,7 @@ static void test_rng_seed_handoff(void)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     test_elf();
     test_retry();
     test_rng_seed_handoff();
@@ -274,5 +279,75 @@ int main(int argc, char **argv)
                 segments, relocations, sections);
     }
     assert(elf_validate(actual, size, &layout));
+
+    if (argc == 3) {
+        FILE *packed_file = fopen(argv[2], "rb");
+        assert(packed_file);
+        assert(!fseek(packed_file, 0, SEEK_END));
+        long packed_length = ftell(packed_file);
+        assert(packed_length > (long)K18_KERNEL_PACK_HEADER_SIZE &&
+               packed_length <= KERNEL_FILE_LIMIT);
+        assert(!fseek(packed_file, 0, SEEK_SET));
+        uint8_t *packed = malloc((size_t)packed_length);
+        assert(packed);
+        assert(fread(packed, 1, (size_t)packed_length, packed_file) == (size_t)packed_length);
+        assert(fgetc(packed_file) == EOF && !ferror(packed_file));
+        fclose(packed_file);
+
+        uint32_t declared_size = get_le32(packed + 8);
+        assert(declared_size && declared_size <= KERNEL_MAPPING_LIMIT);
+        uint8_t *unpacked = malloc(declared_size);
+        assert(unpacked);
+        size_t unpacked_size = 0;
+        assert(k18_kernel_unpack(packed, (size_t)packed_length, unpacked,
+                                 declared_size, &unpacked_size));
+        assert(unpacked_size == size && !memcmp(unpacked, actual, size));
+        assert(elf_validate(unpacked, unpacked_size, &layout));
+
+        EFI_BOOT_SERVICES services = {
+            .allocate_pool = fixture_allocate,
+            .free_pool = fixture_free,
+        };
+        void *loader_buffer = NULL;
+        size_t loader_size = 0;
+        assert(unpack_kernel(&services, packed, (size_t)packed_length,
+                             &loader_buffer, &loader_size) == EFI_SUCCESS);
+        assert(loader_size == size && !memcmp(loader_buffer, actual, size));
+        fixture_free(loader_buffer);
+
+        uint8_t *corrupt = malloc((size_t)packed_length);
+        assert(corrupt);
+        memcpy(corrupt, packed, (size_t)packed_length);
+        corrupt[12] ^= 1;
+        unsigned frees_before = free_attempts;
+        loader_buffer = NULL;
+        loader_size = 99;
+        assert(unpack_kernel(&services, corrupt, (size_t)packed_length,
+                             &loader_buffer, &loader_size) == EFI_COMPROMISED_DATA);
+        assert(loader_buffer == NULL && loader_size == 0 &&
+               free_attempts == frees_before + 1);
+
+        memcpy(corrupt, packed, (size_t)packed_length);
+        corrupt[8] = 1; corrupt[9] = 0; corrupt[10] = 0; corrupt[11] = 4;
+        unsigned allocs_before = alloc_attempts;
+        loader_buffer = NULL;
+        loader_size = 99;
+        assert(unpack_kernel(&services, corrupt, (size_t)packed_length,
+                             &loader_buffer, &loader_size) == EFI_COMPROMISED_DATA);
+        assert(loader_buffer == NULL && loader_size == 0 && alloc_attempts == allocs_before);
+
+        memcpy(corrupt, packed, (size_t)packed_length);
+        pool_allocation_fails = true;
+        frees_before = free_attempts;
+        loader_buffer = NULL;
+        loader_size = 99;
+        assert(unpack_kernel(&services, packed, (size_t)packed_length,
+                             &loader_buffer, &loader_size) == EFI_OUT_OF_RESOURCES);
+        pool_allocation_fails = false;
+        assert(loader_buffer == NULL && loader_size == 0 && free_attempts == frees_before);
+        free(corrupt);
+        free(unpacked);
+        free(packed);
+    }
     return 0;
 }

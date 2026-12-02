@@ -71,5 +71,39 @@ class QemuDhcpRenewalParserTests(unittest.TestCase):
         self.assertIsNone(qemu_net_smoke.classify_dhcp_renewal(fields))
 
 
+class QemuIpv6FrameTests(unittest.TestCase):
+    def test_ipv6_tcp_round_trip_frame_has_valid_pseudo_header_checksum(self):
+        frame = qemu_net_smoke.tcp6_frame(
+            qemu_net_smoke.GUEST_MAC, qemu_net_smoke.HOST_MAC,
+            qemu_net_smoke.HOST_IPV6, qemu_net_smoke.GUEST_IPV6,
+            12345, 80, 100, 0, 0x02, options=b"\x02\x04\x04\xb0",
+        )
+        fields = qemu_net_smoke.tcp6_fields(frame)
+        self.assertIsNotNone(fields)
+        self.assertEqual(fields[:5], (12345, 80, 100, 0, 0x02))
+        self.assertEqual(frame[12:14], b"\x86\xdd")
+
+    def test_rejects_corrupt_ipv6_tcp_checksum_and_extension_header(self):
+        frame = bytearray(qemu_net_smoke.tcp6_frame(
+            qemu_net_smoke.GUEST_MAC, qemu_net_smoke.HOST_MAC,
+            qemu_net_smoke.HOST_IPV6, qemu_net_smoke.GUEST_IPV6,
+            12345, 80, 100, 0, 0x02,
+        ))
+        frame[-1] ^= 1
+        self.assertIsNone(qemu_net_smoke.tcp6_fields(bytes(frame)))
+        frame[-1] ^= 1
+        frame[14 + 6] = 44
+        self.assertIsNone(qemu_net_smoke.tcp6_fields(bytes(frame)))
+
+    def test_rejects_truncated_and_wrong_version_ipv6_frames(self):
+        frame = bytearray(qemu_net_smoke.tcp6_frame(
+            qemu_net_smoke.GUEST_MAC, qemu_net_smoke.HOST_MAC,
+            qemu_net_smoke.HOST_IPV6, qemu_net_smoke.GUEST_IPV6,
+            12345, 80, 100, 0, 0x02,
+        ))
+        self.assertIsNone(qemu_net_smoke.tcp6_fields(bytes(frame[:-1])))
+        frame[14] = 0x40
+        self.assertIsNone(qemu_net_smoke.tcp6_fields(bytes(frame)))
+
 if __name__ == "__main__":
     unittest.main()

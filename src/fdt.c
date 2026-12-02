@@ -10,8 +10,11 @@ struct node {
     const uint8_t *reg, *ranges;
     uint32_t reg_size, ranges_size, ac, sc, parent_ac, parent_sc;
     uint64_t reg_base, reg_extent;
+    uint64_t cpu_release_addr;
+    uint8_t cpu_enable_method, psci_conduit;
     bool has_reg, has_ranges, range_checked, child_identity, bus_ok;
-    bool memory, cpu, virtio, uart, enabled, available, bad_width, children;
+    bool has_cpu_enable_method, has_cpu_release_addr, has_psci_method;
+    bool memory, cpu, virtio, uart, psci, enabled, available, bad_width, children;
 };
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0]<<24|(uint32_t)p[1]<<16|(uint32_t)p[2]<<8|p[3]; }
 static void zero(void *p,size_t n) { volatile uint8_t *b=p; while(n--)*b++=0; }
@@ -83,9 +86,14 @@ static bool ancestor_ranges_contain(const struct node *n,uint64_t base,uint64_t 
 }
 static bool publish_node(struct node *n,struct platform *out) {
     if(!validate_ranges(n))return false;
-    bool target=n->memory||n->cpu||n->uart||n->virtio;
+    bool target=n->memory||n->cpu||n->uart||n->virtio||n->psci;
     if(!n->enabled||!n->available||!target)return true;
     if(n->bad_width||(!n->cpu&&!n->bus_ok))return false;
+    if(n->psci) {
+        if(!n->has_psci_method||n->psci_conduit==PLATFORM_PSCI_NONE||
+           (out->psci_conduit!=PLATFORM_PSCI_NONE&&out->psci_conduit!=n->psci_conduit))return false;
+        out->psci_conduit=(enum platform_psci_conduit)n->psci_conduit;
+    }
     if(!n->has_reg)return true;
     uint32_t ac=n->parent_ac,sc=n->parent_sc,tuple=4*(ac+sc);
     if(!tuple||!ac||ac>2||sc>2||n->reg_size%tuple)return false;
@@ -98,7 +106,14 @@ static bool publish_node(struct node *n,struct platform *out) {
             if(!size||base>UINT64_MAX-size)return false;
             out->uart=base;
         }
-        if(n->cpu&&out->cpu_count<PLATFORM_MAX_CPUS)out->cpu_id[out->cpu_count++]=base;
+        if(n->cpu&&out->cpu_count<PLATFORM_MAX_CPUS) {
+            size_t cpu=out->cpu_count++;
+            out->cpu_id[cpu]=base;
+            out->cpu_enable_method[cpu]=n->cpu_enable_method;
+            out->cpu_release_addr[cpu]=n->cpu_release_addr;
+            if(n->cpu_enable_method==PLATFORM_CPU_ENABLE_SPIN_TABLE&&
+               (!n->has_cpu_release_addr||!n->cpu_release_addr||(n->cpu_release_addr&7)))return false;
+        }
     }
     return true;
 }
@@ -163,6 +178,8 @@ bool fdt_init(const void *data,size_t bytes,struct platform *out) {
         else if(eq(name,nl-1,"compatible")) {
             if(!n||!strings_valid(v,n))return false;
             node->uart=has_string(v,n,"arm,pl011");node->virtio=has_string(v,n,"virtio,mmio");
+            node->psci=has_string(v,n,"arm,psci-0.2")||has_string(v,n,"arm,psci-1.0")||
+                       has_string(v,n,"arm,psci-1.1");
         } else if(eq(name,nl-1,"status")) {
             if(!n||cstr(v,n)!=n)return false;
             node->enabled=eq(v,n,"okay")||eq(v,n,"ok");
@@ -174,6 +191,22 @@ bool fdt_init(const void *data,size_t bytes,struct platform *out) {
         } else if(eq(name,nl-1,"ranges")) {
             if(node->has_ranges)return false;
             node->has_ranges=true;node->ranges=v;node->ranges_size=n;
+        } else if(eq(name,nl-1,"method")) {
+            if(node->has_psci_method||cstr(v,n)!=n)return false;
+            node->has_psci_method=true;
+            if(eq(v,n,"hvc"))node->psci_conduit=PLATFORM_PSCI_HVC;
+            else if(eq(v,n,"smc"))node->psci_conduit=PLATFORM_PSCI_SMC;
+        } else if(eq(name,nl-1,"enable-method")) {
+            if(node->has_cpu_enable_method||cstr(v,n)!=n)return false;
+            node->has_cpu_enable_method=true;
+            if(eq(v,n,"psci"))node->cpu_enable_method=PLATFORM_CPU_ENABLE_PSCI;
+            else if(eq(v,n,"spin-table"))node->cpu_enable_method=PLATFORM_CPU_ENABLE_SPIN_TABLE;
+            else node->cpu_enable_method=PLATFORM_CPU_ENABLE_UNSUPPORTED;
+        } else if(eq(name,nl-1,"cpu-release-addr")) {
+            /* The binding defines this field as a fixed 64-bit physical address. */
+            if(node->has_cpu_release_addr||n!=8)return false;
+            node->has_cpu_release_addr=true;
+            node->cpu_release_addr=cells(v,2);
         }
         cur+=padded;
     }

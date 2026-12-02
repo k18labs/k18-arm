@@ -11,6 +11,12 @@
 #define PLATFORM_MAX_CPUS 4
 #define PLATFORM_MAX_DEVICES 32
 
+enum platform_psci_conduit { PLATFORM_PSCI_NONE=0, PLATFORM_PSCI_HVC=1, PLATFORM_PSCI_SMC=2 };
+enum platform_cpu_enable_method {
+    PLATFORM_CPU_ENABLE_UNKNOWN=0, PLATFORM_CPU_ENABLE_PSCI=1,
+    PLATFORM_CPU_ENABLE_SPIN_TABLE=2, PLATFORM_CPU_ENABLE_UNSUPPORTED=3
+};
+
 struct platform_range { uint64_t base, size; };
 struct platform_device { uint64_t base, size; uint32_t id; };
 struct platform {
@@ -20,7 +26,10 @@ struct platform {
     size_t device_count;
     uint64_t uart;
     uint64_t cpu_id[PLATFORM_MAX_CPUS];
+    uint64_t cpu_release_addr[PLATFORM_MAX_CPUS];
+    uint8_t cpu_enable_method[PLATFORM_MAX_CPUS];
     size_t cpu_count;
+    enum platform_psci_conduit psci_conduit;
 };
 
 bool fdt_init(const void *blob, size_t bytes, struct platform *out);

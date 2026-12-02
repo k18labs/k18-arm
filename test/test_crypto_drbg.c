@@ -4,12 +4,24 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
 
 static bool entropy_available = true;
 static bool entropy_succeeds = true;
 static bool entropy_repeats;
 static unsigned entropy_reads;
 static uint64_t entropy_next = UINT64_C(0x243f6a8885a308d3);
+
+enum { DRBG_THREADS=4, DRBG_OUTPUTS=8, DRBG_OUTPUT_SIZE=32 };
+static uint8_t concurrent_output[DRBG_THREADS][DRBG_OUTPUTS][DRBG_OUTPUT_SIZE];
+
+static void *generate_concurrently(void *argument)
+{
+    uintptr_t thread=(uintptr_t)argument;
+    for(unsigned i=0;i<DRBG_OUTPUTS;i++)
+        assert(arm_drbg_generate(concurrent_output[thread][i],DRBG_OUTPUT_SIZE));
+    return NULL;
+}
 
 bool arm_drbg_test_rndr_supported(void) { return entropy_available; }
 
@@ -168,12 +180,28 @@ static void test_reseed_threshold_and_fail_closed_paths(void)
         assert(out[i] == 0);
 }
 
+static void test_concurrent_generation_is_serialized(void)
+{
+    uint8_t seed[32];memset(seed,0x4c,sizeof(seed));reset_entropy();
+    assert(arm_drbg_seed(seed));
+    pthread_t threads[DRBG_THREADS];
+    for(uintptr_t i=0;i<DRBG_THREADS;i++)
+        assert(pthread_create(&threads[i],NULL,generate_concurrently,(void *)i)==0);
+    for(unsigned i=0;i<DRBG_THREADS;i++)assert(pthread_join(threads[i],NULL)==0);
+    for(unsigned i=0;i<DRBG_THREADS*DRBG_OUTPUTS;i++)
+        for(unsigned j=i+1;j<DRBG_THREADS*DRBG_OUTPUTS;j++)
+            assert(memcmp(concurrent_output[i/DRBG_OUTPUTS][i%DRBG_OUTPUTS],
+                          concurrent_output[j/DRBG_OUTPUTS][j%DRBG_OUTPUTS],
+                          DRBG_OUTPUT_SIZE)!=0);
+}
+
 int main(void)
 {
     test_request_bounds_and_unseeded_failure();
     test_k18_vectors();
     test_explicit_reseed_resets_request_count();
     test_reseed_threshold_and_fail_closed_paths();
+    test_concurrent_generation_is_serialized();
     puts("CTR-DRBG vectors, reseed policy, and fail-closed tests passed");
     return 0;
 }

@@ -54,7 +54,17 @@ typedef struct {
     EFI_STATUS (EFIAPI *handle_protocol)(EFI_HANDLE, const EFI_GUID *, void **);
     void *image_services[9];
     EFI_STATUS (EFIAPI *exit_boot_services)(EFI_HANDLE, size_t);
+    /* Misc, driver-support, protocol, and library services through LocateHandleBuffer. */
+    void *services_after_exit[10];
+    EFI_STATUS (EFIAPI *locate_protocol)(const EFI_GUID *, void *, void **);
 } EFI_BOOT_SERVICES;
+
+typedef struct EFI_RNG_PROTOCOL EFI_RNG_PROTOCOL;
+
+struct EFI_RNG_PROTOCOL {
+    void *get_info;
+    EFI_STATUS (EFIAPI *get_rng)(EFI_RNG_PROTOCOL *, const EFI_GUID *, size_t, uint8_t *);
+};
 
 typedef struct {
     EFI_GUID guid;
@@ -122,6 +132,7 @@ struct EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
 
 _Static_assert(offsetof(EFI_BOOT_SERVICES, handle_protocol) == 152, "UEFI HandleProtocol ABI");
 _Static_assert(offsetof(EFI_BOOT_SERVICES, exit_boot_services) == 232, "UEFI ExitBootServices ABI");
+_Static_assert(offsetof(EFI_BOOT_SERVICES, locate_protocol) == 320, "UEFI LocateProtocol ABI");
 _Static_assert(offsetof(EFI_SYSTEM_TABLE, boot_services) == 96, "UEFI system table ABI");
 _Static_assert(offsetof(EFI_FILE_INFO, name) == 80, "UEFI file information ABI");
 _Static_assert(offsetof(EFI_FILE_PROTOCOL, get_info) == 64, "UEFI file GetInfo ABI");

@@ -35,6 +35,9 @@ static const EFI_GUID file_info_guid = {
 static const EFI_GUID fdt_guid = {
     0xb1b621d5, 0xf19c, 0x41a5, {0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0},
 };
+static const EFI_GUID rng_protocol_guid = {
+    0x3152bca5, 0xeade, 0x433d, {0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44},
+};
 
 struct elf_header {
     uint8_t ident[16];
@@ -92,6 +95,37 @@ static void zero_bytes(void *destination, size_t bytes)
     uint8_t *dest = destination;
     while (bytes--)
         *dest++ = 0;
+}
+
+static EFI_STATUS get_rng_seed(EFI_BOOT_SERVICES *boot, uint8_t seed[32])
+{
+    if (!boot || !seed)
+        return EFI_INVALID_PARAMETER;
+    zero_bytes(seed, 32);
+    if (!boot->locate_protocol)
+        return EFI_UNSUPPORTED;
+
+    EFI_RNG_PROTOCOL *rng = NULL;
+    EFI_STATUS status = boot->locate_protocol(&rng_protocol_guid, NULL, (void **)&rng);
+    if (status != EFI_SUCCESS || !rng || !rng->get_rng) {
+        zero_bytes(seed, 32);
+        return status == EFI_SUCCESS ? EFI_NOT_FOUND : status;
+    }
+
+    status = rng->get_rng(rng, NULL, 32, seed);
+    if (status != EFI_SUCCESS) {
+        zero_bytes(seed, 32);
+        return status;
+    }
+
+    uint8_t any = 0;
+    for (size_t i = 0; i < 32; ++i)
+        any |= seed[i];
+    if (!any) {
+        zero_bytes(seed, 32);
+        return EFI_COMPROMISED_DATA;
+    }
+    return EFI_SUCCESS;
 }
 
 static bool bytes_equal(const void *first, const void *second, size_t bytes)
@@ -552,7 +586,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system_table)
 
     uint64_t entry = 0;
     bool attempted_exit = false;
-    status = load_files(boot, image, info, &entry);
+    status = get_rng_seed(boot, info->rng_seed);
+    if (status == EFI_SUCCESS)
+        status = load_files(boot, image, info, &entry);
     if (status == EFI_SUCCESS)
         status = copy_fdt(system_table, info);
     if (status == EFI_SUCCESS)
@@ -572,6 +608,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system_table)
         boot->free_pool((void *)(uintptr_t)info->fdt);
     if (info->kernel_base)
         boot->free_pages(info->kernel_base, info->kernel_size / PAGE_SIZE);
+    zero_bytes(info->rng_seed, sizeof(info->rng_seed));
     boot->free_pool(info);
     return status;
 }

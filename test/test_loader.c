@@ -153,11 +153,107 @@ static void test_retry(void)
     assert(info.memory_map == 0);
 }
 
+static EFI_STATUS locate_rng_status;
+static EFI_STATUS get_rng_status;
+static bool rng_returns_zero;
+static bool rng_missing_interface;
+static unsigned rng_calls;
+
+static EFI_STATUS EFIAPI fixture_get_rng(EFI_RNG_PROTOCOL *protocol,
+                                         const EFI_GUID *algorithm,
+                                         size_t bytes, uint8_t *output)
+{
+    assert(protocol != NULL && algorithm == NULL && bytes == 32);
+    ++rng_calls;
+    if (get_rng_status != EFI_SUCCESS)
+        return get_rng_status;
+    memset(output, rng_returns_zero ? 0 : 0x5a, bytes);
+    return EFI_SUCCESS;
+}
+
+static EFI_RNG_PROTOCOL rng_fixture_protocol = {.get_rng = fixture_get_rng};
+
+static EFI_STATUS EFIAPI fixture_locate_rng(const EFI_GUID *guid,
+                                            void *registration,
+                                            void **interface)
+{
+    assert(guid != NULL && registration == NULL && interface != NULL);
+    assert(guid->data1 == 0x3152bca5 && guid->data2 == 0xeade &&
+           guid->data3 == 0x433d);
+    if (locate_rng_status != EFI_SUCCESS)
+        return locate_rng_status;
+    *interface = rng_missing_interface ? NULL : &rng_fixture_protocol;
+    return EFI_SUCCESS;
+}
+
+static void test_rng_seed_handoff(void)
+{
+    EFI_BOOT_SERVICES services = {.locate_protocol = fixture_locate_rng};
+    uint8_t seed[32];
+
+    locate_rng_status = EFI_SUCCESS;
+    get_rng_status = EFI_SUCCESS;
+    rng_returns_zero = false;
+    rng_missing_interface = false;
+    rng_calls = 0;
+    memset(seed, 0, sizeof(seed));
+    assert(get_rng_seed(&services, seed) == EFI_SUCCESS);
+    assert(rng_calls == 1);
+    for (size_t i = 0; i < sizeof(seed); ++i)
+        assert(seed[i] == 0x5a);
+
+    locate_rng_status = EFI_NOT_FOUND;
+    unsigned calls_before_failure = rng_calls;
+    memset(seed, 0x77, sizeof(seed));
+    assert(get_rng_seed(&services, seed) != EFI_SUCCESS);
+    assert(rng_calls == calls_before_failure);
+    for (size_t i = 0; i < sizeof(seed); ++i)
+        assert(seed[i] == 0);
+
+    locate_rng_status = EFI_SUCCESS;
+    rng_missing_interface = true;
+    memset(seed, 0x77, sizeof(seed));
+    assert(get_rng_seed(&services, seed) != EFI_SUCCESS);
+    for (size_t i = 0; i < sizeof(seed); ++i)
+        assert(seed[i] == 0);
+
+    rng_missing_interface = false;
+    EFI_RNG_PROTOCOL saved_rng = rng_fixture_protocol;
+    rng_fixture_protocol.get_rng = NULL;
+    memset(seed, 0x77, sizeof(seed));
+    assert(get_rng_seed(&services, seed) != EFI_SUCCESS);
+    for (size_t i = 0; i < sizeof(seed); ++i)
+        assert(seed[i] == 0);
+    rng_fixture_protocol = saved_rng;
+
+    get_rng_status = EFI_UNSUPPORTED;
+    memset(seed, 0x77, sizeof(seed));
+    assert(get_rng_seed(&services, seed) != EFI_SUCCESS);
+    for (size_t i = 0; i < sizeof(seed); ++i)
+        assert(seed[i] == 0);
+
+    get_rng_status = EFI_SUCCESS;
+    /* UEFI reports an incomplete request as an error, never a short byte count. */
+    get_rng_status = EFI_BUFFER_TOO_SMALL;
+    memset(seed, 0x77, sizeof(seed));
+    assert(get_rng_seed(&services, seed) != EFI_SUCCESS);
+    for (size_t i = 0; i < sizeof(seed); ++i)
+        assert(seed[i] == 0);
+
+    get_rng_status = EFI_SUCCESS;
+    rng_returns_zero = true;
+    memset(seed, 0x77, sizeof(seed));
+    assert(get_rng_seed(&services, seed) != EFI_SUCCESS);
+    for (size_t i = 0; i < sizeof(seed); ++i)
+        assert(seed[i] == 0);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
     test_elf();
     test_retry();
+    test_rng_seed_handoff();
 
     unsigned char actual[18000];
     FILE *kernel = fopen(argv[1], "rb");

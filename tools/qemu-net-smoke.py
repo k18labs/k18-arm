@@ -158,6 +158,7 @@ def run(image, qemu, firmware, variables, timeout, cpu):
                 "-drive", f"if=pflash,format=raw,unit=1,file={writable_vars}",
                 "-drive", f"if=none,format=raw,id=disk,file={image},snapshot=on",
                 "-device", "virtio-blk-device,drive=disk",
+                "-device", "virtio-rng-device",
                 "-netdev", f"socket,id=net0,udp=127.0.0.1:{host_port},localaddr=127.0.0.1:{guest_port}",
                 "-device", "virtio-net-device,netdev=net0,mac=52:54:00:12:34:56",
             ]
@@ -236,6 +237,7 @@ def run_protocol(image, qemu, firmware, variables, timeout, cpu):
                 "-drive", f"if=pflash,format=raw,unit=1,file={writable_vars}",
                 "-drive", f"if=none,format=raw,id=disk,file={image},snapshot=on",
                 "-device", "virtio-blk-device,drive=disk",
+                "-device", "virtio-rng-device",
                 "-netdev", f"socket,id=net0,udp=127.0.0.1:{host_port},localaddr=127.0.0.1:{guest_port}",
                 "-device", "virtio-net-device,netdev=net0,mac=52:54:00:12:34:56",
             ]

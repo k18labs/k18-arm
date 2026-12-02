@@ -47,6 +47,7 @@ def boot(image, qemu, cpu, firmware, variables, timeout, terminal_fault, fault_o
             "-drive", f"if=pflash,format=raw,unit=1,file={writable_vars}",
             "-drive", f"if=none,format=raw,id=disk,file={image},snapshot=on",
             "-device", "virtio-blk-device,drive=disk",
+            "-device", "virtio-rng-device",
         ]
         with subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

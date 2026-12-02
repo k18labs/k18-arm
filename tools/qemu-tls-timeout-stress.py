@@ -65,6 +65,7 @@ def main() -> int:
         serial = bytearray()
         serial_lock = threading.Lock()
         ready = threading.Event()
+        application_ready = threading.Event()
 
         def read_serial(proc: subprocess.Popen[bytes]) -> None:
             assert proc.stdout
@@ -73,6 +74,8 @@ def main() -> int:
                     serial.extend(chunk)
                 if READY in chunk:
                     ready.set()
+                if b"K18 ARM TLS application" in chunk:
+                    application_ready.set()
                 print(chunk.decode("utf-8", "replace"), end="", flush=True)
 
         def stall_handshake() -> None:
@@ -132,8 +135,10 @@ def main() -> int:
                     print(f"TLS handshake timeout batch {round_no + 1}/{args.rounds} passed",
                           flush=True)
                 fetch_valid_request()
+                if not application_ready.wait(5):
+                    raise RuntimeError("guest did not log the valid post-timeout request")
                 with serial_lock:
-                    application_count = bytes(serial).count(b"K18 ARM TLS application\r\n")
+                    application_count = bytes(serial).count(b"K18 ARM TLS application")
                 if application_count < 1:
                     raise RuntimeError("service did not process valid post-timeout request")
                 print(f"QEMU TLS timeout recovery passed stalled={args.rounds * args.concurrency} "

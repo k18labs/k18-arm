@@ -33,6 +33,10 @@ bool arm_aes128_gcm_open(uint8_t *plaintext, const uint8_t key[16],
                          size_t aad_len, const uint8_t *ciphertext,
                          size_t ciphertext_len, const uint8_t tag[16]);
 
+/* Internal crypto use. Inputs are staged first, so output may overlap either input. */
+bool arm_aes128_encrypt_block(uint8_t out[16], const uint8_t key[16],
+                              const uint8_t input[16]);
+
 /*
  * RFC 7748 scalar and point byte order. Returns false for an all-zero result.
  * Output may exactly or partially overlap either input; inputs are staged first.

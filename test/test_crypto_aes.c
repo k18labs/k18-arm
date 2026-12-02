@@ -49,6 +49,27 @@ static void test_nist_empty_and_block(void) {
                  "ab6e47d42cec13bdf53a67b21257bddf");
 }
 
+static void test_aes_block_helper_and_overlap(void) {
+    uint8_t key[16], input[16], expected[16], out[16], buf[40], key_in_place[16];
+    assert(unhex(key,"000102030405060708090a0b0c0d0e0f")==sizeof(key));
+    assert(unhex(input,"00112233445566778899aabbccddeeff")==sizeof(input));
+    assert(unhex(expected,"69c4e0d86a7b0430d8cdb78070b4c55a")==sizeof(expected));
+    assert(arm_aes128_encrypt_block(out,key,input));
+    assert(!memcmp(out,expected,sizeof(out)));
+    memcpy(buf+4,input,sizeof(input));
+    assert(arm_aes128_encrypt_block(buf+2,key,buf+4));
+    assert(!memcmp(buf+2,expected,sizeof(expected)));
+    memcpy(buf,input,sizeof(input));
+    assert(arm_aes128_encrypt_block(buf,key,buf));
+    assert(!memcmp(buf,expected,sizeof(expected)));
+    memcpy(key_in_place,key,sizeof(key));
+    assert(arm_aes128_encrypt_block(key_in_place,key_in_place,input));
+    assert(!memcmp(key_in_place,expected,sizeof(expected)));
+    assert(!arm_aes128_encrypt_block(NULL,key,input));
+    assert(!arm_aes128_encrypt_block(out,NULL,input));
+    assert(!arm_aes128_encrypt_block(out,key,NULL));
+}
+
 static void test_nist_aad_and_partial_block(void) {
     check_vector("feffe9928665731c6d6a8f9467308308",
                  "cafebabefacedbaddecaf888",
@@ -133,6 +154,7 @@ static void test_overlap_contract(void) {
 }
 
 int main(void) {
+    test_aes_block_helper_and_overlap();
     test_nist_empty_and_block();
     test_nist_aad_and_partial_block();
     test_block_boundaries();

@@ -12,10 +12,12 @@ void *memset(void *dst, int value, size_t len);
 #define GCM_MAX_BLOCKS UINT64_C(0xfffffffe)
 
 #if (defined(__aarch64__) && !defined(K18_AES_HOST_TEST)) || defined(K18_AES_TEST_PMULL)
-extern void arm_aes128_encrypt_block(uint8_t out[16], const uint8_t in[16],
-                                     const uint8_t round_keys[AES128_RK_BYTES]);
+extern void arm_aes128_encrypt_block_hw(uint8_t out[16], const uint8_t in[16],
+                                        const uint8_t round_keys[AES128_RK_BYTES]);
 extern void arm_pmull_64(uint64_t a, uint64_t b, uint64_t product[2]);
 #endif
+
+static void secure_zero(void *p, size_t len);
 
 static uint8_t gf8_mul(uint8_t a, uint8_t b) {
     uint8_t result = 0;
@@ -129,10 +131,27 @@ static void aes128_encrypt_soft(uint8_t out[16], const uint8_t in[16],
 static void aes128_encrypt(uint8_t out[16], const uint8_t in[16],
                            const uint8_t round_keys[AES128_RK_BYTES]) {
 #if defined(__aarch64__) && !defined(K18_AES_HOST_TEST)
-    arm_aes128_encrypt_block(out, in, round_keys);
+    arm_aes128_encrypt_block_hw(out, in, round_keys);
 #else
     aes128_encrypt_soft(out, in, round_keys);
 #endif
+}
+
+bool arm_aes128_encrypt_block(uint8_t out[16], const uint8_t key[16],
+                              const uint8_t input[16]) {
+    if (!out || !key || !input) return false;
+    uint8_t key_copy[16], input_copy[16], result[16];
+    uint8_t round_keys[AES128_RK_BYTES];
+    memcpy(key_copy, key, sizeof(key_copy));
+    memcpy(input_copy, input, sizeof(input_copy));
+    aes128_expand_key(round_keys, key_copy);
+    aes128_encrypt(result, input_copy, round_keys);
+    memcpy(out, result, sizeof(result));
+    secure_zero(key_copy, sizeof(key_copy));
+    secure_zero(input_copy, sizeof(input_copy));
+    secure_zero(result, sizeof(result));
+    secure_zero(round_keys, sizeof(round_keys));
+    return true;
 }
 
 static void write_be64(uint8_t *p, uint64_t x);

@@ -2,9 +2,9 @@
 .arch armv8-a+crypto
 .text
 .p2align 2
-.global arm_aes128_encrypt_block
-.type arm_aes128_encrypt_block, %function
-arm_aes128_encrypt_block:
+.global arm_aes128_encrypt_block_hw
+.type arm_aes128_encrypt_block_hw, %function
+arm_aes128_encrypt_block_hw:
     ld1     {v0.16b}, [x1]
     ld1     {v1.16b}, [x2], #16
     eor     v0.16b, v0.16b, v1.16b
@@ -23,7 +23,7 @@ arm_aes128_encrypt_block:
     movi    v1.16b, #0
     movi    v2.16b, #0
     ret
-.size arm_aes128_encrypt_block, .-arm_aes128_encrypt_block
+.size arm_aes128_encrypt_block_hw, .-arm_aes128_encrypt_block_hw
 
 .p2align 2
 .global arm_pmull_64

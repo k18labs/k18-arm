@@ -120,9 +120,9 @@ static void fe_cswap(fe25519 *a,fe25519 *b,uint64_t swap) {
 
 bool arm_x25519(uint8_t shared[32],const uint8_t scalar[32],const uint8_t point[32]) {
     if(!shared)return false;
-    memset(shared,0,32);
-    if(!scalar||!point)return false;
+    if(!scalar||!point){memset(shared,0,32);return false;}
     uint8_t k[32],u[32];memcpy(k,scalar,32);memcpy(u,point,32);
+    memset(shared,0,32);
     k[0]&=248;k[31]&=127;k[31]|=64;u[31]&=127;
     fe25519 x1,x2={{1,0,0,0,0}},z2={{0,0,0,0,0}},x3,z3={{1,0,0,0,0}};
     fe_frombytes(&x1,u);x3=x1;
@@ -149,14 +149,13 @@ bool arm_x25519(uint8_t shared[32],const uint8_t scalar[32],const uint8_t point[
     uint8_t nz=0;for(unsigned i=0;i<32;i++)nz|=shared[i];
     secure_clear(&x1,sizeof(x1));secure_clear(&x2,sizeof(x2));secure_clear(&z2,sizeof(z2));
     secure_clear(&x3,sizeof(x3));secure_clear(&z3,sizeof(z3));secure_clear(&zi,sizeof(zi));secure_clear(&result,sizeof(result));
-    if(!nz){secure_clear(shared,32);return false;}
-    return true;
+    return nz!=0;
 }
 
 void arm_x25519_public(uint8_t public_key[32],const uint8_t scalar[32]) {
     static const uint8_t base[32]={9};
     if(!public_key)return;
-    if(!arm_x25519(public_key,scalar,base))memset(public_key,0,32);
+    (void)arm_x25519(public_key,scalar,base);
 }
 
 /* ---------- P-256 deterministic ECDSA primitive ---------- */
@@ -350,10 +349,12 @@ static bool point_x_affine(u256 *x,const jacobian *p) {
 bool arm_p256_sign(uint8_t signature[64],const uint8_t private_key[32],
                    const uint8_t nonce[32],const uint8_t digest[32]) {
     if(!signature)return false;
+    if(!private_key||!nonce||!digest){memset(signature,0,64);return false;}
+    uint8_t private_copy[32],nonce_copy[32],digest_copy[32];
+    memcpy(private_copy,private_key,32);memcpy(nonce_copy,nonce,32);memcpy(digest_copy,digest,32);
     memset(signature,0,64);
-    if(!private_key||!nonce||!digest)return false;
     u256 d,k,z,r,s,tmp,kinv,x,work,d_safe,k_safe,r_safe,s_safe; jacobian point; uint64_t point_valid;
-    u256_from_be(&d,private_key);u256_from_be(&k,nonce);u256_from_be(&z,digest);
+    u256_from_be(&d,private_copy);u256_from_be(&k,nonce_copy);u256_from_be(&z,digest_copy);
     uint64_t d_valid=(u256_zero(&d)^1u)&u256_lt(&d,&FN);
     uint64_t k_valid=(u256_zero(&k)^1u)&u256_lt(&k,&FN);
     u256_select(&d_safe,&ONE,&d,d_valid);u256_select(&k_safe,&ONE,&k,k_valid);
@@ -372,5 +373,7 @@ bool arm_p256_sign(uint8_t signature[64],const uint8_t private_key[32],
     secure_clear(&s,sizeof(s));secure_clear(&tmp,sizeof(tmp));secure_clear(&kinv,sizeof(kinv));secure_clear(&x,sizeof(x));
     secure_clear(&work,sizeof(work));secure_clear(&d_safe,sizeof(d_safe));secure_clear(&k_safe,sizeof(k_safe));
     secure_clear(&r_safe,sizeof(r_safe));secure_clear(&s_safe,sizeof(s_safe));secure_clear(&point,sizeof(point));
+    secure_clear(private_copy,sizeof(private_copy));secure_clear(nonce_copy,sizeof(nonce_copy));
+    secure_clear(digest_copy,sizeof(digest_copy));
     return valid!=0;
 }

@@ -33,12 +33,19 @@ bool arm_aes128_gcm_open(uint8_t *plaintext, const uint8_t key[16],
                          size_t aad_len, const uint8_t *ciphertext,
                          size_t ciphertext_len, const uint8_t tag[16]);
 
-/* RFC 7748 scalar and point byte order. Returns false for an all-zero result. */
+/*
+ * RFC 7748 scalar and point byte order. Returns false for an all-zero result.
+ * Output may exactly or partially overlap either input; inputs are staged first.
+ */
 bool arm_x25519(uint8_t shared[32], const uint8_t scalar[32],
                 const uint8_t point[32]);
 void arm_x25519_public(uint8_t public_key[32], const uint8_t scalar[32]);
 
-/* RFC 6979-compatible primitive interface: big-endian 32-byte inputs/outputs. */
+/*
+ * P-256 ECDSA with a caller-supplied nonce: big-endian 32-byte inputs and
+ * fixed-width r||s output. Signature output may exactly or partially overlap
+ * any input; inputs are staged first.
+ */
 bool arm_p256_sign(uint8_t signature[64], const uint8_t private_key[32],
                    const uint8_t nonce[32], const uint8_t digest[32]);
 

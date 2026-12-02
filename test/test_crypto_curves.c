@@ -35,6 +35,30 @@ static void test_x25519_low_order_rejected(void) {
     for(size_t i=0;i<sizeof(out);i++)assert(out[i]==0);
 }
 
+static void test_output_input_aliasing(void) {
+    uint8_t alice[32],alice_pub[32],bob_pub[32],shared[32],area[96];
+    unhex(alice,"77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",32);
+    unhex(alice_pub,"8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",32);
+    unhex(bob_pub,"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",32);
+    unhex(shared,"4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",32);
+
+    memcpy(area,alice,32);assert(arm_x25519(area,area,bob_pub));assert(memcmp(area,shared,32)==0);
+    memcpy(area,bob_pub,32);assert(arm_x25519(area,alice,area));assert(memcmp(area,shared,32)==0);
+    memcpy(area,alice,32);arm_x25519_public(area,area);assert(memcmp(area,alice_pub,32)==0);
+    memcpy(area,alice,32);memcpy(area+32,bob_pub,32);
+    assert(arm_x25519(area+8,area,area+32));assert(memcmp(area+8,shared,32)==0);
+
+    /* P-256 signature output overlaps all three inputs. */
+    static const uint8_t expected[64]={
+        0x6b,0x17,0xd1,0xf2,0xe1,0x2c,0x42,0x47,0xf8,0xbc,0xe6,0xe5,0x63,0xa4,0x40,0xf2,
+        0x77,0x03,0x7d,0x81,0x2d,0xeb,0x33,0xa0,0xf4,0xa1,0x39,0x45,0xd8,0x98,0xc2,0x96,
+        0x6b,0x17,0xd1,0xf2,0xe1,0x2c,0x42,0x47,0xf8,0xbc,0xe6,0xe5,0x63,0xa4,0x40,0xf2,
+        0x77,0x03,0x7d,0x81,0x2d,0xeb,0x33,0xa0,0xf4,0xa1,0x39,0x45,0xd8,0x98,0xc2,0x96};
+    memset(area,0,sizeof(area));area[31]=1;area[63]=1;
+    assert(arm_p256_sign(area+16,area,area+32,area+64));
+    assert(memcmp(area+16,expected,sizeof(expected))==0);
+}
+
 static void test_p256_known_signature(void) {
     static const uint8_t expected[64]={
         0x6b,0x17,0xd1,0xf2,0xe1,0x2c,0x42,0x47,0xf8,0xbc,0xe6,0xe5,0x63,0xa4,0x40,0xf2,
@@ -93,7 +117,7 @@ static void test_p256_invalid_scalars(void) {
 }
 
 int main(void) {
-    test_x25519_rfc7748();test_x25519_low_order_rejected();
+    test_x25519_rfc7748();test_x25519_low_order_rejected();test_output_input_aliasing();
     test_p256_known_signature();test_p256_invalid_scalars();
     puts("X25519 and P-256 tests passed");return 0;
 }

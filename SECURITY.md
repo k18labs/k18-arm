@@ -44,8 +44,6 @@ layout and supported relocations, and enforces W^X mappings.
 
 ## Reporting
 
-Do not publish an unpatched vulnerability or include private keys in an issue. When
-this repository is hosted with private vulnerability reporting enabled, use that
-channel. Until then, contact the repository maintainer privately and include the
-affected revision, impact, and a minimal reproduction. Avoid sending live credentials
-or customer data.
+Report vulnerabilities through [GitHub private vulnerability reporting](https://github.com/k18labs/k18-arm/security/advisories/new).
+Include the affected revision, impact, and a minimal reproduction. Do not file
+unpatched vulnerabilities in public issues or include live credentials or customer data.

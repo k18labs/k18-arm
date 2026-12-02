@@ -3,6 +3,7 @@ name: ARM64 kernel CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

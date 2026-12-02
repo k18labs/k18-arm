@@ -1,5 +1,6 @@
 #include "crypto.h"
 
+#include <limits.h>
 #include <stdint.h>
 
 static const uint32_t round_constant[64] = {
@@ -17,6 +18,10 @@ static const uint32_t initial_state[8] = {
     0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
     0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
 };
+
+/* Keep lifecycle validity in public metadata, never in secret-derived chaining state. */
+#define SHA_CTX_ACTIVE ((size_t)1u << (sizeof(size_t) * CHAR_BIT - 1u))
+#define SHA_CTX_USED_MASK (~SHA_CTX_ACTIVE)
 
 static uint32_t rotate_right(uint32_t x, unsigned n)
 {
@@ -66,12 +71,10 @@ static bool spans_overlap(const void *a, size_t a_len, const void *b, size_t b_l
 
 static bool context_valid(const arm_sha256_ctx *ctx)
 {
-    if (!ctx || ctx->used >= sizeof(ctx->block) || ctx->total_bytes > UINT64_MAX / 8u ||
-        ctx->used != (size_t)(ctx->total_bytes & 63u))
+    if (!ctx || !(ctx->used & SHA_CTX_ACTIVE) || ctx->total_bytes > UINT64_MAX / 8u)
         return false;
-    uint32_t any = 0;
-    for (size_t i = 0; i < 8; ++i) any |= ctx->state[i];
-    return any != 0;
+    size_t used=ctx->used&SHA_CTX_USED_MASK;
+    return used < sizeof(ctx->block) && used == (size_t)(ctx->total_bytes & 63u);
 }
 
 static void transform(arm_sha256_ctx *ctx, const uint8_t block[64])
@@ -113,7 +116,7 @@ bool arm_sha256_init(arm_sha256_ctx *ctx)
     copy_bytes(ctx->state, initial_state, sizeof(initial_state));
     ctx->total_bytes = 0;
     zero_bytes(ctx->block, sizeof(ctx->block));
-    ctx->used = 0;
+    ctx->used = SHA_CTX_ACTIVE;
     return true;
 }
 
@@ -125,18 +128,20 @@ bool arm_sha256_update(arm_sha256_ctx *ctx, const uint8_t *data, size_t len)
     if (!len) return true;
 
     ctx->total_bytes += (uint64_t)len;
+    size_t used=ctx->used&SHA_CTX_USED_MASK;
     while (len) {
-        size_t n = sizeof(ctx->block) - ctx->used;
+        size_t n = sizeof(ctx->block) - used;
         if (n > len) n = len;
-        copy_bytes(ctx->block + ctx->used, data, n);
-        ctx->used += n;
+        copy_bytes(ctx->block + used, data, n);
+        used += n;
         data += n;
         len -= n;
-        if (ctx->used == sizeof(ctx->block)) {
+        if (used == sizeof(ctx->block)) {
             transform(ctx, ctx->block);
-            ctx->used = 0;
+            used = 0;
         }
     }
+    ctx->used=SHA_CTX_ACTIVE|used;
     return true;
 }
 
@@ -145,13 +150,14 @@ bool arm_sha256_final(arm_sha256_ctx *ctx, uint8_t digest[32])
     if (!context_valid(ctx) || !digest ||
         spans_overlap(ctx,sizeof(*ctx),digest,32)) return false;
     uint64_t bit_count = ctx->total_bytes * 8u;
-    ctx->block[ctx->used++] = 0x80;
-    if (ctx->used > 56) {
-        zero_bytes(ctx->block + ctx->used, sizeof(ctx->block) - ctx->used);
+    size_t used=ctx->used&SHA_CTX_USED_MASK;
+    ctx->block[used++] = 0x80;
+    if (used > 56) {
+        zero_bytes(ctx->block + used, sizeof(ctx->block) - used);
         transform(ctx, ctx->block);
-        ctx->used = 0;
+        used = 0;
     }
-    zero_bytes(ctx->block + ctx->used, 56 - ctx->used);
+    zero_bytes(ctx->block + used, 56 - used);
     for (unsigned i = 0; i < 8; ++i)
         ctx->block[63u - i] = (uint8_t)(bit_count >> (i * 8u));
     transform(ctx, ctx->block);

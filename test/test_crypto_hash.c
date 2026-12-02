@@ -80,12 +80,17 @@ static void test_sha_vectors(void)
     arm_sha256_ctx limit;
     assert(arm_sha256_init(&limit));
     limit.total_bytes=UINT64_MAX/8u;
-    limit.used=(size_t)(limit.total_bytes&63u);
+    limit.used=((size_t)1u<<(sizeof(size_t)*8u-1u))|(size_t)(limit.total_bytes&63u);
     assert(!arm_sha256_update(&limit,message,1));
     arm_sha256_ctx overlap;
     assert(arm_sha256_init(&overlap));
     assert(!arm_sha256_update(&overlap,overlap.block,1));
     assert(!arm_sha256_final(&overlap,(uint8_t *)&overlap));
+    assert(arm_sha256_init(&overlap));
+    assert(arm_sha256_update(&overlap,(const uint8_t *)"final",5));
+    assert(arm_sha256_final(&overlap,digest));
+    assert(!arm_sha256_update(&overlap,(const uint8_t *)"x",1));
+    assert(!arm_sha256_final(&overlap,digest));
 }
 
 static void test_hmac_rfc4231(void)

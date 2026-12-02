@@ -19,7 +19,7 @@ COMMON_CFLAGS := -Oz -std=c11 -Wall -Wextra -Werror -ffreestanding \
 EFI_CFLAGS := --target=aarch64-unknown-windows $(COMMON_CFLAGS)
 KERNEL_CFLAGS := --target=aarch64-unknown-none-elf $(COMMON_CFLAGS) -fpie -fvisibility=hidden -flto
 
-.PHONY: all clean test qemu-check fault-check net-check net-protocol-check net-objects crypto-check crypto-objects size-check FORCE
+.PHONY: all clean test qemu-check fault-check net-check net-protocol-check net-renewal-check net-objects crypto-check crypto-objects size-check FORCE
 
 all: $(BUILD)/k18-arm.img
 
@@ -125,6 +125,13 @@ $(BUILD)/KERNEL-CRYPTO.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/test-c
 	$(LD_LLD) -pie --no-undefined --build-id=none -z max-page-size=1 -z noexecstack -T src/arm64/kernel.ld $(filter %.o,$^) -o $@
 	$(LLVM_STRIP) --strip-all $@
 
+$(BUILD)/test-crypto-hw.o: src/kernel.c include/crypto.h include/boot_info.h include/platform.h | $(BUILD)
+	$(CLANG) $(KERNEL_CFLAGS) -DK18_TEST_CRYPTO -DK18_TEST_CRYPTO_HW -c $< -o $@
+
+$(BUILD)/KERNEL-CRYPTO-HW.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/test-crypto-hw.o $(BUILD)/fdt.o $(BUILD)/memory.o $(BUILD)/mmu.o $(BUILD)/timer.o $(BUILD)/net-memory.o $(BUILD)/crypto-aesgcm.o $(BUILD)/crypto-curves.o $(BUILD)/crypto-drbg.o $(BUILD)/crypto-hash.o $(BUILD)/crypto-platform.o $(BUILD)/crypto-aesgcm-asm.o $(BUILD)/crypto-rndr.o
+	$(LD_LLD) -pie --no-undefined --build-id=none -z max-page-size=1 -z noexecstack -T src/arm64/kernel.ld $(filter %.o,$^) -o $@
+	$(LLVM_STRIP) --strip-all $@
+
 # Smoke inputs are opaque fixtures. Real packed files can be supplied via SITE and IDENTITY.
 $(BUILD)/SITE.BIN: | $(BUILD)
 	printf '%s\n' 'K18 ARM smoke site' > $@
@@ -152,6 +159,11 @@ $(BUILD)/k18-arm-network-test.img: $(BUILD)/k18-arm.img $(BUILD)/KERNEL-NETWORK.
 $(BUILD)/k18-arm-crypto-test.img: $(BUILD)/k18-arm.img $(BUILD)/KERNEL-CRYPTO.ELF $(BUILD)/BOOTAA64-CRYPTOTEST.EFI
 	cp $(BUILD)/k18-arm.img $@
 	mcopy -o -i $@ $(BUILD)/KERNEL-CRYPTO.ELF ::/KERNEL.ELF
+	mcopy -o -i $@ $(BUILD)/BOOTAA64-CRYPTOTEST.EFI ::/EFI/BOOT/BOOTAA64.EFI
+
+$(BUILD)/k18-arm-crypto-hw-test.img: $(BUILD)/k18-arm.img $(BUILD)/KERNEL-CRYPTO-HW.ELF $(BUILD)/BOOTAA64-CRYPTOTEST.EFI
+	cp $(BUILD)/k18-arm.img $@
+	mcopy -o -i $@ $(BUILD)/KERNEL-CRYPTO-HW.ELF ::/KERNEL.ELF
 	mcopy -o -i $@ $(BUILD)/BOOTAA64-CRYPTOTEST.EFI ::/EFI/BOOT/BOOTAA64.EFI
 
 FORCE:
@@ -208,6 +220,7 @@ qemu-check: all
 	$(MAKE) fault-check
 	$(MAKE) net-check
 	$(MAKE) net-protocol-check
+	$(MAKE) net-renewal-check
 	$(MAKE) crypto-check
 
 net-check: $(BUILD)/k18-arm-net.img
@@ -216,7 +229,13 @@ net-check: $(BUILD)/k18-arm-net.img
 net-protocol-check: $(BUILD)/k18-arm-network-test.img
 	$(PYTHON) tools/qemu-net-smoke.py $(BUILD)/k18-arm-network-test.img --protocol
 
-crypto-check: $(BUILD)/k18-arm-crypto-test.img
+net-renewal-check: $(BUILD)/k18-arm-network-test.img
+	$(PYTHON) tools/qemu-net-smoke.py $(BUILD)/k18-arm-network-test.img --renewal --timeout 35
+
+crypto-check: $(BUILD)/k18-arm-crypto-hw-test.img
+	$(PYTHON) tools/qemu-smoke.py $(BUILD)/k18-arm-crypto-hw-test.img --cpu neoverse-n2 --crypto-test --require-rndr
+
+crypto-check-mock: $(BUILD)/k18-arm-crypto-test.img
 	$(PYTHON) tools/qemu-smoke.py $(BUILD)/k18-arm-crypto-test.img --cpu cortex-a710 --crypto-test
 
 fault-check: $(BUILD)/k18-arm-fault.img
@@ -226,4 +245,4 @@ clean:
 	rm -f -- "$(BUILD)/loader.obj" "$(BUILD)/BOOTAA64.EFI" "$(BUILD)/entry.o" \
 		"$(BUILD)/kernel.o" "$(BUILD)/kernel-fault.o" "$(BUILD)/KERNEL.ELF" "$(BUILD)/KERNEL-FAULT.ELF" "$(BUILD)/SITE.BIN" \
 		"$(BUILD)/IDENTITY.BIN" "$(BUILD)/k18-arm.img" "$(BUILD)/test_loader" "$(BUILD)/test_fdt" "$(BUILD)/test_memory" "$(BUILD)/test_timer" \
-		"$(BUILD)/test_virtqueue" "$(BUILD)/test_net" "$(BUILD)/test_crypto_hash" "$(BUILD)/test_crypto_aes" "$(BUILD)/test_crypto_curves" "$(BUILD)/test_crypto_drbg" "$(BUILD)/test-network.o" "$(BUILD)/KERNEL-NETWORK.ELF" "$(BUILD)/k18-arm-network-test.img" "$(BUILD)/loader-nettest.obj" "$(BUILD)/BOOTAA64-NETTEST.EFI" "$(BUILD)/net-arp.o" "$(BUILD)/net-checksum.o" "$(BUILD)/net-dhcp.o" "$(BUILD)/net-ethernet.o" "$(BUILD)/net-ipv4.o" "$(BUILD)/net-memory.o" "$(BUILD)/net-tcp.o" "$(BUILD)/test-crypto.o" "$(BUILD)/KERNEL-CRYPTO.ELF" "$(BUILD)/k18-arm-crypto-test.img" "$(BUILD)/loader-cryptotest.obj" "$(BUILD)/BOOTAA64-CRYPTOTEST.EFI" "$(BUILD)/crypto-aesgcm.o" "$(BUILD)/crypto-curves.o" "$(BUILD)/crypto-drbg.o" "$(BUILD)/crypto-drbg-qemu.o" "$(BUILD)/crypto-hash.o" "$(BUILD)/crypto-platform.o" "$(BUILD)/crypto-platform-qemu.o" "$(BUILD)/crypto-rndr.o" "$(BUILD)/crypto-rndr-test.o" "$(BUILD)/crypto-aesgcm-asm.o" "$(BUILD)/k18-arm-fault.img" "$(BUILD)/k18-arm-net.img" "$(BUILD)/fdt.o" "$(BUILD)/memory.o" "$(BUILD)/mmu.o" "$(BUILD)/timer.o" "$(BUILD)/virtio_mmio.o" "$(BUILD)/dma.o" "$(BUILD)/test-virtio.o" "$(BUILD)/KERNEL-NET.ELF"
+		"$(BUILD)/test_virtqueue" "$(BUILD)/test_net" "$(BUILD)/test_crypto_hash" "$(BUILD)/test_crypto_aes" "$(BUILD)/test_crypto_curves" "$(BUILD)/test_crypto_drbg" "$(BUILD)/test-network.o" "$(BUILD)/KERNEL-NETWORK.ELF" "$(BUILD)/k18-arm-network-test.img" "$(BUILD)/loader-nettest.obj" "$(BUILD)/BOOTAA64-NETTEST.EFI" "$(BUILD)/net-arp.o" "$(BUILD)/net-checksum.o" "$(BUILD)/net-dhcp.o" "$(BUILD)/net-ethernet.o" "$(BUILD)/net-ipv4.o" "$(BUILD)/net-memory.o" "$(BUILD)/net-tcp.o" "$(BUILD)/test-crypto.o" "$(BUILD)/test-crypto-hw.o" "$(BUILD)/KERNEL-CRYPTO.ELF" "$(BUILD)/KERNEL-CRYPTO-HW.ELF" "$(BUILD)/k18-arm-crypto-test.img" "$(BUILD)/k18-arm-crypto-hw-test.img" "$(BUILD)/loader-cryptotest.obj" "$(BUILD)/BOOTAA64-CRYPTOTEST.EFI" "$(BUILD)/crypto-aesgcm.o" "$(BUILD)/crypto-curves.o" "$(BUILD)/crypto-drbg.o" "$(BUILD)/crypto-drbg-qemu.o" "$(BUILD)/crypto-hash.o" "$(BUILD)/crypto-platform.o" "$(BUILD)/crypto-platform-qemu.o" "$(BUILD)/crypto-rndr.o" "$(BUILD)/crypto-rndr-test.o" "$(BUILD)/crypto-aesgcm-asm.o" "$(BUILD)/k18-arm-fault.img" "$(BUILD)/k18-arm-net.img" "$(BUILD)/fdt.o" "$(BUILD)/memory.o" "$(BUILD)/mmu.o" "$(BUILD)/timer.o" "$(BUILD)/virtio_mmio.o" "$(BUILD)/dma.o" "$(BUILD)/test-virtio.o" "$(BUILD)/KERNEL-NET.ELF"

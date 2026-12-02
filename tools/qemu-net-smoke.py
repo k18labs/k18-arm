@@ -79,50 +79,96 @@ def tcp_frame(dst_mac, src_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, fl
     return ethernet(dst_mac, src_mac, 0x0800, ipv4(src_ip, dst_ip, 6, bytes(segment)))
 
 
-def bootp_message(kind, xid, mac):
+def bootp_message(kind, xid, mac, lease=60, t1=None, t2=None, flags=0):
     packet = bytearray(240)
     packet[0:3] = b"\x02\x01\x06"
     struct.pack_into("!I", packet, 4, xid)
+    struct.pack_into("!H", packet, 10, flags)
     packet[16:20] = GUEST_IP.to_bytes(4, "big")
     packet[28:34] = mac
     packet[236:240] = b"\x63\x82\x53\x63"
     options = bytes((53, 1, kind, 54, 4)) + SERVER_IP.to_bytes(4, "big")
     options += bytes((1, 4, 255, 255, 255, 0, 3, 4)) + SERVER_IP.to_bytes(4, "big")
-    options += bytes((51, 4, 0, 0, 0, 60, 255))
+    options += bytes((51, 4)) + struct.pack("!I", lease)
+    if t1 is not None:
+        options += bytes((58, 4)) + struct.pack("!I", t1)
+    if t2 is not None:
+        options += bytes((59, 4)) + struct.pack("!I", t2)
+    options += b"\xff"
     return bytes(packet) + options
 
 
-def dhcp_type(frame):
+def parse_dhcp_frame(frame):
     if len(frame) < 14 + 20 + 8 + 240 or frame[12:14] != b"\x08\0":
         return None
     ip = frame[14:]
     ihl = (ip[0] & 15) * 4
-    if ip[9] != 17 or len(ip) < ihl + 8:
+    if ip[0] >> 4 != 4 or ihl < 20 or len(ip) < ihl + 8 or ip[9] != 17:
+        return None
+    ip_length = struct.unpack_from("!H", ip, 2)[0]
+    if ip_length < ihl + 8 or ip_length > len(ip):
         return None
     udp = ip[ihl:]
-    if struct.unpack_from("!HH", udp) != (68, 67) or udp[8 + 236:8 + 240] != b"\x63\x82\x53\x63":
+    udp_length = struct.unpack_from("!H", udp, 4)[0]
+    if (struct.unpack_from("!HH", udp) != (68, 67) or udp_length < 8 + 240 or
+            udp_length > ip_length - ihl):
         return None
     bootp = udp[8:]
-    if bootp[28:34] != GUEST_MAC:
+    if bootp[236:240] != b"\x63\x82\x53\x63" or bootp[28:34] != GUEST_MAC:
         return None
-    xid = struct.unpack_from("!I", bootp, 4)[0]
+    options = {}
     i = 240
-    while i < len(bootp):
+    end = False
+    while i < udp_length - 8:
         code = bootp[i]
         i += 1
         if code == 255:
+            end = True
             break
         if code == 0:
             continue
-        if i >= len(bootp):
+        if i >= udp_length - 8:
             return None
         length = bootp[i]
         i += 1
-        if length > len(bootp) - i:
+        if length > udp_length - 8 - i or code in options:
             return None
-        if code == 53 and length == 1:
-            return xid, bootp[i]
+        options[code] = bootp[i:i + length]
         i += length
+    if not end or 53 not in options or len(options[53]) != 1:
+        return None
+    return {
+        "xid": struct.unpack_from("!I", bootp, 4)[0],
+        "message_type": options[53][0],
+        "ciaddr": int.from_bytes(bootp[12:16], "big"),
+        "flags": struct.unpack_from("!H", bootp, 10)[0],
+        "options": options,
+        "eth_dst": frame[:6],
+        "eth_src": frame[6:12],
+        "src_ip": int.from_bytes(ip[12:16], "big"),
+        "dst_ip": int.from_bytes(ip[16:20], "big"),
+    }
+
+
+def dhcp_type(frame):
+    fields = parse_dhcp_frame(frame)
+    if fields is None:
+        return None
+    return fields["xid"], fields["message_type"]
+
+
+def classify_dhcp_renewal(fields):
+    if (not fields or fields["message_type"] != 3 or fields["ciaddr"] != GUEST_IP or
+            fields["src_ip"] != GUEST_IP or fields["eth_src"] != GUEST_MAC or
+            50 in fields["options"] or 54 in fields["options"]):
+        return None
+    broadcast = fields["flags"] & 0x8000
+    if broadcast:
+        if fields["eth_dst"] == b"\xff" * 6 and fields["dst_ip"] == 0xFFFFFFFF:
+            return "rebinding"
+        return None
+    if fields["eth_dst"] == SERVER_MAC and fields["dst_ip"] == SERVER_IP:
+        return "renewing"
     return None
 
 
@@ -220,7 +266,7 @@ def run(image, qemu, firmware, variables, timeout, cpu):
                             process.kill()
 
 
-def run_protocol(image, qemu, firmware, variables, timeout, cpu):
+def run_protocol(image, qemu, firmware, variables, timeout, cpu, renewal=False):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as endpoint:
         endpoint.bind(("127.0.0.1", 0))
         host_port = endpoint.getsockname()[1]
@@ -252,6 +298,12 @@ def run_protocol(image, qemu, firmware, variables, timeout, cpu):
                 xid = None
                 offered = False
                 acknowledged = False
+                renewal_t1_seen = False
+                renewal_t2_seen = False
+                renewal_t2_acked = False
+                renewal_after_rebind_seen = False
+                renewal_t1_count = 0
+                renewal_t2_count = 0
                 syn_sent = False
                 synack_seen = False
                 tcp_acked = False
@@ -273,21 +325,48 @@ def run_protocol(image, qemu, firmware, variables, timeout, cpu):
                                 sys.stdout.buffer.flush()
                             else:
                                 packet, _ = endpoint.recvfrom(2048)
-                                dhcp = dhcp_type(packet)
+                                dhcp = parse_dhcp_frame(packet)
                                 if dhcp:
-                                    xid, kind = dhcp
+                                    xid, kind = dhcp["xid"], dhcp["message_type"]
+                                    lease = 12 if renewal else 60
+                                    t1, t2 = (4, 8) if renewal else (None, None)
                                     if kind == 1:
-                                        reply = bootp_message(2, xid, GUEST_MAC)
+                                        reply = bootp_message(2, xid, GUEST_MAC, lease, t1, t2)
                                         endpoint.sendto(udp_frame(b"\xff" * 6, SERVER_MAC, SERVER_IP,
                                                                   0xffffffff, 67, 68, reply),
                                                         ("127.0.0.1", guest_port))
                                         offered = True
                                     elif kind == 3 and offered:
-                                        reply = bootp_message(5, xid, GUEST_MAC)
-                                        endpoint.sendto(udp_frame(b"\xff" * 6, SERVER_MAC, SERVER_IP,
-                                                                  0xffffffff, 67, 68, reply),
-                                                        ("127.0.0.1", guest_port))
-                                        acknowledged = True
+                                        if not acknowledged:
+                                            reply = bootp_message(5, xid, GUEST_MAC, lease, t1, t2)
+                                            endpoint.sendto(udp_frame(b"\xff" * 6, SERVER_MAC, SERVER_IP,
+                                                                      0xffffffff, 67, 68, reply),
+                                                            ("127.0.0.1", guest_port))
+                                            acknowledged = True
+                                        elif renewal:
+                                            phase = classify_dhcp_renewal(dhcp)
+                                            if phase == "renewing" and not renewal_t2_acked:
+                                                renewal_t1_seen = True
+                                                renewal_t1_count += 1
+                                            elif phase == "rebinding" and renewal_t1_seen:
+                                                renewal_t2_seen = True
+                                                renewal_t2_count += 1
+                                                reply = bootp_message(5, xid, GUEST_MAC, lease, t1, t2,
+                                                                      flags=dhcp["flags"])
+                                                endpoint.sendto(udp_frame(b"\xff" * 6, SERVER_MAC, SERVER_IP,
+                                                                          0xffffffff, 67, 68, reply),
+                                                                ("127.0.0.1", guest_port))
+                                                renewal_t2_acked = True
+                                            elif phase == "renewing" and renewal_t2_acked:
+                                                renewal_after_rebind_seen = True
+                                                print(
+                                                    "QEMU DHCP renewal verified: "
+                                                    f"T1 unicast ({renewal_t1_count} request(s)), "
+                                                    f"T2 broadcast ({renewal_t2_count} request(s)), "
+                                                    "rebinding ACK accepted, next lease reached T1",
+                                                    flush=True,
+                                                )
+                                                return
                                     continue
                                 fields = tcp_fields(packet)
                                 if not fields:
@@ -311,7 +390,7 @@ def run_protocol(image, qemu, firmware, variables, timeout, cpu):
                                 elif sport == 80 and dport == CLIENT_PORT and flags & 0x10:
                                     if ack == client_seq + 1 + len(get):
                                         tcp_acked = True
-                        if b"K18 ARM DHCP bound\r\n" in output and not syn_sent:
+                        if not renewal and b"K18 ARM DHCP bound\r\n" in output and not syn_sent:
                             options = b"\x02\x04\x05\xb4"
                             endpoint.sendto(tcp_frame(GUEST_MAC, HOST_MAC, HOST_IP, GUEST_IP,
                                                       CLIENT_PORT, 80, client_seq, 0, 0x02, options=options),
@@ -323,8 +402,10 @@ def run_protocol(image, qemu, firmware, variables, timeout, cpu):
                     dhcp_bound = b"K18 ARM DHCP bound\r\n" in output
                     tcp_connected = b"K18 ARM TCP connected\r\n" in output
                     raise RuntimeError(
-                        "DHCP/TCP timeout "
+                        f"{'DHCP T1/T2 renewal timeout' if renewal else 'DHCP/TCP timeout'} "
                         f"(offer={offered}, ack={acknowledged}, dhcp_bound={dhcp_bound}, "
+                        f"t1_unicast={renewal_t1_seen}, t2_broadcast={renewal_t2_seen}, "
+                        f"t2_acked={renewal_t2_acked}, next_t1={renewal_after_rebind_seen}, "
                         f"syn={syn_sent}, synack={synack_seen}, tcp_ack={tcp_acked}, "
                         f"connected={tcp_connected})"
                     )
@@ -349,11 +430,16 @@ def main():
     ))
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--cpu", default="cortex-a72")
-    parser.add_argument("--protocol", action="store_true", help="serve DHCP and complete a TCP/80 exchange")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--protocol", action="store_true", help="serve DHCP and complete a TCP/80 exchange")
+    mode.add_argument("--renewal", action="store_true", help="verify accelerated DHCP T1/T2 renewal and rebinding")
     args = parser.parse_args()
     try:
-        runner = run_protocol if args.protocol else run
-        runner(args.image, args.qemu, args.firmware, args.variables, args.timeout, args.cpu)
+        if args.protocol or args.renewal:
+            run_protocol(args.image, args.qemu, args.firmware, args.variables, args.timeout, args.cpu,
+                         renewal=args.renewal)
+        else:
+            run(args.image, args.qemu, args.firmware, args.variables, args.timeout, args.cpu)
     except (OSError, RuntimeError) as error:
         parser.exit(1, f"{error}\n")
 

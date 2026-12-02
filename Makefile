@@ -114,7 +114,7 @@ $(BUILD)/KERNEL-NET.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/test-virt
 $(BUILD)/test-network.o: src/kernel.c include/net.h include/virtio.h include/platform.h | $(BUILD)
 	$(CLANG) $(KERNEL_CFLAGS) -DK18_TEST_NET -c $< -o $@
 
-$(BUILD)/KERNEL-NETWORK.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/test-network.o $(BUILD)/fdt.o $(BUILD)/memory.o $(BUILD)/mmu.o $(BUILD)/timer.o $(BUILD)/virtio_mmio.o $(BUILD)/dma.o $(NET_OBJ)
+$(BUILD)/KERNEL-NETWORK.ELF: src/arm64/kernel.ld $(BUILD)/entry.o $(BUILD)/test-network.o $(BUILD)/fdt.o $(BUILD)/memory.o $(BUILD)/mmu.o $(BUILD)/timer.o $(BUILD)/virtio_mmio.o $(BUILD)/dma.o $(NET_OBJ) $(BUILD)/crypto-hash.o
 	$(LD_LLD) -pie --no-undefined --build-id=none -z max-page-size=1 -z noexecstack -T src/arm64/kernel.ld $(filter %.o,$^) -o $@
 	$(LLVM_STRIP) --strip-all $@
 
@@ -188,8 +188,8 @@ $(BUILD)/test_timer: test/test_timer.c src/timer.c include/platform.h | $(BUILD)
 $(BUILD)/test_virtqueue: test/test_virtqueue.c src/virtio_mmio.c src/dma.c include/virtio.h include/dma.h include/frame.h | $(BUILD)
 	$(HOST_CC) -DK18_VIRTIO_HOST_TEST -std=c11 -Wall -Wextra -Werror -Iinclude test/test_virtqueue.c src/virtio_mmio.c src/dma.c -o $@
 
-$(BUILD)/test_net: test/test_net.c $(NET_SRC) src/net/internal.h include/net.h include/frame.h include/virtio.h include/platform.h | $(BUILD)
-	$(HOST_CC) -DK18_NET_HOST_TEST -std=c11 -Wall -Wextra -Werror -Iinclude -Isrc/net test/test_net.c $(NET_SRC) -o $@
+$(BUILD)/test_net: test/test_net.c $(NET_SRC) src/crypto/hash.c src/net/internal.h include/net.h include/crypto.h include/frame.h include/virtio.h include/platform.h | $(BUILD)
+	$(HOST_CC) -DK18_NET_HOST_TEST -std=c11 -Wall -Wextra -Werror -Iinclude -Isrc/net test/test_net.c $(NET_SRC) src/crypto/hash.c -o $@
 
 $(BUILD)/test_crypto_hash: test/test_crypto_hash.c src/crypto/hash.c include/crypto.h | $(BUILD)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinclude $< src/crypto/hash.c -o $@

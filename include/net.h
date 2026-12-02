@@ -7,8 +7,9 @@
 
 enum { NET_TCP_SLOTS=4, NET_TCP_MSS=1200, NET_TCP_RX_BYTES=1024 };
 
-/* initial_sequence must come from the runtime random source before listening. */
-bool net_init(const uint8_t mac[6],uint32_t xid,uint32_t initial_sequence);
+/* cookie_key must be 32 unpredictable bytes from the runtime DRBG; initial_sequence must also be random. */
+bool net_init(const uint8_t mac[6],uint32_t xid,uint32_t initial_sequence,
+              const uint8_t cookie_key[32]);
 void net_input(const uint8_t *frame,size_t len);
 void net_poll(void);
 bool net_address(uint32_t *address,uint32_t *mask,uint32_t *gateway);

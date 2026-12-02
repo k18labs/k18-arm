@@ -14,6 +14,10 @@ repository at `k18-arm/`.
   device tree, exits boot services, and transfers control to a freestanding kernel.
 - The kernel owns memory protection, timers, entropy, virtio queues, and network protocol
   handling after the handoff. No firmware networking stack is used.
+- The TCP listener uses stateless SYN cookies authenticated with HMAC-SHA256 and a per-boot
+  32-byte key. A production `net_init` caller must obtain that key from the runtime DRBG;
+  never derive it from the DHCP transaction ID or initial sequence number. The current
+  QEMU protocol image uses an explicit deterministic test key and is not a production image.
 - The initial supported CPU feature set requires AArch64 AES and polynomial-multiply
   crypto instructions plus the RNDR instruction. The boot path must detect missing
   features and stop before serving TLS.

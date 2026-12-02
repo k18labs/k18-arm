@@ -11,10 +11,11 @@ bool net_has_address(void) { return net_ctx.address&&net_ctx.lease_expiry&&net_n
 bool net_emit(const uint8_t *bytes,size_t len) {
     struct frame f={(uint8_t *)bytes,len,len};return virtio_tx(&f);
 }
-bool net_init(const uint8_t mac[6],uint32_t xid,uint32_t initial_sequence) {
-    if(!mac||(mac[0]&1))return false;
+bool net_init(const uint8_t mac[6],uint32_t xid,uint32_t initial_sequence,const uint8_t cookie_key[32]) {
+    if(!mac||!cookie_key||(mac[0]&1))return false;
     uint8_t any=0;for(unsigned i=0;i<6;i++)any|=mac[i];if(!any)return false;
-    memset(&net_ctx,0,sizeof(net_ctx));memcpy(net_ctx.mac,mac,6);
+    uint8_t key_any=0;for(unsigned i=0;i<32;i++)key_any|=cookie_key[i];if(!key_any)return false;
+    memset(&net_ctx,0,sizeof(net_ctx));memcpy(net_ctx.mac,mac,6);memcpy(net_ctx.cookie_key,cookie_key,32);
     net_ctx.xid=xid;net_ctx.initial_sequence=initial_sequence;
     net_tcp_reset();net_dhcp_start();return true;
 }

@@ -61,7 +61,10 @@ static void network_protocol_smoke(const struct platform *platform) {
     for(size_t i=0;i<platform->device_count;i++)
         if(virtio_net_init(&platform->devices[i])){ready=true;break;}
     uint8_t mac[6];
-    if(!ready||!virtio_net_mac(mac)||!net_init(mac,0x12345678,0x10203040)) {
+    static const uint8_t test_cookie_key[32]={0x9d,0x27,0x8b,0xe4,0x61,0x03,0x55,0xa2,
+        0x16,0xc9,0x73,0x40,0xd8,0x2f,0x5b,0x91,0x34,0x6a,0x0c,0xf1,0x82,0x5e,0xb7,0x29,
+        0x43,0xdf,0x18,0x60,0xaa,0x35,0x07,0xce};
+    if(!ready||!virtio_net_mac(mac)||!net_init(mac,0x12345678,0x10203040,test_cookie_key)) {
         puts("K18 ARM network init failed\r\n");halt();
     }
     puts("K18 ARM network ready\r\n");

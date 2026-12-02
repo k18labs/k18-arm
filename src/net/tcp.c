@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "crypto.h"
 #include "platform.h"
 
 static void close_conn(struct net_conn *c) { memset(c,0,sizeof(*c)); }
@@ -10,24 +11,32 @@ static struct net_conn *lookup(uint32_t ip,uint16_t port) {
     }
     return NULL;
 }
-static bool emit_segment(struct net_conn *c,uint8_t flags,const uint8_t *data,size_t len,bool track) {
+static bool emit_segment_fields(struct net_conn *tracked,uint32_t peer_ip,uint16_t peer_port,
+                                const uint8_t peer_mac[6],uint32_t send_next,uint32_t recv_next,
+                                uint16_t rx_len,uint8_t flags,const uint8_t *data,size_t len) {
     if(len>NET_TCP_MSS||len>FRAME_MAX-ETH_LEN-IP_LEN-20)return false;
-    uint8_t segment[20+NET_TCP_MSS]={0};
-    net_put16(segment,(uint16_t)80);net_put16(segment+2,c->peer_port);
-    net_put32(segment+4,c->send_next);net_put32(segment+8,c->recv_next);
-    segment[12]=0x50;segment[13]=flags;
-    uint16_t window=(uint16_t)(NET_TCP_RX_BYTES-c->rx_len);net_put16(segment+14,window);
-    if(len)memcpy(segment+20,data,len);
-    net_put16(segment+16,net_tcp_checksum(net_ctx.address,c->peer_ip,segment,20+len));
+    size_t header_len=(flags&TCP_SYN)?24:20;
+    uint8_t segment[24+NET_TCP_MSS]={0};
+    net_put16(segment,(uint16_t)80);net_put16(segment+2,peer_port);
+    net_put32(segment+4,send_next);net_put32(segment+8,recv_next);
+    segment[12]=(uint8_t)((header_len/4)<<4);segment[13]=flags;
+    uint16_t window=(uint16_t)(NET_TCP_RX_BYTES-rx_len);net_put16(segment+14,window);
+    if(flags&TCP_SYN) { segment[20]=2;segment[21]=4;net_put16(segment+22,NET_TCP_MSS); }
+    if(len)memcpy(segment+header_len,data,len);
+    net_put16(segment+16,net_tcp_checksum(net_ctx.address,peer_ip,segment,header_len+len));
     uint8_t frame[FRAME_MAX];uint16_t id;net_poll_identification(&id);
-    size_t frame_len=net_build_ipv4(frame,c->peer_mac,c->peer_ip,IP_TCP,segment,20+len,id);
+    size_t frame_len=net_build_ipv4(frame,peer_mac,peer_ip,IP_TCP,segment,header_len+len,id);
     if(!frame_len||!net_emit(frame,frame_len))return false;
-    if(track) {
-        memcpy(c->pending,frame,frame_len);c->pending_len=(uint16_t)frame_len;
-        c->send_next+=(uint32_t)len+((flags&(TCP_SYN|TCP_FIN))?1u:0u);
-        c->deadline=net_now()+timer_ticks_from_ms(1000);c->retries=0;
+    if(tracked) {
+        memcpy(tracked->pending,frame,frame_len);tracked->pending_len=(uint16_t)frame_len;
+        tracked->send_next+=(uint32_t)len+((flags&(TCP_SYN|TCP_FIN))?1u:0u);
+        tracked->deadline=net_now()+timer_ticks_from_ms(1000);tracked->retries=0;
     }
     return true;
+}
+static bool emit_segment(struct net_conn *c,uint8_t flags,const uint8_t *data,size_t len,bool track) {
+    return emit_segment_fields(track?c:NULL,c->peer_ip,c->peer_port,c->peer_mac,
+                              c->send_next,c->recv_next,c->rx_len,flags,data,len);
 }
 static bool tcp_options_valid(const uint8_t *p,size_t len,uint16_t *mss) {
     bool saw_mss=false;*mss=536;
@@ -42,17 +51,70 @@ static bool tcp_options_valid(const uint8_t *p,size_t len,uint16_t *mss) {
     return true;
 }
 static void send_ack(struct net_conn *c) { (void)emit_segment(c,TCP_ACK,NULL,0,false); }
-static void accept_syn(const uint8_t *eth,uint32_t peer_ip,uint16_t peer_port,
-                       uint32_t seq,uint16_t window,uint16_t mss) {
+
+static const uint16_t cookie_mss[8]={1,64,256,536,576,896,1024,NET_TCP_MSS};
+static uint8_t cookie_mss_index(uint16_t mss) {
+    uint8_t index=0;
+    for(uint8_t i=1;i<8;i++)if(cookie_mss[i]<=mss)index=i;
+    return index;
+}
+static uint64_t cookie_epoch(void) {
+    uint64_t period=timer_ticks_from_ms(60000);
+    return period?net_now()/period:0;
+}
+static bool cookie_value(uint32_t peer_ip,uint16_t peer_port,uint32_t client_isn,
+                         uint64_t epoch,uint8_t mss_index,uint32_t *cookie) {
+    static const uint8_t domain[4]={'K','1','8','C'};
+    uint8_t input[33],digest[32];
+    memcpy(input,domain,sizeof(domain));
+    net_put32(input+4,net_ctx.address);net_put32(input+8,peer_ip);
+    net_put16(input+12,80);net_put16(input+14,peer_port);
+    net_put32(input+16,client_isn);net_put32(input+20,net_ctx.initial_sequence);
+    for(unsigned i=0;i<8;i++)input[24+i]=(uint8_t)(epoch>>(56-8*i));
+    input[32]=mss_index;
+    bool ok=arm_hmac_sha256(digest,net_ctx.cookie_key,sizeof(net_ctx.cookie_key),input,sizeof(input));
+    if(ok) {
+        uint32_t authenticator=(uint32_t)digest[0]<<16|(uint32_t)digest[1]<<8|digest[2];
+        *cookie=(authenticator<<8)|((uint32_t)(epoch&31u)<<3)|mss_index;
+    }
+    volatile uint8_t *wipe=input;for(size_t i=0;i<sizeof(input);i++)wipe[i]=0;
+    wipe=digest;for(size_t i=0;i<sizeof(digest);i++)wipe[i]=0;
+    return ok;
+}
+static bool cookie_validate(uint32_t peer_ip,uint16_t peer_port,uint32_t client_isn,
+                            uint32_t value,uint16_t *peer_mss) {
+    uint64_t current=cookie_epoch();uint8_t encoded_epoch=(uint8_t)((value>>3)&31u);
+    uint8_t index=(uint8_t)(value&7u);uint32_t expected;
+    for(uint64_t age=0;age<=2&&age<=current;age++) {
+        uint64_t epoch=current-age;
+        if((epoch&31u)!=encoded_epoch)continue;
+        if(cookie_value(peer_ip,peer_port,client_isn,epoch,index,&expected)&&
+           (expected>>8)==(value>>8)) {
+            *peer_mss=cookie_mss[index];return true;
+        }
+    }
+    return false;
+}
+static bool send_syn_cookie(const uint8_t *eth,uint32_t peer_ip,uint16_t peer_port,
+                            uint32_t client_isn,uint16_t mss) {
+    uint32_t cookie;uint8_t index=cookie_mss_index(mss);
+    if(!cookie_value(peer_ip,peer_port,client_isn,cookie_epoch(),index,&cookie))return false;
+    return emit_segment_fields(NULL,peer_ip,peer_port,eth+6,cookie,client_isn+1,0,
+                               TCP_SYN|TCP_ACK,NULL,0);
+}
+static struct net_conn *accept_cookie_ack(const uint8_t *eth,uint32_t peer_ip,uint16_t peer_port,
+                                          uint32_t seq,uint32_t ack,uint16_t window) {
+    if(!ack)return NULL;
+    uint16_t mss;
+    if(!cookie_validate(peer_ip,peer_port,seq-1,ack-1,&mss))return NULL;
     struct net_conn *c=NULL;
     for(unsigned i=0;i<NET_TCP_SLOTS;i++)if(net_ctx.conn[i].state==TCP_CLOSED){c=&net_ctx.conn[i];break;}
-    if(!c)return;
-    memset(c,0,sizeof(*c));c->state=TCP_SYN_RCVD;c->peer_ip=peer_ip;c->peer_port=peer_port;
-    c->peer_window=window;c->peer_mss=mss;memcpy(c->peer_mac,eth+6,6);c->recv_next=seq+1;
-    c->send_next=net_ctx.initial_sequence;c->send_una=c->send_next;
+    if(!c)return NULL;
+    memset(c,0,sizeof(*c));c->state=TCP_ESTABLISHED;c->peer_ip=peer_ip;c->peer_port=peer_port;
+    c->peer_window=window;c->peer_mss=mss;memcpy(c->peer_mac,eth+6,6);c->recv_next=seq;
+    c->send_next=ack;c->send_una=ack;
     c->idle_deadline=net_now()+timer_ticks_from_ms(60000);
-    net_ctx.initial_sequence+=0x10001u;
-    if(!emit_segment(c,TCP_SYN|TCP_ACK,NULL,0,true))close_conn(c);
+    return c;
 }
 void net_tcp_input(const uint8_t *eth,const uint8_t *ip,size_t ip_len) {
     if(ip_len<IP_LEN)return;size_t ihl=(ip[0]&15u)*4u;
@@ -66,20 +128,19 @@ void net_tcp_input(const uint8_t *eth,const uint8_t *ip,size_t ip_len) {
     if(local_port!=80||!peer_port)return;
     struct net_conn *c=lookup(peer_ip,peer_port);
     if(!c) {
-        if((flags&TCP_SYN)&&!(flags&(TCP_ACK|TCP_RST|TCP_FIN))&&net_ctx.address)
-            accept_syn(eth,peer_ip,peer_port,seq,window,peer_mss);
-        return;
+        if((flags&TCP_SYN)&&!(flags&(TCP_ACK|TCP_RST|TCP_FIN))&&net_ctx.address) {
+            (void)send_syn_cookie(eth,peer_ip,peer_port,seq,peer_mss);return;
+        }
+        if((flags&TCP_ACK)&&!(flags&(TCP_SYN|TCP_RST|TCP_FIN))&&net_ctx.address)
+            c=accept_cookie_ack(eth,peer_ip,peer_port,seq,ack,window);
+        if(!c)return;
     }
     if(flags&TCP_RST) {
         if(seq==c->recv_next)close_conn(c);
         return;
     }
-    if((flags&TCP_SYN)&&c->state==TCP_SYN_RCVD&&seq+1==c->recv_next) {
-        if(c->pending_len)(void)net_emit(c->pending,c->pending_len);
-        return;
-    }
-    if(c->state==TCP_SYN_RCVD&&(seq!=c->recv_next||!(flags&TCP_ACK)))return;
-    if(c->state!=TCP_SYN_RCVD&&(!(flags&TCP_ACK)||seq!=c->recv_next)) {
+    if(flags&TCP_SYN) { send_ack(c);return; }
+    if(!(flags&TCP_ACK)||seq!=c->recv_next) {
         if(flags&TCP_ACK)send_ack(c);
         return;
     }
@@ -90,12 +151,10 @@ void net_tcp_input(const uint8_t *eth,const uint8_t *ip,size_t ip_len) {
         if(delta>0) {
             c->send_una=ack;
             if(ack==c->send_next)c->pending_len=0;
-            if(c->state==TCP_SYN_RCVD&&ack==c->send_next)c->state=TCP_ESTABLISHED;
         }
         c->peer_window=window;
     }
     c->idle_deadline=net_now()+timer_ticks_from_ms(60000);
-    if(c->state==TCP_SYN_RCVD)return;
     if(payload_len) {
         size_t free_bytes=NET_TCP_RX_BYTES-c->rx_len;
         if(seq!=c->recv_next||payload_len>free_bytes){send_ack(c);return;}

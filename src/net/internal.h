@@ -11,7 +11,7 @@ enum { ETH_LEN=14, ETH_ARP=0x0806, ETH_IP=0x0800, IP_LEN=20,
        DHCP_OFFER=2, DHCP_REQUEST=3, DHCP_ACK=5, DHCP_NAK=6,
        DHCP_INIT=0, DHCP_SELECTING=1, DHCP_REQUESTING=2, DHCP_BOUND=3,
        DHCP_RENEWING=4, DHCP_REBINDING=5,
-       TCP_CLOSED=0,TCP_SYN_RCVD=1,TCP_ESTABLISHED=2,TCP_FIN_WAIT=3,
+       TCP_CLOSED=0,TCP_ESTABLISHED=1,TCP_FIN_WAIT=2,
        TCP_FIN=1,TCP_SYN=2,TCP_RST=4,TCP_PSH=8,TCP_ACK=16,
        FRAME_MAX=1518, RETRY_MAX=5 };
 
@@ -29,6 +29,7 @@ struct net_conn {
 
 struct net_context {
     uint8_t mac[6],server_mac[6];
+    uint8_t cookie_key[32];
     uint32_t xid,initial_sequence,address,mask,gateway,server_id;
     uint32_t lease_seconds;
     uint8_t dhcp_state,have_server_mac;

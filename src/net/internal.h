@@ -11,18 +11,26 @@ enum { ETH_LEN=14, ETH_ARP=0x0806, ETH_IP=0x0800, IP_LEN=20,
        DHCP_OFFER=2, DHCP_REQUEST=3, DHCP_ACK=5, DHCP_NAK=6,
        DHCP_INIT=0, DHCP_SELECTING=1, DHCP_REQUESTING=2, DHCP_BOUND=3,
        DHCP_RENEWING=4, DHCP_REBINDING=5,
-       TCP_CLOSED=0,TCP_ESTABLISHED=1,TCP_FIN_WAIT=2,
+       TCP_CLOSED=0,TCP_ESTABLISHED=1,TCP_CLOSE_WAIT=2,TCP_FIN_WAIT1=3,
+       TCP_FIN_WAIT2=4,TCP_CLOSING=5,TCP_LAST_ACK=6,TCP_TIME_WAIT=7,
        TCP_FIN=1,TCP_SYN=2,TCP_RST=4,TCP_PSH=8,TCP_ACK=16,
        FRAME_MAX=1518, RETRY_MAX=5 };
 
+struct net_tx_segment {
+    uint32_t seq;
+    uint16_t len;
+    uint8_t retries,sent;
+    uint64_t deadline;
+    uint8_t data[NET_TCP_MSS];
+};
+
 struct net_conn {
-    uint8_t state,retries;
+    uint8_t state,tx_head,tx_count,fin_sent,fin_acked,close_requested,fin_retries;
     uint8_t peer_mac[6];
     uint32_t peer_ip,recv_next,send_una,send_next;
     uint16_t peer_port,peer_window,peer_mss;
-    uint64_t deadline,idle_deadline;
-    uint8_t pending[FRAME_MAX];
-    uint16_t pending_len;
+    uint64_t deadline,idle_deadline,timewait_deadline;
+    struct net_tx_segment tx[NET_TCP_TX_SLOTS];
     uint8_t rx[NET_TCP_RX_BYTES];
     uint16_t rx_head,rx_len;
 };
@@ -63,6 +71,7 @@ void net_tcp_input(const uint8_t *eth,const uint8_t *ip,size_t ip_len);
 void net_tcp_poll(void);
 void net_tcp_reset(void);
 bool net_tcp_write_impl(unsigned slot,const uint8_t *bytes,size_t len);
+bool net_tcp_close_impl(unsigned slot);
 size_t net_tcp_read_impl(unsigned slot,uint8_t *bytes,size_t capacity);
 void net_ipv4_input(const uint8_t *eth,const uint8_t *ip,size_t len);
 bool net_send_ipv4(uint32_t dst,const uint8_t *dst_mac,uint8_t protocol,

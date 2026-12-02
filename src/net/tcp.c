@@ -27,16 +27,56 @@ static bool emit_segment_fields(struct net_conn *tracked,uint32_t peer_ip,uint16
     uint8_t frame[FRAME_MAX];uint16_t id;net_poll_identification(&id);
     size_t frame_len=net_build_ipv4(frame,peer_mac,peer_ip,IP_TCP,segment,header_len+len,id);
     if(!frame_len||!net_emit(frame,frame_len))return false;
-    if(tracked) {
-        memcpy(tracked->pending,frame,frame_len);tracked->pending_len=(uint16_t)frame_len;
-        tracked->send_next+=(uint32_t)len+((flags&(TCP_SYN|TCP_FIN))?1u:0u);
-        tracked->deadline=net_now()+timer_ticks_from_ms(1000);tracked->retries=0;
-    }
+    if(tracked)tracked->send_next+=(uint32_t)len+((flags&(TCP_SYN|TCP_FIN))?1u:0u);
     return true;
 }
 static bool emit_segment(struct net_conn *c,uint8_t flags,const uint8_t *data,size_t len,bool track) {
     return emit_segment_fields(track?c:NULL,c->peer_ip,c->peer_port,c->peer_mac,
                               c->send_next,c->recv_next,c->rx_len,flags,data,len);
+}
+static struct net_tx_segment *tx_at(struct net_conn *c,unsigned offset) {
+    return &c->tx[(c->tx_head+offset)%NET_TCP_TX_SLOTS];
+}
+static bool transmit_tx(struct net_conn *c,struct net_tx_segment *s,bool retry) {
+    if(!emit_segment_fields(NULL,c->peer_ip,c->peer_port,c->peer_mac,s->seq,c->recv_next,
+                            c->rx_len,TCP_ACK|TCP_PSH,s->data,s->len))return false;
+    s->sent=1;
+    if(retry)s->retries++;
+    s->deadline=net_now()+timer_ticks_from_ms(1000u<<(s->retries<5?s->retries:5));
+    return true;
+}
+static void tx_pump(struct net_conn *c) {
+    for(unsigned i=0;i<c->tx_count;i++) {
+        struct net_tx_segment *s=tx_at(c,i);
+        if(s->sent)continue;
+        uint32_t end=c->send_next+s->len;
+        if((int32_t)(end-(c->send_una+c->peer_window))>0)break;
+        s->seq=c->send_next;
+        if(!transmit_tx(c,s,false))break;
+        c->send_next=end;
+    }
+    if(c->close_requested&&!c->tx_count&&!c->fin_sent) {
+        uint8_t old=c->state;
+        if(emit_segment(c,TCP_ACK|TCP_FIN,NULL,0,true)) {
+            c->fin_sent=1;c->deadline=net_now()+timer_ticks_from_ms(1000);
+            c->state=old==TCP_CLOSE_WAIT?TCP_LAST_ACK:TCP_FIN_WAIT1;
+        }
+    }
+}
+static void tx_ack(struct net_conn *c,uint32_t ack) {
+    while(c->tx_count) {
+        struct net_tx_segment *s=tx_at(c,0);
+        if(!s->sent||(int32_t)(ack-(s->seq+s->len))<0) {
+            if(s->sent&&(int32_t)(ack-s->seq)>0) {
+                uint32_t trim=ack-s->seq;if(trim>s->len)trim=s->len;
+                for(uint32_t k=0;k<s->len-trim;k++)s->data[k]=s->data[k+trim];
+                s->len=(uint16_t)(s->len-trim);s->seq+=trim;
+            }
+            break;
+        }
+        memset(s,0,sizeof(*s));c->tx_head=(uint8_t)((c->tx_head+1)%NET_TCP_TX_SLOTS);c->tx_count--;
+    }
+    tx_pump(c);
 }
 static bool tcp_options_valid(const uint8_t *p,size_t len,uint16_t *mss) {
     bool saw_mss=false;*mss=536;
@@ -140,6 +180,9 @@ void net_tcp_input(const uint8_t *eth,const uint8_t *ip,size_t ip_len) {
         return;
     }
     if(flags&TCP_SYN) { send_ack(c);return; }
+    if(c->state==TCP_TIME_WAIT&&(flags&TCP_FIN)&&seq+payload_len+1==c->recv_next) {
+        c->timewait_deadline=net_now()+timer_ticks_from_ms(120000);send_ack(c);return;
+    }
     if(!(flags&TCP_ACK)||seq!=c->recv_next) {
         if(flags&TCP_ACK)send_ack(c);
         return;
@@ -148,11 +191,19 @@ void net_tcp_input(const uint8_t *eth,const uint8_t *ip,size_t ip_len) {
         int32_t delta=(int32_t)(ack-c->send_una);
         int32_t outstanding=(int32_t)(c->send_next-c->send_una);
         if(delta<0||delta>outstanding)return;
-        if(delta>0) {
-            c->send_una=ack;
-            if(ack==c->send_next)c->pending_len=0;
-        }
         c->peer_window=window;
+        if(delta>0) {
+            c->send_una=ack;tx_ack(c,ack);
+            if(c->fin_sent&&ack==c->send_next) {
+                c->fin_acked=1;
+                if(c->state==TCP_FIN_WAIT1)c->state=TCP_FIN_WAIT2;
+                else if(c->state==TCP_LAST_ACK)close_conn(c);
+                else if(c->state==TCP_CLOSING) {
+                    c->state=TCP_TIME_WAIT;c->timewait_deadline=net_now()+timer_ticks_from_ms(120000);
+                }
+            }
+        }
+        tx_pump(c);
     }
     c->idle_deadline=net_now()+timer_ticks_from_ms(60000);
     if(payload_len) {
@@ -164,17 +215,34 @@ void net_tcp_input(const uint8_t *eth,const uint8_t *ip,size_t ip_len) {
         c->rx_len+=(uint16_t)payload_len;c->recv_next+=(uint32_t)payload_len;
     }
     if(flags&TCP_FIN) {
-        if(seq+payload_len==c->recv_next){c->recv_next++;c->state=TCP_FIN_WAIT;
-            c->idle_deadline=net_now()+timer_ticks_from_ms(60000);}
+        if(seq+payload_len==c->recv_next){
+            c->recv_next++;
+            if(c->state==TCP_ESTABLISHED)c->state=TCP_CLOSE_WAIT;
+            else if(c->state==TCP_FIN_WAIT1)c->state=c->fin_acked?TCP_TIME_WAIT:TCP_CLOSING;
+            else if(c->state==TCP_FIN_WAIT2)c->state=TCP_TIME_WAIT;
+            if(c->state==TCP_TIME_WAIT)c->timewait_deadline=net_now()+timer_ticks_from_ms(120000);
+        }
         send_ack(c);
     } else if(payload_len)send_ack(c);
 }
 bool net_tcp_write_impl(unsigned slot,const uint8_t *bytes,size_t len) {
-    if(slot>=NET_TCP_SLOTS||(!bytes&&len)||!len||len>NET_TCP_MSS)return false;
+    if(slot>=NET_TCP_SLOTS||(!bytes&&len)||!len||len>(size_t)NET_TCP_TX_SLOTS*NET_TCP_MSS)return false;
     struct net_conn *c=&net_ctx.conn[slot];
-    if(c->state!=TCP_ESTABLISHED||c->pending_len||len>c->peer_window||len>c->peer_mss)return false;
+    if((c->state!=TCP_ESTABLISHED&&c->state!=TCP_CLOSE_WAIT)||c->close_requested)return false;
+    size_t mss=c->peer_mss;if(mss>NET_TCP_MSS)mss=NET_TCP_MSS;
+    size_t needed=(len+mss-1)/mss;if(!mss||needed>NET_TCP_TX_SLOTS-c->tx_count)return false;
+    size_t offset=0;
+    while(offset<len) {
+        struct net_tx_segment *s=tx_at(c,c->tx_count++);memset(s,0,sizeof(*s));
+        s->len=(uint16_t)((len-offset)>mss?mss:(len-offset));memcpy(s->data,bytes+offset,s->len);offset+=s->len;
+    }
     c->idle_deadline=net_now()+timer_ticks_from_ms(60000);
-    return emit_segment(c,TCP_ACK|TCP_PSH,bytes,len,true);
+    tx_pump(c);return true;
+}
+bool net_tcp_close_impl(unsigned slot) {
+    if(slot>=NET_TCP_SLOTS)return false;struct net_conn *c=&net_ctx.conn[slot];
+    if(c->state!=TCP_ESTABLISHED&&c->state!=TCP_CLOSE_WAIT)return false;
+    c->close_requested=1;tx_pump(c);return true;
 }
 size_t net_tcp_read_impl(unsigned slot,uint8_t *bytes,size_t capacity) {
     if(slot>=NET_TCP_SLOTS||(!bytes&&capacity))return 0;
@@ -189,11 +257,20 @@ void net_tcp_poll(void) {
     uint64_t now=net_now();
     for(unsigned i=0;i<NET_TCP_SLOTS;i++) {
         struct net_conn *c=&net_ctx.conn[i];if(c->state==TCP_CLOSED)continue;
+        if(c->state==TCP_TIME_WAIT){if(now>=c->timewait_deadline)close_conn(c);continue;}
         if(now>=c->idle_deadline){close_conn(c);continue;}
-        if(!c->pending_len||now<c->deadline)continue;
-        if(c->retries>=RETRY_MAX){close_conn(c);continue;}
-        (void)net_emit(c->pending,c->pending_len);c->retries++;
-        uint64_t delay=timer_ticks_from_ms(1000u<<(c->retries<5?c->retries:5));
-        c->deadline=now+delay;
+        tx_pump(c);
+        bool failed=false;
+        for(unsigned j=0;j<c->tx_count;j++) {
+            struct net_tx_segment *s=tx_at(c,j);if(!s->sent||now<s->deadline)continue;
+            if(s->retries>=RETRY_MAX){failed=true;break;}(void)transmit_tx(c,s,true);
+        }
+        if(failed){close_conn(c);continue;}
+        if(c->fin_sent&&!c->fin_acked&&now>=c->deadline) {
+            if(c->fin_retries>=RETRY_MAX){close_conn(c);continue;}
+            c->fin_retries++;(void)emit_segment_fields(NULL,c->peer_ip,c->peer_port,c->peer_mac,
+                c->send_next-1,c->recv_next,c->rx_len,TCP_ACK|TCP_FIN,NULL,0);
+            c->deadline=now+timer_ticks_from_ms(1000u<<(c->fin_retries<5?c->fin_retries:5));
+        }
     }
 }

@@ -45,6 +45,7 @@ size_t net_connection_count(void) {
 bool net_tcp_write(unsigned slot,const uint8_t *bytes,size_t len) {
     return net_tcp_write_impl(slot,bytes,len);
 }
+bool net_tcp_close(unsigned slot) { return net_tcp_close_impl(slot); }
 size_t net_tcp_read(unsigned slot,uint8_t *bytes,size_t capacity) {
     return net_tcp_read_impl(slot,bytes,capacity);
 }

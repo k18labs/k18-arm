@@ -10,7 +10,7 @@ static const uint8_t local_mac[6]={0x52,0x54,0,0x12,0x34,0x56};
 static const uint8_t peer_mac[6]={0x02,0xaa,0xbb,0xcc,0xdd,0xee};
 static const uint8_t cookie_key[32]={0x82,0x11,0x9a,0x44,0x65,0x2e,0x17,0x90,0x31,0xa5,0xdc,0x72,0x1b,0x06,0x4f,0xe8,
     0x5a,0xc3,0x20,0x9d,0x77,0x14,0xb6,0x03,0xe1,0x48,0x2c,0x95,0x6f,0xd0,0x39,0xab};
-enum { DHCP_OFFER=2,DHCP_ACK=5,TCP_SYN=2,TCP_ACK=0x10,TEST_FRAME_MAX=1518 };
+enum { DHCP_OFFER=2,DHCP_ACK=5,TCP_FIN=1,TCP_SYN=2,TCP_ACK=0x10,TEST_FRAME_MAX=1518 };
 static uint8_t sent[1600];static size_t sent_len;static uint64_t now_ms;
 bool virtio_net_mac(uint8_t mac[6]) { memcpy(mac,local_mac,6);return true; }
 bool virtio_tx(const struct frame *f) { if(!f||f->len>sizeof(sent))return false;memcpy(sent,f->data,f->len);sent_len=f->len;return true; }
@@ -186,6 +186,12 @@ static size_t tcp_syn_with_mss(uint8_t *frame,uint16_t source_port,uint32_t seq,
 static uint32_t tcp_sequence(const uint8_t *frame) {
     return (uint32_t)frame[38]<<24|(uint32_t)frame[39]<<16|(uint32_t)frame[40]<<8|frame[41];
 }
+static size_t tcp_packet_window(uint8_t *frame,uint32_t seq,uint32_t ack,uint16_t window) {
+    size_t n=tcp_packet(frame,seq,ack,TCP_ACK,NULL,0);uint8_t *tcp=frame+34;
+    tcp[14]=(uint8_t)(window>>8);tcp[15]=(uint8_t)window;tcp[16]=tcp[17]=0;
+    uint16_t sum=net_tcp_checksum(ip4(192,0,2,99),ip4(192,0,2,55),tcp,n-34);
+    tcp[16]=(uint8_t)(sum>>8);tcp[17]=(uint8_t)sum;return n;
+}
 static void test_tcp_syn_cookie_is_stateless_and_bound_to_tuple(void) {
     reset();acquire_lease();uint8_t f[96],reply[96];
     size_t n=tcp_packet(f,100,0,TCP_SYN,NULL,0);net_input(f,n);
@@ -211,8 +217,8 @@ static void test_tcp_syn_cookie_preserves_peer_mss_and_advertises_ours(void) {
     uint32_t cookie=tcp_sequence(sent);assert((cookie&7u)==4u); /* peer MSS 600 rounds down to 576 */
     n=tcp_packet_from(ack,12345,301,cookie+1,TCP_ACK,NULL,0);net_input(ack,n);
     assert(net_connection_count()==1);
-    uint8_t response[577]={0};assert(!net_tcp_write(0,response,sizeof(response)));
-    assert(net_tcp_write(0,response,576));
+    uint8_t response[577]={0};assert(net_tcp_write(0,response,sizeof(response)));
+    assert(tcp_sequence(sent)==cookie+1+576&&sent_len==14+20+20+1);
 }
 static void test_tcp_handshake_data_write_and_retransmit(void) {
     reset();acquire_lease();size_t n;
@@ -227,14 +233,70 @@ static void test_tcp_handshake_data_write_and_retransmit(void) {
     n=tcp_packet(syn,101,server_seq+1,0x18,body,sizeof(body)-1);net_input(syn,n);
     assert(net_tcp_read(0,got,sizeof(got))==sizeof(body)-1);assert(!memcmp(got,body,sizeof(body)-1));
     assert(net_tcp_write(0,(const uint8_t *)"ok",2));assert(sent_len>=56);
+    assert(net_tcp_write(0,(const uint8_t *)"busy",4));
     size_t saved_len=sent_len;uint8_t saved[1600];memcpy(saved,sent,saved_len);
     assert(net_checksum(sent+14,20)==0);
     assert(net_tcp_checksum(ip4(192,0,2,55),ip4(192,0,2,99),sent+34,sent_len-34)==0);
-    assert(!net_tcp_write(0,(const uint8_t *)"busy",4));
-    now_ms=1001;net_poll();assert(sent_len==saved_len&&!memcmp(sent,saved,saved_len)); /* timed retransmission */
+    now_ms=1001;net_poll();assert(sent_len==saved_len&&tcp_sequence(sent)==tcp_sequence(saved)); /* timed retransmission */
     n=tcp_packet(syn,(uint32_t)(101+sizeof(body)-1),server_seq+3,0x10,NULL,0);net_input(syn,n);
     assert(net_tcp_write(0,(const uint8_t *)"next",4));
     now_ms=62000;net_poll();assert(net_connection_count()==0); /* bounded idle slot lifetime */
+}
+static void test_tcp_stream_write_uses_peer_window(void) {
+    reset();acquire_lease();uint8_t f[1600],payload[4800];memset(payload,0x5a,sizeof(payload));
+    size_t n=tcp_syn_with_mss(f,12345,100,1200);net_input(f,n);uint32_t server=tcp_sequence(sent);
+    n=tcp_packet(f,101,server+1,TCP_ACK,NULL,0);net_input(f,n);
+    assert(net_tcp_write(0,payload,sizeof(payload)));
+    /* The advertised 4096-byte window carries three segments; the fourth waits. */
+    assert(tcp_sequence(sent)==server+1+2400);
+    assert(sent_len==14+20+20+1200);
+    /* Cumulative ACK advances the window and allows queued stream data to continue. */
+    n=tcp_packet_window(f,101,server+1+1200,0);net_input(f,n);
+    assert(tcp_sequence(sent)==server+1+2400); /* a shrunken window blocks the fourth segment */
+    n=tcp_packet_window(f,101,server+1+1200,4096);net_input(f,n);
+    assert(tcp_sequence(sent)==server+1+3600);
+    assert(sent_len==14+20+20+1200);
+}
+static void test_tcp_close_fin_time_wait_lifecycle(void) {
+    reset();acquire_lease();uint8_t f[96];size_t n=tcp_packet(f,100,0,TCP_SYN,NULL,0);
+    net_input(f,n);uint32_t server=tcp_sequence(sent);
+    n=tcp_packet(f,101,server+1,TCP_ACK,NULL,0);net_input(f,n);
+    assert(net_tcp_close(0));assert((sent[47]&(TCP_ACK|TCP_FIN))==(TCP_ACK|TCP_FIN));
+    uint32_t fin_seq=tcp_sequence(sent);
+    n=tcp_packet(f,101,fin_seq+1,TCP_ACK,NULL,0);net_input(f,n);
+    n=tcp_packet(f,101,fin_seq+1,TCP_ACK|TCP_FIN,NULL,0);net_input(f,n);
+    assert(net_connection_count()==1); /* TIME_WAIT retains the tuple for duplicate FINs. */
+    now_ms+=120000;net_poll();assert(net_connection_count()==0);
+}
+static void test_tcp_zero_window_stalls_and_resumes_stream(void) {
+    reset();acquire_lease();uint8_t f[1600],payload[32]={0};
+    size_t n=tcp_packet(f,100,0,TCP_SYN,NULL,0);net_input(f,n);uint32_t server=tcp_sequence(sent);
+    n=tcp_packet_window(f,101,server+1,0);net_input(f,n);size_t ack_len=sent_len;
+    assert(net_tcp_write(0,payload,sizeof(payload)));assert(sent_len==ack_len);
+    n=tcp_packet_window(f,101,server+1,64);net_input(f,n);
+    assert(sent_len==14+20+20+sizeof(payload));assert(tcp_sequence(sent)==server+1);
+}
+static void test_tcp_partial_ack_retransmits_only_unacked_suffix(void) {
+    reset();acquire_lease();uint8_t f[1600],payload[1200];memset(payload,0x37,sizeof(payload));
+    size_t n=tcp_syn_with_mss(f,12345,100,1200);net_input(f,n);uint32_t server=tcp_sequence(sent);
+    n=tcp_packet(f,101,server+1,TCP_ACK,NULL,0);net_input(f,n);
+    assert(net_tcp_write(0,payload,sizeof(payload)));
+    n=tcp_packet(f,101,server+1+500,TCP_ACK,NULL,0);net_input(f,n);
+    now_ms=1001;net_poll();assert(tcp_sequence(sent)==server+1+500);
+    assert(sent_len==14+20+20+700&&sent[54]==0x37);
+}
+static void test_tcp_peer_fin_drains_response_then_closes(void) {
+    reset();acquire_lease();uint8_t f[1600];size_t n=tcp_packet(f,100,0,TCP_SYN,NULL,0);
+    net_input(f,n);uint32_t server=tcp_sequence(sent);
+    n=tcp_packet(f,101,server+1,TCP_ACK,NULL,0);net_input(f,n);
+    n=tcp_packet(f,101,server+1,TCP_ACK|TCP_FIN,NULL,0);net_input(f,n);
+    assert(net_tcp_write(0,(const uint8_t *)"ok",2));uint32_t data_seq=tcp_sequence(sent);
+    assert(net_tcp_close(0));assert((sent[47]&TCP_FIN)==0); /* queued data drains first */
+    n=tcp_packet(f,102,data_seq+2,TCP_ACK,NULL,0);net_input(f,n);
+    assert((sent[47]&(TCP_ACK|TCP_FIN))==(TCP_ACK|TCP_FIN));
+    uint32_t fin_seq=tcp_sequence(sent);
+    n=tcp_packet(f,102,fin_seq+1,TCP_ACK,NULL,0);net_input(f,n);
+    assert(net_connection_count()==0); /* LAST_ACK closes directly after its ACK */
 }
 static void test_ipv4_bad_checksum_fragment_and_truncation(void) {
     reset();acquire_lease();uint8_t f[1600];size_t n=tcp_packet(f,100,0,TCP_SYN,NULL,0);
@@ -271,6 +333,11 @@ int main(void) {
     test_dhcp_offer_request_ack();test_dhcp_server_validation_and_timers();
     test_tcp_syn_cookie_is_stateless_and_bound_to_tuple();test_tcp_syn_cookie_preserves_peer_mss_and_advertises_ours();
     test_tcp_handshake_data_write_and_retransmit();
+    test_tcp_stream_write_uses_peer_window();
+    test_tcp_close_fin_time_wait_lifecycle();
+    test_tcp_zero_window_stalls_and_resumes_stream();
+    test_tcp_partial_ack_retransmits_only_unacked_suffix();
+    test_tcp_peer_fin_drains_response_then_closes();
     test_ipv4_bad_checksum_fragment_and_truncation();test_tcp_pool_is_bounded();
     puts("Ethernet, DHCP, IPv4, TCP, checksum tests passed");return 0;
 }

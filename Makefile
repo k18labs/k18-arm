@@ -3,15 +3,22 @@ LLD_LINK ?= lld-link
 LLVM_READOBJ ?= llvm-readobj
 BUILD ?= build
 
-ASM_OBJECTS := $(BUILD)/uefi_smoke.obj $(BUILD)/kernel_smoke.obj
+ASM_SOURCES := src/arm64/uefi_smoke.S src/arm64/kernel_smoke.S
+ASM_OBJECTS := $(patsubst src/arm64/%.S,$(BUILD)/%.obj,$(ASM_SOURCES))
 EFI_IMAGE := $(BUILD)/BOOTAA64.EFI
 EFI_MAP := $(BUILD)/BOOTAA64.map
 
 .DEFAULT_GOAL := asm-smoke
 .DELETE_ON_ERROR:
-.PHONY: asm-smoke
+.PHONY: asm-smoke check-assembly-only clean
 
 asm-smoke: $(EFI_IMAGE) $(EFI_MAP)
+
+check-assembly-only: asm-smoke
+	python3 tools/check_assembly_only.py --map "$(EFI_MAP)" $(foreach source,$(ASM_SOURCES),--source "$(source)") $(foreach object,$(ASM_OBJECTS),--object "$(object)")
+
+clean:
+	$(RM) $(ASM_OBJECTS) "$(EFI_IMAGE)" "$(EFI_MAP)"
 
 $(BUILD):
 	mkdir -p "$@"

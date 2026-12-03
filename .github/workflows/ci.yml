@@ -1,0 +1,34 @@
+name: Assembly boot smoke
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  boot:
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned LLVM, QEMU and AAVMF
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends make python3 \
+            clang-21=1:21.1.8-6ubuntu1 lld-21=1:21.1.8-6ubuntu1 llvm-21=1:21.1.8-6ubuntu1 \
+            qemu-system-arm=1:10.2.1+ds-1ubuntu3.3 qemu-efi-aarch64=2025.11-3ubuntu7.4
+          echo '/usr/lib/llvm-21/bin' >> "$GITHUB_PATH"
+      - name: Build, inspect, test and boot
+        run: |
+          make clean
+          make
+          make check-assembly-only
+          llvm-readobj --file-headers --coff-imports build/BOOTAA64.EFI
+          python3 -m unittest discover -s test -p 'test_*.py' -v
+          python3 tools/qemu_asm_smoke.py --efi build/BOOTAA64.EFI \
+            --firmware-code /usr/share/AAVMF/AAVMF_CODE.fd \
+            --firmware-vars /usr/share/AAVMF/AAVMF_VARS.fd
+      - name: Compare two clean builds
+        run: |
+          first=$(sha256sum build/BOOTAA64.EFI)
+          make clean && make
+          test "$first" = "$(sha256sum build/BOOTAA64.EFI)"

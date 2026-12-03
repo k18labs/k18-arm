@@ -44,9 +44,9 @@ if mode == 'oversized':
     for _ in range(128):
         sys.stdout.buffer.write(b'x' * 4096)
         sys.stdout.buffer.flush()
-if mode == 'late-output':
+if mode in ('late-output', 'late-fragment'):
     time.sleep(0.05)
-    print(os.environ['FAKE_QEMU_LATE_OUTPUT'], flush=True)
+    print(os.environ['FAKE_QEMU_LATE_OUTPUT'], end='' if mode == 'late-fragment' else '\\n', flush=True)
 time.sleep(20)
 """
 
@@ -160,18 +160,19 @@ class HandoffHarnessTests(unittest.TestCase):
                      for index, marker in enumerate(MARKERS)]
         for marker, lines in omissions:
             with self.subTest(missing=marker):
-                result = self.boot(lines, "exit")
+                result = self.boot(lines)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(marker, result.stderr)
 
-        result = self.boot((MARKERS[1], MARKERS[0], *MARKERS[2:]), "exit")
+        result = self.boot((MARKERS[1], MARKERS[0], *MARKERS[2:]))
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("out of order", result.stderr)
 
         for near_match in (MARKERS[-1] + " invalid", "invalid " + MARKERS[-1]):
             with self.subTest(near_match=near_match):
-                result = self.boot((*MARKERS[:-1], near_match), "exit")
+                result = self.boot((*MARKERS[:-1], near_match))
                 self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("output timed out", result.stderr)
                 self.assertIn(near_match, result.stderr)
 
     def test_qemu_early_exit_timeout_and_output_limit_fail(self):
@@ -190,6 +191,17 @@ class HandoffHarnessTests(unittest.TestCase):
                     self.assertIn(line, result.stderr)
                 self.assertLess(len(result.stderr.encode()), 66 * 1024)
                 self.assert_qemu_stopped()
+
+    def test_complete_markers_cannot_pass_after_qemu_exits(self):
+        read_boot_output = run_path(str(HARNESS))["read_boot_output"]
+        with subprocess.Popen(
+            [self.fake_qemu], stdout=subprocess.PIPE,
+            env={**os.environ, **self.qemu_env(MARKERS, "exit")},
+        ) as process:
+            # Wait first so this exercise does not depend on process scheduling.
+            self.assertEqual(process.wait(timeout=5), 9)
+            with self.assertRaisesRegex(RuntimeError, r"QEMU exited \(9\)"):
+                read_boot_output(process, 0.5, 0.3)
 
     def test_harness_stages_efi_and_kernel_names(self):
         result = self.boot(MARKERS, "verify-stage")
@@ -221,10 +233,11 @@ class HandoffHarnessTests(unittest.TestCase):
         self.assert_qemu_stopped()
 
         for marker in MARKERS[3:]:
-            with self.subTest(marker=marker):
-                with self.assertRaisesRegex(RuntimeError, f"forbidden boot marker: {marker}"):
-                    boot_fault("late-output", late_line=marker)
-                self.assert_qemu_stopped()
+            for mode in ("late-output", "late-fragment"):
+                with self.subTest(marker=marker, mode=mode):
+                    with self.assertRaisesRegex(RuntimeError, f"forbidden boot marker: {marker}"):
+                        boot_fault(mode, late_line=f"\x1b[32m{marker}\x1b[0m")
+                    self.assert_qemu_stopped()
 
         with self.assertRaisesRegex(RuntimeError, "exited"):
             boot_fault("exit")

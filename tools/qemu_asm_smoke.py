@@ -48,14 +48,28 @@ def read_boot_output(process, startup_timeout, output_timeout, *,
         captured = TERMINAL_ESCAPE.sub(b"", output).decode("utf-8", errors="replace")
         raise RuntimeError(f"{reason}\n{captured or '(no firmware output)'}")
 
+    def check_forbidden(line):
+        line = TERMINAL_ESCAPE.sub(b"", line).removesuffix(b"\r")
+        if line in forbidden_markers:
+            fail(f"QEMU emitted a forbidden boot marker: {line.decode()}")
+        return line
+
+    def finish():
+        # A forbidden marker is meaningful even without a final newline.
+        check_forbidden(pending_line)
+        status = process.poll()
+        if status is not None:
+            fail(f"QEMU exited ({status}) before the boot check completed")
+        return TERMINAL_ESCAPE.sub(b"", output)
+
     try:
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not selector.select(remaining):
-                    if require_halt and seen == len(expected_markers) and process.poll() is None:
-                        return TERMINAL_ESCAPE.sub(b"", output)
+                    if require_halt and seen == len(expected_markers):
+                        return finish()
                     fail(failure)
                 capacity = OUTPUT_LIMIT - len(output)
                 chunk = os.read(process.stdout.fileno(), min(4096, capacity + 1))
@@ -72,16 +86,14 @@ def read_boot_output(process, startup_timeout, output_timeout, *,
                     fail(f"QEMU exceeded the {OUTPUT_LIMIT}-byte output limit")
                 *lines, pending_line = (pending_line + chunk).split(b"\n")
                 for line in lines:
-                    line = TERMINAL_ESCAPE.sub(b"", line).removesuffix(b"\r")
-                    if line in forbidden_markers:
-                        fail(f"QEMU emitted a forbidden boot marker: {line.decode()}")
+                    line = check_forbidden(line)
                     if line in expected_markers:
                         if seen == len(expected_markers) or line != expected_markers[seen]:
                             fail(f"QEMU boot marker out of order: {line.decode()}")
                         seen += 1
                 # Fault checks observe the full output window to detect a later success marker.
                 if seen == len(expected_markers) and not require_halt:
-                    return TERMINAL_ESCAPE.sub(b"", output)
+                    return finish()
     except OSError as error:
         fail(f"could not read QEMU output: {error}")
 

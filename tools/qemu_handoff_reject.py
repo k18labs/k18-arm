@@ -54,6 +54,8 @@ def check_output(case, output):
         raise RuntimeError(f"missing {case} rejection: {expected[position:]!r}")
     if not returned:
         raise RuntimeError(f"missing firmware return evidence after {case} rejection")
+    if not fallback:
+        raise RuntimeError(f"missing AAVMF fallback invocation after {case} rejection")
     return output
 
 

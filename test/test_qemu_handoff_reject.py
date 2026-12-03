@@ -24,12 +24,12 @@ class RejectionTests(unittest.TestCase):
         ), 1):
             lines = [*prefix[:n], marker]
             good = b"\r\n".join(lines) + b"\r\n"
-            reject.check_output(case, good + RETURN)
+            reject.check_output(case, good + RETURN + good + FALLBACK_RETURN)
             for bad in (good.replace(marker, marker + b" extra"), good + prefix[0],
                         good + b"K18 ARM kernel entry v1\n", good + b"K18 ARM diagnostic UART ready",
                         good + b"K18 ARM EBS trace ...\n", b"\n".join(lines[1:]) + b"\n"):
                 with self.subTest(case=case, bad=bad), self.assertRaises(RuntimeError):
-                    reject.check_output(case, bad + RETURN)
+                    reject.check_output(case, good + RETURN + bad + FALLBACK_RETURN)
 
     def test_tamper_stages_one_changed_byte_preserving_input(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -42,7 +42,11 @@ class RejectionTests(unittest.TestCase):
             self.assertEqual(original.read_bytes(), b"independent finalized kernel")
             self.assertFalse(staged.exists())
 
-    def test_aavmf_can_retry_the_image_after_it_returns_load_error(self):
+    def test_first_rejection_and_load_error_without_fallback_are_incomplete(self):
+        with self.assertRaisesRegex(RuntimeError, "missing.*fallback"):
+            reject.check_output("tamper", BOOT + RETURN)
+
+    def test_aavmf_retry_requires_both_firmware_returns(self):
         reject.check_output("tamper", BOOT + RETURN + BOOT + FALLBACK_RETURN)
         for output in (BOOT, BOOT + RETURN.rstrip(), BOOT + FALLBACK_RETURN, RETURN + BOOT,
                        BOOT + BOOT, BOOT + RETURN + BOOT, BOOT + RETURN + BOOT + FALLBACK_RETURN.rstrip(),
@@ -70,7 +74,7 @@ class RejectionTests(unittest.TestCase):
     def test_kernel_marker_queued_at_cutoff_rejects_even_without_a_newline(self):
         # The short initial read ends at the return line. Everything following
         # it is already queued when the clock reaches the observation deadline.
-        first = BOOT + RETURN
+        first = BOOT + RETURN + BOOT + FALLBACK_RETURN
         output = first + b"ordinary firmware output\n" * 50 + b"K18 ARM kernel entry v1"
         program = "import os,sys,time; os.write(1,sys.argv[1].encode()); time.sleep(3)"
         with subprocess.Popen([sys.executable, "-c", program, output.decode()],

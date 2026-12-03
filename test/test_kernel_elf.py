@@ -121,13 +121,18 @@ class KernelElfTests(unittest.TestCase):
         )
 
     def test_rejects_bad_entry_or_missing_executable_load(self):
-        for entry in (0x3fff, 0x4004, 0x5000, 0x6000):
+        for entry in (0x3ffc, 0x4004, 0x5000, 0x6000):
             with self.subTest(entry=entry):
                 self.assert_rejected("entry", elf_fixture(RX_LOAD, RW_LOAD, entry=entry))
         self.assert_rejected("entry", elf_fixture(RW_LOAD, entry=0x6000))
         self.assert_rejected(
             "entry", elf_fixture(with_fields(RX_LOAD, memsz=0x1000), entry=0x4004),
         )
+
+    def test_rejects_misaligned_entry_inside_executable_data(self):
+        for entry in (0x4001, 0x4002, 0x4003):
+            with self.subTest(entry=entry):
+                self.assert_rejected("entry", elf_fixture(RX_LOAD, entry=entry))
 
     def test_rejects_writable_executable_load(self):
         self.assert_rejected(
@@ -204,6 +209,13 @@ class KernelElfTests(unittest.TestCase):
         self.assert_rejected("file_size", data, max_file_bytes=len(data) - 1)
         self.check(data, max_file_bytes=len(data))
         self.assert_rejected("file_size", b"")
+
+    def test_rejects_invalid_limit_before_opening_path(self):
+        for limit in (-2, 0, False, True, 1.5, "16", None, sys.maxsize):
+            with self.subTest(limit=limit):
+                with self.assertRaises(ElfError) as raised:
+                    check_kernel_elf(self.path, max_file_bytes=limit)
+                self.assertEqual(raised.exception.code, "file_limit")
 
     def test_rejects_oversized_span_and_accepts_exact_limit(self):
         data = elf_fixture(RX_LOAD, RW_LOAD)

@@ -95,6 +95,8 @@ def check_dynamic(data, offset, filesz, memsz):
 
 def check_kernel_elf(path, max_file_bytes=MAX_FILE_BYTES, max_span_bytes=MAX_SPAN_BYTES) -> ElfLayout:
     """Return the loader layout for an ELF file or raise ElfError."""
+    if type(max_file_bytes) is not int or not 1 <= max_file_bytes < sys.maxsize:
+        raise ElfError("file_limit", "max_file_bytes must be a positive integer below sys.maxsize")
     try:
         with Path(path).open("rb") as source:
             data = source.read(max_file_bytes + 1)
@@ -128,6 +130,8 @@ def check_kernel_elf(path, max_file_bytes=MAX_FILE_BYTES, max_span_bytes=MAX_SPA
     if phoff < ehsize:
         raise ElfError("ph_bounds", "program headers overlap the ELF header")
     table_end = checked_end(phoff, phnum * phentsize, len(data), "ph_bounds")
+    if entry & 3:
+        raise ElfError("entry", "AArch64 entry must be 4-byte aligned")
 
     load_ranges = []
     has_entry = False

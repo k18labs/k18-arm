@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -64,13 +65,16 @@ class RunnerTests(unittest.TestCase):
         self.fake_qemu = root / "qemu"
         self.fake_qemu.write_text(textwrap.dedent("""\
             #!/usr/bin/env python3
-            import os, sys, time
+            import json, os, sys, time
             from pathlib import Path
             disk = Path(next(arg.split("file=fat:")[1] for arg in sys.argv if "file=fat:" in arg))
             assert [p.relative_to(disk).as_posix() for p in disk.rglob("*") if p.is_file()] == [
                 "EFI/BOOT/BOOTAA64.EFI"]
             assert (disk / "EFI/BOOT/BOOTAA64.EFI").read_bytes() == b"test EFI"
             print(os.environ["SERIAL"], end="", flush=True)
+            for fragment in json.loads(os.environ["LATER"]):
+                time.sleep(0.05)
+                print(fragment, end="", flush=True)
             if os.environ["STALL"] == "1":
                 time.sleep(10)
             sys.exit(9)
@@ -79,9 +83,10 @@ class RunnerTests(unittest.TestCase):
         self.command = [sys.executable, RUNNER, "--efi", image, "--qemu", self.fake_qemu,
                         "--firmware-code", code, "--firmware-vars", variables, "--timeout", "0.5"]
 
-    def boot(self, output, stall=True):
+    def boot(self, output, stall=True, later=()):
         return subprocess.run(self.command, text=True, capture_output=True, timeout=5,
-                              env={**os.environ, "SERIAL": output, "STALL": str(int(stall))})
+                              env={**os.environ, "SERIAL": output, "STALL": str(int(stall)),
+                                   "LATER": json.dumps(later)})
 
     def test_boot_stages_only_the_efi_and_accepts_a_complete_marker(self):
         result = self.boot(f"booting\r\n\x1b[32m{PASS}\x1b[0m\r\n")
@@ -107,6 +112,26 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("exited", result.stderr)
         self.assertIn(PASS, result.stderr)
+
+    def test_observes_fragmented_failure_after_pass(self):
+        for ending in ("\r\n", ""):
+            with self.subTest(ending=ending):
+                result = self.boot(f"{PASS}\r\n", later=(FAIL[:8], FAIL[8:] + ending))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(FAIL, result.stderr)
+
+    def test_rejects_duplicate_pass(self):
+        for first, later in ((f"{PASS}\n{PASS}\n", ()), (f"{PASS}\n", (PASS + "\n",)),
+                             (f"{PASS}\n", (PASS,))):
+            with self.subTest(first=first, later=later):
+                result = self.boot(first, later=later)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("duplicate", result.stderr)
+
+    def test_rejects_exit_after_pass(self):
+        result = self.boot(f"{PASS}\n", later=("returning\n",), stall=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("exited", result.stderr)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,16 @@ k18_elf_validate_test:
     ldr     w9, [x20, #12]
     cbnz    w9, .Laccepted
     cbz     x0, .Lfailed
+    // All five words must retain the all-ones poison after rejection.
+    ldp     x9, x10, [sp, #48]
+    ldp     x11, x12, [sp, #64]
+    ldr     x13, [sp, #80]
+    and     x9, x9, x10
+    and     x11, x11, x12
+    and     x9, x9, x11
+    and     x9, x9, x13
+    cmn     x9, #1
+    b.ne    .Lfailed
     b       .Lnext
 .Laccepted:
     cbnz    x0, .Lfailed

@@ -1,12 +1,26 @@
-# Assembly-first architecture
+# K18 ARM Phase 1 architecture
 
-The build produces one AArch64 PE/COFF EFI application. Clang's integrated assembler emits one COFF object per explicitly listed assembly unit. LLD links the objects with `efi_main` as the entry point, the EFI application subsystem, a zero timestamp and default libraries disabled. The build checks each object's machine type. The build derives the complete object list from the declared assembly sources and writes it to `BOOTAA64.rsp`. LLD reads its object inputs from that file. The guard checks each response-file path against the expected build directory and source stem, then compares the map's symbol origins with the same list.
+K18 ARM is being rebuilt as a fully assembly-written AArch64 product. The shipped EFI application and kernel are assembled from hand-written `.S` sources; Python and shell are used only for build, fixture, and test tooling. Clang is used as an assembler driver, not as a C compiler. The pinned LLVM/LLD build emits an AArch64 EFI PE/COFF application and a relocation-free AArch64 ELF64 PIE kernel.
 
-## Firmware call sequence
+## Boot flow
 
-1. AAVMF loads `EFI/BOOT/BOOTAA64.EFI`. At entry, x0 holds the image handle and x1 holds the system table.
-2. `efi_main` checks the system table, console output protocol and OutputString pointers. A null pointer returns EFI_LOAD_ERROR.
-3. The entry prints the first UTF-16 console line and calls `kernel_smoke` with the system table in x0 and the console pointer in x1.
-4. The stub prints its marker through the firmware console and returns. The entry prints the success marker and returns EFI_SUCCESS.
+1. AAVMF starts `EFI/BOOT/BOOTAA64.EFI` on the QEMU `virt` test platform.
+2. The loader opens `KERNEL.ELF` on its own boot volume, reads it within a 16 MiB bound, hashes the complete raw file with the assembly SHA-256 routine, and compares all digest bytes with the pin embedded in the EFI image.
+3. The shared assembly ELF validator accepts only the restricted ELF64 little-endian AArch64 `ET_DYN` form. It rejects interpreter/TLS/dynamic relocations, invalid bounds, and writable-executable segments. The loader allocates and zeroes the validated span, copies file-backed segment bytes, and synchronizes the instruction cache.
+4. Before `ExitBootServices`, the loader validates and copies the bounded FDT when present, builds boot-info v1, and prepares the private kernel and exception stacks. It obtains a fresh memory-map key and uses bounded retry rules when firmware returns `EFI_INVALID_PARAMETER`.
+5. After a successful exit, the loader makes no further firmware calls. It cleans retained ranges, normalizes EL1/EL2 state, masks interrupts, and enters the kernel at EL1h. At the first instruction x0 points to boot-info, x1–x29 are zero, x30 points to the EFI return trap, and SP is aligned.
+6. The kernel validates its entry state and boot-info fields, checks x30 against the retained EFI LoaderCode range and the return-trap instructions, installs the 16-slot EL1 vector table, and prints a bounded diagnostic on the test UART. Synchronous exceptions write the 48-byte terminal fault record before output and then halt.
 
-Firmware retains ownership throughout this call. The smoke test observes console output. Firmware handoff, exception handling, independent kernel execution and services require separate implementations. [Roadmap](roadmap.md)
+The ABI layout and exact handoff contract are in [`boot_abi.inc`](../src/arm64/boot_abi.inc). The approved implementation design is in [`firmware-handoff-design.md`](superpowers/specs/2026-12-03-firmware-handoff-design.md).
+
+## Current platform limits
+
+Phase 1 has been validated on QEMU `virt` with AAVMF. Its temporary serial profile uses the PL011 at `0x09000000`, and its early kernel runs with translation and caches disabled. It is not physical-board support. It does not establish Secure Boot, release signing, anti-rollback, generic UEFI device discovery, W^X page mappings, or a performance claim. Phase 2 must add validated FDT-based platform discovery, memory management, page tables, proper MMIO/cache attributes, and a timer before network DMA work begins.
+
+## Build and verification
+
+`make` builds the normal source artifacts. `make check` runs host and QEMU checks for the EFI/kernel build, SHA-256 vectors, standalone ELF validation, normal handoff, rejection cases, stale-map retries, and terminal exceptions. See the repository [README](../README.md) for pinned tools and commands. Tests and test-only firmware variants live below `build/phase1/` and are not linked into the normal product.
+
+## Full product roadmap
+
+The current milestone is the firmware handoff and terminal exception base. The remaining target includes an assembly FDT parser, fixed allocator, MMU and W^X mappings, timer, FDT-discovered virtio networking, DHCP, IPv4/IPv6 TCP, cryptography, TLS 1.3, HTTP content service, and later multicore workers. The sequence and acceptance evidence are tracked in the [roadmap](roadmap.md). Passing Phase 1 does not mean these features are implemented.

@@ -1,7 +1,7 @@
-# AArch64 assembly
+# AArch64 product sources
 
-`uefi_smoke.S` exports the PE entry point `efi_main`. It checks firmware console pointers, prints the entry and success lines, and preserves the system table and console across calls in callee-saved registers.
+The normal product is assembled from `sha256.S`, `elf_validate.S`, and `uefi_handoff.S` into the AArch64 EFI application, plus `kernel_entry.S`, `exception_vectors.S`, and `pl011_diag.S` into `KERNEL.ELF`. `kernel.ld` defines a relocation-free, read-only executable ELF image. `boot_abi.inc` is the shared boot-info and terminal-record layout.
 
-`kernel_smoke.S` exports the linked function `kernel_smoke`. It receives the system table in x0 and the console pointer in x1, invokes OutputString with a UTF-16 marker and returns to its caller. Both functions keep the stack 16-byte aligned across calls.
+`kernel_fault_test.S`, SHA known-answer wrappers, ELF fixture wrappers, loader trace variants, and FDT test variants are test-only. `make test-artifacts` writes them under `build/phase1/`; they are not inputs to the normal EFI or kernel links.
 
-Build from the repository root with `make`. Run `make check-assembly-only` to check the link response file and symbol map against the Makefile's declared assembly inputs. [Firmware call sequence](../../docs/architecture.md)
+Build from the repository root with the pinned LLVM 21.1.8 toolchain. `make` produces the normal EFI and kernel artifacts. `make check-assembly-only kernel-elf-check` verifies link provenance and ELF constraints. `make check` runs the host suite and QEMU/AAVMF acceptance matrix. See the root [README](../../README.md) and [architecture](../../docs/architecture.md) for supported behavior and platform limits.

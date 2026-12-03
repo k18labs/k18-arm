@@ -1,41 +1,128 @@
 CLANG ?= clang
 LLD_LINK ?= lld-link
+LD_LLD ?= ld.lld
+LLVM_READELF ?= llvm-readelf
 LLVM_READOBJ ?= llvm-readobj
+PYTHON ?= python3
+QEMU ?= qemu-system-aarch64
+FIRMWARE_CODE ?= /usr/share/AAVMF/AAVMF_CODE.fd
+FIRMWARE_VARS ?= /usr/share/AAVMF/AAVMF_VARS.fd
 BUILD ?= build
 
-ASM_SOURCES := src/arm64/uefi_smoke.S src/arm64/kernel_smoke.S
-ASM_OBJECTS := $(patsubst src/arm64/%.S,$(BUILD)/%.obj,$(ASM_SOURCES))
-EFI_IMAGE := $(BUILD)/BOOTAA64.EFI
-EFI_MAP := $(BUILD)/BOOTAA64.map
-EFI_RESPONSE := $(BUILD)/BOOTAA64.rsp
+PHASE1_BUILD := $(BUILD)/phase1
+PRODUCT_DIR := $(PHASE1_BUILD)/product
+EFI_IMAGE := $(PRODUCT_DIR)/BOOTAA64.EFI
+KERNEL_ELF := $(PRODUCT_DIR)/KERNEL.ELF
+TEST_EFI := $(PHASE1_BUILD)/sha256/BOOTAA64.EFI
+ELF_TEST_EFI := $(PHASE1_BUILD)/elf_validate/BOOTAA64.EFI
+FAULT_EFI := $(PHASE1_BUILD)/fault/BOOTAA64.EFI
+FAULT_KERNEL := $(PHASE1_BUILD)/fault/KERNEL.ELF
 
-.DEFAULT_GOAL := asm-smoke
+.DEFAULT_GOAL := all
 .DELETE_ON_ERROR:
-.PHONY: asm-smoke check-assembly-only clean
+.PHONY: all asm-smoke product check-assembly-only kernel-elf-check test-artifacts \
+	host-check sha256-check elf-validator-check qemu-check qemu-kernel-tamper-check \
+	qemu-handoff-reject-check qemu-stale-map-check qemu-fault-check qemu-el2-check \
+	qemu-vhe-check check reproduce-check clean
 
-asm-smoke: $(EFI_IMAGE) $(EFI_MAP)
+all: product
+asm-smoke: product
+product:
+	BUILD="$(BUILD)" CLANG="$(CLANG)" LLD_LINK="$(LLD_LINK)" LD_LLD="$(LD_LLD)" \
+	LLVM_READELF="$(LLVM_READELF)" LLVM_READOBJ="$(LLVM_READOBJ)" PYTHON="$(PYTHON)" \
+		bash tools/build_phase1.sh product
 
-check-assembly-only: asm-smoke
-	python3 tools/check_assembly_only.py --response-file "$(EFI_RESPONSE)" --map "$(EFI_MAP)" $(foreach source,$(ASM_SOURCES),--source "$(source)")
+check-assembly-only: product
+	$(PYTHON) tools/check_assembly_only.py --response-file "$(PRODUCT_DIR)/BOOTAA64.rsp" \
+		--map "$(PRODUCT_DIR)/BOOTAA64.map" --source src/arm64/sha256.S \
+		--source src/arm64/elf_validate.S --source src/arm64/uefi_handoff.S
+
+kernel-elf-check: product
+	$(PYTHON) tools/check_kernel_elf.py "$(KERNEL_ELF)"
+	$(LLVM_READELF) -h -l -r "$(KERNEL_ELF)"
+	@if $(LLVM_READELF) --symbols "$(KERNEL_ELF)" | grep -Eq 'UND[[:space:]]+[^[:space:]]'; then \
+		echo 'kernel ELF has undefined symbols' >&2; exit 1; fi
+	@if $(LLVM_READELF) -l "$(KERNEL_ELF)" | grep -E 'LOAD.*RWE'; then \
+		echo 'kernel ELF contains a writable and executable segment' >&2; exit 1; fi
+
+test-artifacts: product
+	BUILD="$(BUILD)" CLANG="$(CLANG)" LLD_LINK="$(LLD_LINK)" LD_LLD="$(LD_LLD)" \
+	LLVM_READELF="$(LLVM_READELF)" LLVM_READOBJ="$(LLVM_READOBJ)" PYTHON="$(PYTHON)" \
+		bash tools/build_phase1.sh tests
+
+host-check:
+	$(PYTHON) -m unittest discover -s test -p 'test_*.py' -v
+
+sha256-check: test-artifacts
+	$(PYTHON) tools/qemu_sha256_smoke.py --efi "$(TEST_EFI)" --qemu "$(QEMU)" \
+		--firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+elf-validator-check: test-artifacts
+	$(PYTHON) tools/qemu_elf_validate_smoke.py --efi "$(ELF_TEST_EFI)" --qemu "$(QEMU)" \
+		--firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+qemu-check: product
+	$(PYTHON) tools/qemu_asm_smoke.py --efi "$(EFI_IMAGE)" --kernel "$(KERNEL_ELF)" \
+		--qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+qemu-kernel-tamper-check: product
+	$(PYTHON) tools/qemu_handoff_reject.py --case tamper --efi "$(EFI_IMAGE)" \
+		--kernel "$(KERNEL_ELF)" --qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" \
+		--firmware-vars "$(FIRMWARE_VARS)"
+
+qemu-handoff-reject-check: test-artifacts
+	$(PYTHON) tools/qemu_handoff_reject.py --case invalid-elf \
+		--efi "$(PHASE1_BUILD)/invalid-elf/BOOTAA64.EFI" \
+		--kernel "$(PHASE1_BUILD)/invalid-elf/KERNEL.ELF" --qemu "$(QEMU)" \
+		--firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+	@set -e; for n in 2 3 4 5 6 8 9 10 11 12 13 19; do \
+		$(PYTHON) tools/qemu_handoff_reject.py --case invalid-fdt \
+			--efi "$(PHASE1_BUILD)/fdt-$$n/BOOTAA64.EFI" --kernel "$(KERNEL_ELF)" \
+			--qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" \
+			--firmware-vars "$(FIRMWARE_VARS)"; \
+	done
+	@set -e; for n in 15 16; do \
+		$(PYTHON) tools/qemu_handoff_reject.py --case fdt-service-error \
+			--efi "$(PHASE1_BUILD)/fdt-$$n/BOOTAA64.EFI" --kernel "$(KERNEL_ELF)" \
+			--qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" \
+			--firmware-vars "$(FIRMWARE_VARS)"; \
+	done
+	@set -e; for n in 1 7 14 17 18; do \
+		$(PYTHON) tools/qemu_asm_smoke.py --efi "$(PHASE1_BUILD)/fdt-$$n/BOOTAA64.EFI" \
+			--kernel "$(KERNEL_ELF)" --qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" \
+			--firmware-vars "$(FIRMWARE_VARS)"; \
+	done
+
+qemu-stale-map-check: test-artifacts
+	$(PYTHON) tools/qemu_stale_map_smoke.py --mode recover-once \
+		--efi "$(PHASE1_BUILD)/stale-recover-once/BOOTAA64.EFI" --kernel "$(KERNEL_ELF)" \
+		--qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+	$(PYTHON) tools/qemu_stale_map_smoke.py --mode exhaustion \
+		--efi "$(PHASE1_BUILD)/stale-exhaustion/BOOTAA64.EFI" --kernel "$(KERNEL_ELF)" \
+		--qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+qemu-fault-check: test-artifacts
+	$(PYTHON) tools/qemu_fault_smoke.py --efi "$(FAULT_EFI)" --kernel "$(FAULT_KERNEL)" \
+		--qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+qemu-el2-check: test-artifacts
+	K18_QEMU="$(QEMU)" $(PYTHON) tools/qemu_asm_smoke.py --efi "$(PHASE1_BUILD)/el2/BOOTAA64.EFI" \
+		--kernel "$(KERNEL_ELF)" --qemu "$(PHASE1_BUILD)/qemu-el2" \
+		--firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+qemu-vhe-check: test-artifacts
+	K18_QEMU="$(QEMU)" $(PYTHON) tools/qemu_asm_smoke.py --efi "$(PHASE1_BUILD)/el2/BOOTAA64.EFI" \
+		--kernel "$(KERNEL_ELF)" --qemu "$(PHASE1_BUILD)/qemu-vhe" \
+		--firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+check: check-assembly-only kernel-elf-check host-check sha256-check elf-validator-check \
+	qemu-check qemu-kernel-tamper-check qemu-handoff-reject-check qemu-stale-map-check \
+	qemu-fault-check qemu-el2-check qemu-vhe-check
+
+reproduce-check: product
+	@first=$$(sha256sum "$(EFI_IMAGE)" "$(KERNEL_ELF)"); \
+	$(MAKE) clean; $(MAKE) product; \
+	test "$$first" = "$$(sha256sum "$(EFI_IMAGE)" "$(KERNEL_ELF)")"
 
 clean:
-	$(RM) $(ASM_OBJECTS) "$(EFI_IMAGE)" "$(EFI_MAP)" "$(EFI_RESPONSE)"
-
-$(BUILD):
-	mkdir -p "$@"
-
-$(BUILD)/%.obj: src/arm64/%.S | $(BUILD)
-	$(CLANG) --target=aarch64-unknown-windows -fintegrated-as -c "$<" -o "$@"
-
-$(EFI_RESPONSE): Makefile | $(BUILD)
-	printf '"%s"\n' $(foreach object,$(ASM_OBJECTS),"$(object)") > "$@"
-
-$(EFI_IMAGE) $(EFI_MAP) &: $(ASM_OBJECTS) $(EFI_RESPONSE) Makefile
-	@set -e; for object in $(ASM_OBJECTS); do \
-		headers=$$($(LLVM_READOBJ) --file-headers "$$object"); \
-		if ! printf '%s\n' "$$headers" | grep -q 'Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)'; then \
-			printf '%s is not AArch64 COFF\n' "$$object" >&2; \
-			exit 1; \
-		fi; \
-	done
-	$(LLD_LINK) /machine:arm64 /subsystem:efi_application /entry:efi_main /nodefaultlib /timestamp:0 /map:"$(EFI_MAP)" /out:"$(EFI_IMAGE)" @"$(EFI_RESPONSE)"
+	rm -rf -- "build/phase1"

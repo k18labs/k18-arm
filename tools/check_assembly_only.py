@@ -52,15 +52,48 @@ def check_map(map_file, expected):
         raise ValueError(f"objects missing from link map: {', '.join(sorted(expected - seen))}")
 
 
+def check_elf_map(map_file, objects):
+    expected = {str(Path(path)) for path in objects}
+    if len(expected) != len(objects) or not expected:
+        raise ValueError("ELF object list must be nonempty and unique")
+    seen = set()
+    for line in map_file.read_text().splitlines():
+        if ".o:(" not in line:
+            continue
+        match = re.search(r"([^\s]+\.o):\(", line)
+        if not match:
+            raise ValueError(f"unrecognized ELF map input line: {line}")
+        origin = match[1]
+        if origin not in expected:
+            raise ValueError(f"unlisted link input: {origin}")
+        seen.add(origin)
+    missing = expected - seen
+    if missing:
+        raise ValueError(f"objects missing from ELF link map: {', '.join(sorted(missing))}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--map", type=Path, required=True)
-    parser.add_argument("--source", type=Path, action="append", required=True)
-    parser.add_argument("--response-file", type=Path, required=True)
+    parser.add_argument("--map", type=Path)
+    parser.add_argument("--source", type=Path, action="append")
+    parser.add_argument("--response-file", type=Path)
+    parser.add_argument("--elf-map", type=Path)
+    parser.add_argument("--object", type=Path, action="append", default=[])
     args = parser.parse_args()
     try:
-        expected = check_response(args.response_file, args.source)
-        check_map(args.map, expected)
+        if args.elf_map is not None:
+            if args.response_file is not None or args.map is not None or args.source:
+                raise ValueError("ELF-map mode cannot be combined with COFF map arguments")
+            if not args.object:
+                raise ValueError("ELF-map mode requires one or more --object arguments")
+            check_elf_map(args.elf_map, args.object)
+        else:
+            if args.response_file is None or args.map is None or not args.source:
+                raise ValueError("COFF mode requires --response-file, --map, and --source")
+            if args.object:
+                raise ValueError("--object is only valid with --elf-map")
+            expected = check_response(args.response_file, args.source)
+            check_map(args.map, expected)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

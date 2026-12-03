@@ -64,13 +64,14 @@ class AssemblySmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             build = Path(directory)
             self.build_image(build)
-            headers = self.run_build_command("llvm-readobj", "--file-headers", build / "BOOTAA64.EFI")
+            product = build / "phase1" / "product"
+            headers = self.run_build_command("llvm-readobj", "--file-headers", product / "BOOTAA64.EFI")
             self.assertRegex(headers, r"Machine: IMAGE_FILE_MACHINE_ARM64 \(0xAA64\)")
             self.assertRegex(headers, r"Subsystem: IMAGE_SUBSYSTEM_EFI_APPLICATION \(0xA\)")
             entry_rva = re.search(r"AddressOfEntryPoint: (0x[\da-f]+)", headers, re.IGNORECASE)
             self.assertIsNotNone(entry_rva, headers)
             self.assertGreater(int(entry_rva[1], 16), 0)
-            link_map = (build / "BOOTAA64.map").read_text()
+            link_map = (product / "BOOTAA64.map").read_text()
             entry = re.search(r"^\s*entry point at\s+(\w+:\w+)", link_map, re.MULTILINE)
             self.assertIsNotNone(entry, link_map)
             self.assertRegex(link_map, rf"(?m)^\s*{re.escape(entry[1])}\s+efi_main\s")
@@ -78,22 +79,16 @@ class AssemblySmokeTests(unittest.TestCase):
     def test_efi_image_has_no_c_runtime_or_imports(self):
         with tempfile.TemporaryDirectory() as directory:
             build = Path(directory)
-            output = self.build_image(build)
-            link_command = next((line for line in output.splitlines() if "/entry:efi_main" in line), "")
-            arguments = shlex.split(link_command)
-            response = build / "BOOTAA64.rsp"
-            self.assertCountEqual(arguments[1:], [
-                "/machine:arm64", "/subsystem:efi_application", "/entry:efi_main",
-                "/nodefaultlib", "/timestamp:0", f"/map:{build / 'BOOTAA64.map'}",
-                f"/out:{build / 'BOOTAA64.EFI'}", f"@{response}",
-            ])
-            expected_objects = {"uefi_smoke.obj", "kernel_smoke.obj"}
+            self.build_image(build)
+            product = build / "phase1" / "product"
+            response = product / "BOOTAA64.rsp"
+            expected_objects = {"sha256.obj", "elf_validate.obj", "uefi_handoff.obj"}
             self.assertCountEqual(
-                shlex.split(response.read_text()), [str(build / name) for name in expected_objects]
+                shlex.split(response.read_text()), [str(product / name) for name in expected_objects]
             )
-            link_map = (build / "BOOTAA64.map").read_text()
+            link_map = (product / "BOOTAA64.map").read_text()
             self.assertEqual(set(re.findall(r"[\w.-]+\.obj\b", link_map)), expected_objects)
-            imports = self.run_build_command("llvm-readobj", "--coff-imports", build / "BOOTAA64.EFI")
+            imports = self.run_build_command("llvm-readobj", "--coff-imports", product / "BOOTAA64.EFI")
             self.assertNotRegex(imports, r"(?im)\b(?:Import|DelayImport)\s*\{|\.dll\b")
 
 

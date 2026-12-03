@@ -1,14 +1,17 @@
 # K18 ARM
 
-K18 ARM is an assembly-first restart for AArch64. The current executable is a UEFI application that prints an entry marker, calls a separately assembled kernel smoke stub, and returns to firmware. It runs under QEMU with AAVMF. A freestanding kernel and the network service are future milestones. [Subsystem roadmap](docs/roadmap.md)
+K18 ARM is an assembly-first AArch64 port of K18. The shipped EFI application and kernel are handwritten AArch64 assembly. Python and shell are used for build orchestration and tests; no C runtime is linked into the product.
 
-## Build and boot
+The current milestone is the UEFI-to-ELF handoff and terminal exception base. It loads a pinned `KERNEL.ELF`, validates the restricted relocation-free ELF format, exits UEFI services with bounded stale-key handling, checks boot ABI v1 at kernel entry, installs exception vectors, and records terminal faults. It is a source project; releases do not need to include firmware or disk-image binaries.
 
-Use Linux or WSL Ubuntu 26.04 on x86-64. CI uses GNU Make, Python 3, LLVM 21.1.8 (Clang, LLD and llvm-readobj), QEMU 10.2.1 and the AAVMF firmware from Ubuntu's edk2 package. Install the CI package versions as root using the signed Ubuntu archive at snapshot `20261203T164701Z`. The commands below use temporary package indexes for this build. [Ubuntu Snapshot Service](https://snapshot.ubuntu.com/)
+## Supported test environment
+
+Use Ubuntu 26.04 (native or WSL) with LLVM/LLD 21.1.8, GNU Make, Python 3, QEMU 10.2.1, and AAVMF 2025.11-3ubuntu7.4. CI installs these exact package versions from the signed Ubuntu snapshot `20261203T164701Z`. This keeps package versions reproducible while preserving normal TLS and archive-signature checks. On Ubuntu, install them with:
 
 ```sh
 snapshot_dir=$(mktemp -d)
 chmod 755 "$snapshot_dir"
+mkdir -p "$snapshot_dir/lists"
 cat > "$snapshot_dir/ubuntu.sources" <<'EOF'
 Types: deb
 URIs: https://snapshot.ubuntu.com/ubuntu/20261203T164701Z/
@@ -20,44 +23,51 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 Check-Valid-Until: no
 EOF
 snapshot_apt() {
-  apt-get -o Acquire::Retries=2 -o Dir::Etc::sourcelist="$snapshot_dir/ubuntu.sources" \
+  sudo apt-get -o Acquire::Retries=2 -o Dir::Etc::sourcelist="$snapshot_dir/ubuntu.sources" \
     -o Dir::Etc::sourceparts=- -o Dir::State::lists="$snapshot_dir/lists" "$@"
 }
-mkdir "$snapshot_dir/lists"
 snapshot_apt update --error-on=any
 snapshot_apt install -y --no-install-recommends make python3 \
   clang-21=1:21.1.8-6ubuntu1 lld-21=1:21.1.8-6ubuntu1 llvm-21=1:21.1.8-6ubuntu1 \
   qemu-system-arm=1:10.2.1+ds-1ubuntu3.3 qemu-efi-aarch64=2025.11-3ubuntu7.4
 ```
 
-From a checkout, run the following as your regular user.
+The packaging environment may need the LLVM tool directory on `PATH`:
 
 ```sh
 export PATH=/usr/lib/llvm-21/bin:$PATH
-make clean
-make
-make check-assembly-only
-llvm-readobj --file-headers --coff-imports build/BOOTAA64.EFI
-python3 -m unittest discover -s test -p 'test_*.py' -v
-python3 tools/qemu_asm_smoke.py --efi build/BOOTAA64.EFI \
-  --firmware-code /usr/share/AAVMF/AAVMF_CODE.fd \
-  --firmware-vars /usr/share/AAVMF/AAVMF_VARS.fd
 ```
 
-The default build writes `build/BOOTAA64.EFI` and its link map. The smoke harness boots a temporary FAT directory and uses a private copy of the firmware variables. Success requires all three console lines.
-
-```text
-K18 ARM assembly UEFI entry
-K18 ARM assembly kernel stub
-K18 ARM EFI_SUCCESS
-```
-
-For a reproducibility check, save the hash, rebuild and compare.
+## Build and verify
 
 ```sh
-first=$(sha256sum build/BOOTAA64.EFI)
-make clean && make
-test "$first" = "$(sha256sum build/BOOTAA64.EFI)"
+make clean
+make
+make check-assembly-only kernel-elf-check
+make test-artifacts
+make host-check
 ```
 
-See the [architecture](docs/architecture.md) for the firmware contract and [contribution guide](CONTRIBUTING.md) for changes. The source is licensed under [Apache-2.0](LICENSE).
+The build writes the normal EFI application and kernel to `build/phase1/product/`. `make test-artifacts` creates separate test images and inputs under `build/phase1/`; these are excluded from the normal product.
+
+For QEMU checks, ensure these firmware files exist:
+
+```text
+/usr/share/AAVMF/AAVMF_CODE.fd
+/usr/share/AAVMF/AAVMF_VARS.fd
+```
+
+Then run the full local acceptance matrix:
+
+```sh
+make check
+make reproduce-check
+```
+
+`make check` runs SHA-256 and ELF-validator known-answer images, normal handoff, kernel tamper and malformed ELF rejection, all FDT fixtures, stale-map recovery and exhaustion, terminal fault capture, and the host unit tests. A run takes longer than a simple build because firmware boots are repeated for each negative case.
+
+## Current limits
+
+Phase 1 has been exercised with QEMU `virt` and AAVMF. The early diagnostic UART is the PL011 at `0x09000000`; this is a temporary QEMU-only platform profile. FDT parsing and board discovery, allocator and MMU/page tables, W^X mappings, MMIO attributes, timer, virtio networking, DHCP/IP/TCP, cryptography, TLS/HTTP, SMP, Secure Boot, release signing, anti-rollback, and physical-board validation remain future milestones. Assembly alone is not evidence of a speed, size, or security improvement.
+
+See [architecture](docs/architecture.md), [roadmap](docs/roadmap.md), and [contributing](CONTRIBUTING.md). The source is licensed under [Apache-2.0](LICENSE).

@@ -611,6 +611,9 @@ acquire_final_memory_map:
     add     x2, x19, #map_key
     add     x3, x19, #map_stride
     add     x4, x19, #map_revision
+#if K18_TEST_FDT == 15
+    mov     x0, xzr                   // Force real EFI_INVALID_PARAMETER on preliminary map.
+#endif
     call_slot x21, BS_GET_MAP
     cbz     x0, .Lmap_ok
     ldr     x9, =BUFFER_TOO_SMALL
@@ -662,23 +665,23 @@ acquire_final_memory_map:
 
 copy_fdt_header_bounded:
     enter
-    addr    x9, msg_fdt_failed
-    str     x9, [x19, #diag]
     bl      acquire_final_memory_map
     ldp     x24, x23, [x20, #ST_COUNT]
 #ifdef K18_TEST_FDT
     bl      test_fdt_configuration
 #endif
     cbz     x24, .Lfdt_done           // This image selects only QEMU virt.
-    ptr     x23, 24
+    cbz     x23, .Lfdt_invalid
+    tst     x23, #7
+    b.ne    .Lfdt_invalid
     mov     x9, #24
     umulh   x10, x24, x9
-    cbnz    x10, .Lfail
+    cbnz    x10, .Lfdt_invalid
     mul     x1, x24, x9
     mov     x0, x23
-    mov     x2, #1
+    mov     x2, #0                    // The array can span adjacent RAM descriptors.
     bl      readable_range            // Prove the entire config array before reading any GUID.
-    cbnz    x0, .Lfail
+    cbnz    x0, .Lfdt_invalid
     mov     x25, #0
     addr    x10, dtb_guid
     ldp     x11, x12, [x10]
@@ -687,9 +690,9 @@ copy_fdt_header_bounded:
     cmp     x9, x11
     ccmp    x10, x12, #0, eq
     b.ne    .Lnext_config
-    cbnz    x25, .Lfail               // Duplicate DTB GUID.
+    cbnz    x25, .Lfdt_invalid        // Duplicate DTB GUID.
     ldr     x25, [x23, #16]
-    cbz     x25, .Lfail
+    cbz     x25, .Lfdt_invalid
 .Lnext_config:
     add     x23, x23, #24
     subs    x24, x24, #1
@@ -699,27 +702,30 @@ copy_fdt_header_bounded:
     mov     x1, #40
     mov     x2, #1
     bl      readable_range
-    cbnz    x0, .Lfail
+    cbnz    x0, .Lfdt_invalid
     ldr     w9, [x25]                 // Big-endian flattened device tree header.
     rev     w9, w9
     mov     w10, #0xfeed
     movk    w10, #0xd00d, lsl #16
     cmp     w9, w10
-    b.ne    .Lfail
+    b.ne    .Lfdt_invalid
     ldr     w27, [x25, #4]
     rev     w27, w27
     cmp     w27, #40
-    b.lo    .Lfail
+    b.lo    .Lfdt_invalid
     cmp     w27, #(256 << 10)
-    b.hi    .Lfail
+    b.hi    .Lfdt_invalid
     mov     x0, x25
     mov     x1, x27
     mov     x2, #0
     bl      readable_range
-    cbnz    x0, .Lfail
+    cbnz    x0, .Lfdt_invalid
     add     x2, x27, #4095
     lsr     x2, x2, #12
     mov     x1, #EFI_LOADER_DATA
+#if K18_TEST_FDT == 16
+    mov     x2, #(1 << 18)            // Force real allocation failure (1 GiB on 256 MiB virt).
+#endif
     bl      allocate_pages
     stp     x0, x27, [x22, #FDT_OFFSET]
     mov     x1, x25
@@ -729,13 +735,14 @@ copy_fdt_header_bounded:
     orr     w9, w9, #FDT_VALID
     str     w9, [x22, #FLAGS_OFFSET]
 .Lfdt_done:
-    addr    x9, msg_error
-    str     x9, [x19, #diag]
     leave
+.Lfdt_invalid:
+    addr    x1, msg_fdt_failed
+    b       .Lset_failure
 
 // Cover [x0,x0+x1) with readable RAM. x2 != 0 requires one descriptor.
 // Maps need not be sorted. Scan every descriptor at each covered boundary,
-// including overlaps, so an overlapping non-RAM or read-protected entry rejects.
+// including overlaps, so an overlapping non-RAM entry rejects.
 readable_range:
     cbz     x0, .Lunreadable
     adds    x3, x0, x1
@@ -750,12 +757,13 @@ readable_range:
 .Ldescriptor:
     ldr     x9, [x5, #8]              // PhysicalStart
     tst     x9, #4095
-    b.ne    .Lunreadable
+    b.ne    .Lfail                    // Corrupt map metadata is a loader failure.
     ldr     x10, [x5, #24]            // NumberOfPages
+    cbz     x10, .Lfail
     lsr     x11, x10, #52
-    cbnz    x11, .Lunreadable
+    cbnz    x11, .Lfail
     adds    x10, x9, x10, lsl #12
-    b.cs    .Lunreadable
+    b.cs    .Lfail
     cmp     x9, x3
     b.hs    .Lnext_descriptor
     cmp     x10, x4
@@ -768,8 +776,6 @@ readable_range:
     cmp     w12, #1
     b.hi    .Lunreadable
 .Lram:
-    ldr     x11, [x5, #32]
-    tbnz    x11, #13, .Lunreadable    // EFI_MEMORY_RP
     cmp     x9, x4
     b.hi    .Lnext_descriptor
     cmp     x10, x8
@@ -786,8 +792,35 @@ readable_range:
     mov     x4, x8
     b       .Lcover
 .Lreadable:
+    // GetMemoryMap attributes describe capabilities. Ask the active translation
+    // regime whether each touched page is currently readable and identity mapped.
+    mrs     x5, PAR_EL1
+    mrs     x6, CurrentEL
+    and     x4, x0, #-4096
+.Lprobe_page:
+    cmp     x6, #8
+    b.eq    .Lprobe_el2
+    at      s1e1r, x4
+    b       .Lprobe_result
+.Lprobe_el2:
+    at      s1e2r, x4
+.Lprobe_result:
+    isb
+    mrs     x7, PAR_EL1
+    tbnz    x7, #0, .Lprobe_failed
+    ubfx    x7, x7, #12, #36         // QEMU virt uses physical addresses below 48 bits.
+    cmp     x7, x4, lsr #12
+    b.ne    .Lprobe_failed
+    adds    x4, x4, #4096
+    b.cs    .Lprobe_done
+    cmp     x4, x3
+    b.lo    .Lprobe_page
+.Lprobe_done:
+    msr     PAR_EL1, x5
     mov     x0, #0
     ret
+.Lprobe_failed:
+    msr     PAR_EL1, x5
 .Lunreadable:
     mov     x0, #1
     ret
@@ -885,13 +918,22 @@ enter_kernel:
     isb
     b       .Lscrub
 .Lfrom_el2:
-    msr     ELR_EL2, x9
-    msr     SPSR_EL2, x11
-    msr     SP_EL1, x10
-    mrs     x12, HCR_EL2
-    bic     x12, x12, #1              // Disable stage two.
-    bic     x12, x12, #(1 << 27)      // TGE=0 for an EL1 guest.
-    orr     x12, x12, #(1 << 31)      // AArch64 EL1.
+#ifdef K18_TEST_EL2
+    adr     x14, .Lseeded
+    b       test_inherit_el2
+.Lseeded:
+#endif
+    // Leave firmware's translation regime before changing host extensions.
+    mrs     x12, SCTLR_EL2
+    bic     x12, x12, #1
+    bic     x12, x12, #4
+    bic     x12, x12, #0x1000
+    dsb     sy
+    msr     SCTLR_EL2, x12
+    isb
+    // Set an explicit non-host AArch64 EL1 regime. DC can force stage two
+    // even with VM clear; TWI/TWE trap waits and E2H aliases EL1 registers.
+    mov     x12, #(1 << 31)           // RW=1; remaining HCR controls clear.
     msr     HCR_EL2, x12
     isb
     mrs     x12, SCTLR_EL1
@@ -900,21 +942,23 @@ enter_kernel:
     bic     x12, x12, #0x1000
     bic     x12, x12, #(1 << 25)      // Little-endian EL1.
     msr     SCTLR_EL1, x12
-    mrs     x12, SCTLR_EL2
-    bic     x12, x12, #1
-    bic     x12, x12, #4
-    bic     x12, x12, #0x1000
-    dsb     sy
-    msr     SCTLR_EL2, x12
     isb
+    msr     SP_EL1, x10
+    msr     ELR_EL2, x9
+    msr     SPSR_EL2, x11
 .Lscrub:
+#ifdef K18_TEST_EL2
+    adr     x14, .Lchecked
+    b       test_check_el2
+.Lchecked:
+#endif
     .irp n,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29
     mov     x\n, xzr
     .endr
     eret
     .ltorg
 
-#if defined(K18_TEST_FDT) || defined(K18_TEST_STALE)
+#if defined(K18_TEST_FDT) || defined(K18_TEST_STALE) || defined(K18_TEST_EL2)
 #include "uefi_handoff_test.inc"
 #endif
 

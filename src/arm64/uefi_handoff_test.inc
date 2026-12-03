@@ -1,4 +1,59 @@
 // Included exclusively in fixture EFI images. No firmware-owned tables are written.
+#ifdef K18_TEST_EL2
+    .text
+// x14 is the continuation; these probes leave the entry arguments and x30 intact.
+test_inherit_el2:
+    // Disable translation before toggling host extensions on this identity path.
+    mrs     x12, SCTLR_EL2
+    bic     x12, x12, #1
+    bic     x12, x12, #4
+    bic     x12, x12, #0x1000
+    dsb     sy
+    msr     SCTLR_EL2, x12
+    isb
+    mov     x12, #(1 << 31)
+    msr     HCR_EL2, x12
+    isb
+    mrs     x13, SCTLR_EL1            // Seed the real guest SCTLR before enabling VHE.
+    orr     x13, x13, #1
+    orr     x13, x13, #4
+    orr     x13, x13, #0x1000
+    msr     SCTLR_EL1, x13
+    orr     x12, x12, #(1 << 34)      // E2H, when implemented
+    orr     x12, x12, #(1 << 27)      // TGE
+    orr     x12, x12, #(1 << 12)      // DC
+    orr     x12, x12, #(3 << 13)      // TWI/TWE
+    orr     x12, x12, #1              // VM
+    msr     HCR_EL2, x12
+    isb
+    mrs     x13, ID_AA64MMFR1_EL1
+    ubfx    x13, x13, #8, #4          // VH != 0 supports the E2H fixture.
+    cbz     x13, .Lcheck_inherited
+    mrs     x13, HCR_EL2
+    tbz     x13, #34, efi_return_trap
+.Lcheck_inherited:
+    mrs     x13, HCR_EL2
+    mov     x12, #0x7001              // VM, DC, TWI and TWE must really be set.
+    orr     x12, x12, #(1 << 27)
+    and     x13, x13, x12
+    cmp     x13, x12
+    b.ne    efi_return_trap
+    br      x14
+
+test_check_el2:
+    mrs     x12, CurrentEL
+    cmp     x12, #8
+    b.ne    efi_return_trap
+    mrs     x12, HCR_EL2
+    mov     x13, #(1 << 31)
+    cmp     x12, x13
+    b.ne    efi_return_trap
+    mrs     x12, SCTLR_EL1
+    mov     x13, #0x1005
+    tst     x12, x13
+    b.ne    efi_return_trap
+    br      x14
+#endif
 #ifdef K18_TEST_STALE
 #if K18_TEST_STALE != 1 && K18_TEST_STALE != 2
 #error "K18_TEST_STALE is 1 (recover once) or 2 (exhaustion)"
@@ -81,7 +136,7 @@ test_end_hex:
 #endif
 
 #ifdef K18_TEST_FDT
-#if K18_TEST_FDT < 1 || K18_TEST_FDT > 14
+#if K18_TEST_FDT < 1 || K18_TEST_FDT > 19
 #error "unknown K18_TEST_FDT fixture"
 #endif
     .text
@@ -117,9 +172,11 @@ test_fdt_configuration:
 #elif K18_TEST_FDT == 13              // Header exclusive end wraps
     mov     x9, #-16
     str     x9, [x23, #16]
-#elif K18_TEST_FDT == 6 || K18_TEST_FDT == 14
-    // Keep the complete header in page one. Split its covering descriptor
-    // at page two. The gap fixture omits the rest of that descriptor.
+#elif K18_TEST_FDT == 6 || K18_TEST_FDT == 14 || K18_TEST_FDT >= 17
+    // Work only on the covering descriptor in the private preliminary map.
+#if K18_TEST_FDT == 18
+    mov     x12, x23                  // Configuration array straddles a page.
+#endif
     ldr     x9, [x19, #map_base]
     ldr     x10, [x19, #map_len]
     add     x10, x9, x10
@@ -130,7 +187,8 @@ test_fdt_configuration:
     add     x15, x13, x14, lsl #12
     cmp     x12, x13
     b.lo    .Lskip_blob
-    add     x16, x12, #8192
+    and     x16, x12, #-4096
+    add     x16, x16, #8192
     cmp     x16, x15
     b.ls    .Lsplit_blob
 .Lskip_blob:
@@ -139,8 +197,14 @@ test_fdt_configuration:
     b.lo    .Lfind_blob
     b       .Lfixture_error
 .Lsplit_blob:
-    add     x16, x12, #4096
-#if K18_TEST_FDT == 14
+#if K18_TEST_FDT == 17
+    ldr     x14, [x9, #32]
+    orr     x14, x14, #0x2000        // Capability only. Actual page remains readable.
+    str     x14, [x9, #32]
+#else
+    and     x16, x12, #-4096
+    add     x16, x16, #4096
+#if K18_TEST_FDT != 6
     ldr     x14, [x19, #map_len]
     add     x14, x14, x11
     ldr     x17, [x19, #map_cap]
@@ -160,8 +224,9 @@ test_fdt_configuration:
     lsr     x14, x14, #12
     str     x14, [x9, #24]
 #endif
+#endif
     ret
-#if K18_TEST_FDT == 6 || K18_TEST_FDT == 14
+#if K18_TEST_FDT == 6 || K18_TEST_FDT == 14 || K18_TEST_FDT >= 17
 .Lfixture_error:
     addr    x9, msg_error              // A fixture setup failure is never an FDT rejection.
     str     x9, [x19, #diag]
@@ -169,10 +234,17 @@ test_fdt_configuration:
 #endif
     .data
     .balign 8
+#if K18_TEST_FDT == 18
+    .balign 4096
+    .space 4080
+#endif
 test_configuration:
     .space 48
-#if K18_TEST_FDT == 6 || K18_TEST_FDT == 14
+#if K18_TEST_FDT == 6 || K18_TEST_FDT == 14 || K18_TEST_FDT == 17 || K18_TEST_FDT == 19
     .balign 4096
+#if K18_TEST_FDT == 19
+    .space 4080                       // The 40-byte header crosses the descriptor split.
+#endif
 #endif
 test_blob:
 #if K18_TEST_FDT == 3                 // Invalid magic
@@ -191,4 +263,7 @@ test_blob:
     .byte 0,0,0,40
 #endif
     .space 32
+#if K18_TEST_FDT >= 17
+    .space 8192                       // Back both pages used by the descriptor fixture.
+#endif
 #endif

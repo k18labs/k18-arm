@@ -2,7 +2,7 @@
 """Read a test loader's real ExitBootServices keys, statuses and halt PC through QMP."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -79,6 +79,8 @@ def completed(mode, events, serial, pc, bounds):
     if len(events) > 2 + 2 * attempts:
         raise RuntimeError("excess exit attempts")
     if len(events) < 2 + 2 * attempts:
+        if any(marker in lines for marker in harness.MARKERS[3:]):
+            raise RuntimeError("kernel output before a successful ExitBootServices record")
         return False
     if recovery:
         return harness.MARKERS[3] in [line.rstrip(b"\r") for line in serial.split(b"\n")[:-1]]
@@ -200,14 +202,16 @@ def observe(process, directory, mode, startup_timeout, output_timeout):
             monitor.command("cont")
 
 
-def boot(args):
+@contextmanager
+def qemu_session(args, kernel, *, qmp=False):
+    """Stage the two-file volume and private variables and reap the guest on exit."""
     with tempfile.TemporaryDirectory(prefix="k18-qmp-") as name:
         directory = Path(name).resolve()
         disk = directory / "disk"
         boot_dir = disk / "EFI" / "BOOT"
         boot_dir.mkdir(parents=True)
         shutil.copyfile(args.efi, boot_dir / "BOOTAA64.EFI")
-        shutil.copyfile(args.kernel, disk / "KERNEL.ELF")
+        shutil.copyfile(kernel, disk / "KERNEL.ELF")
         shutil.copyfile(args.firmware_vars, directory / "vars.fd")
         code = str(args.firmware_code.resolve()).replace(",", ",,")
         executable = shutil.which(args.qemu)
@@ -215,15 +219,17 @@ def boot(args):
             raise FileNotFoundError(f"QEMU executable not found: {args.qemu}")
         command = [str(Path(executable).resolve()), "-machine", "virt", "-cpu", "cortex-a72",
                    "-m", "256M", "-nodefaults", "-display", "none", "-serial", "stdio",
-                   "-monitor", "none", "-qmp", "unix:qmp.sock,server=on,wait=off",
+                   "-monitor", "none",
                    "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={code}",
                    "-drive", "if=pflash,format=raw,unit=1,file=vars.fd",
                    "-drive", "if=none,format=raw,id=boot,readonly=on,file=fat:disk",
                    "-device", "virtio-blk-device,drive=boot"]
+        if qmp:
+            command.extend(("-qmp", "unix:qmp.sock,server=on,wait=off"))
         with subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
             try:
-                return observe(process, directory, args.mode, args.startup_timeout, args.output_timeout)
+                yield process, directory
             finally:
                 if process.poll() is None:
                     process.terminate()
@@ -232,6 +238,11 @@ def boot(args):
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+
+
+def boot(args):
+    with qemu_session(args, args.kernel, qmp=True) as (process, directory):
+        return observe(process, directory, args.mode, args.startup_timeout, args.output_timeout)
 
 
 def main():

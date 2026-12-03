@@ -33,6 +33,10 @@ class StaleEvidenceTests(unittest.TestCase):
         events = PRE + INVALID_PAIR + SUCCESS_PAIR
         self.assertTrue(self.check(events))
         self.assertFalse(self.check(events, serial=b""))
+        for earlier in ([], PRE, PRE + INVALID_PAIR, events[:-1]):
+            for marker in (KERNEL, b"K18 ARM diagnostic UART ready"):
+                with self.subTest(earlier=earlier, marker=marker), self.assertRaises(RuntimeError):
+                    self.check(earlier, serial=marker)
         for index, replacement in (
             (2, (1, 16, 0, 0)), (3, (2, 24, 23, INVALID)), (3, (2, 25, 16, INVALID)),
             (3, (2, 24, 16, 2)), (5, (2, 25, 16, 0)), (5, (2, 25, 25, INVALID)),
@@ -92,6 +96,12 @@ class StaleEvidenceTests(unittest.TestCase):
     def test_forbidden_serial_queued_during_final_paused_snapshot(self):
         # Real serial pipe and QMP socket. The external emulator stand-in sends
         # a late marker before returning CPU registers for the resampled halt.
+        self.run_monitor_guest("exhaustion", PRE + INVALID_PAIR * 5, PRE + INVALID_PAIR * 5, 2)
+
+    def test_recovery_cannot_credit_early_marker_on_a_later_successful_snapshot(self):
+        self.run_monitor_guest("recover-once", PRE + INVALID_PAIR, PRE + INVALID_PAIR + SUCCESS_PAIR, 1)
+
+    def run_monitor_guest(self, mode, first_events, later_events, marker_sample):
         guest = """
 import json, os, socket, sys, time
 from pathlib import Path
@@ -111,12 +121,12 @@ with socket.socket(socket.AF_UNIX) as server:
                 result = {"status": "paused"}
             elif cmd == "human-monitor-command":
                 if args["command-line"] == "pmemsave 0x40102000 528 trace.bin":
-                    Path("trace.bin").write_bytes(Path("fixture").read_bytes())
+                    Path("trace.bin").write_bytes(Path("later" if samples else "first").read_bytes())
                     result = ""
                 else:
                     assert args == {"command-line": "info registers", "cpu-index": 0}
                     samples += 1
-                    if samples == 2:
+                    if samples == int(sys.argv[2]):
                         os.write(1, b"K18 ARM kernel entry v1\\n")
                     result = "PC=0000000040110004"
             else:
@@ -125,11 +135,12 @@ with socket.socket(socket.AF_UNIX) as server:
 """
         with tempfile.TemporaryDirectory() as name:
             directory = Path(name)
-            (directory / "fixture").write_bytes(trace(PRE + INVALID_PAIR * 5))
-            with subprocess.Popen([sys.executable, "-c", guest, ANNOUNCE.decode()],
+            (directory / "first").write_bytes(trace(first_events))
+            (directory / "later").write_bytes(trace(later_events))
+            with subprocess.Popen([sys.executable, "-c", guest, ANNOUNCE.decode(), str(marker_sample)],
                                   cwd=directory, stdout=subprocess.PIPE) as process:
                 try:
                     with self.assertRaisesRegex(RuntimeError, "kernel output"):
-                        stale.observe(process, directory, "exhaustion", 2, 2)
+                        stale.observe(process, directory, mode, 2, 2)
                 finally:
                     process.kill()

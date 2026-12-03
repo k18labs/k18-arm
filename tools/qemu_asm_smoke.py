@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot the assembly EFI application in AArch64 QEMU with AAVMF."""
+"""Boot the assembly EFI loader and its external kernel ELF in AArch64 QEMU."""
 
 import argparse
 import math
@@ -15,56 +15,86 @@ import time
 
 
 MARKERS = (
-    b"K18 ARM assembly UEFI entry",
-    b"K18 ARM assembly kernel stub",
-    b"K18 ARM EFI_SUCCESS",
+    b"K18 ARM UEFI entry",
+    b"K18 ARM kernel SHA-256 pin verified",
+    b"K18 ARM kernel ELF loaded",
+    b"K18 ARM kernel entry v1",
+    b"K18 ARM diagnostic UART ready",
 )
-TERMINAL_ESCAPE = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+TERMINAL_ESCAPE = re.compile(
+    rb"\x1b(?:"
+    rb"\[[0-?]*[ -/]*[@-~]"                   # Control sequence introducer
+    rb"|\][^\r\n\x07\x1b]*(?:\x07|\x1b\\)"  # Operating system command
+    rb"|[PX^_][^\r\n\x1b]*\x1b\\"             # Other control strings
+    rb"|(?![\[\]PX^_])[ -/]*[0-~]"             # Single escape functions
+    rb")"
+)
 OUTPUT_LIMIT = 64 * 1024
 
 
-def read_boot_output(process, startup_timeout, output_timeout):
+def read_boot_output(process, startup_timeout, output_timeout, *,
+                     expected_markers=MARKERS, forbidden_markers=(), require_halt=False):
+    """Capture serial output through the expected markers or a full halt observation."""
     output = bytearray()
     pending_line = b""
-    missing = set(MARKERS)
+    seen = 0
     deadline = time.monotonic() + startup_timeout
     failure = "QEMU startup timed out before producing output"
-    with selectors.DefaultSelector() as selector:
-        selector.register(process.stdout, selectors.EVENT_READ)
-        while missing:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not selector.select(remaining):
-                break
-            chunk = os.read(process.stdout.fileno(), 4096)
-            if not chunk:
-                failure = "QEMU output ended before the smoke sequence completed"
-                break
-            if not output:
-                deadline = time.monotonic() + output_timeout
-                failure = "QEMU output timed out before the smoke sequence completed"
-            output.extend(chunk)
-            del output[:-OUTPUT_LIMIT]
-            *lines, pending_line = (pending_line + chunk).split(b"\n")
-            if len(pending_line) > OUTPUT_LIMIT:
-                # A truncated line cannot be an exact marker.
-                pending_line = b"\0"
-            for line in lines:
-                missing.discard(TERMINAL_ESCAPE.sub(b"", line.rstrip(b"\r")))
 
-    if missing:
-        pending_markers = ", ".join(marker.decode() for marker in MARKERS if marker in missing)
-        captured = output.decode("utf-8", errors="replace") or "(no firmware output)"
-        raise RuntimeError(f"{failure}; missing boot markers: {pending_markers}\n{captured}")
-    return bytes(output)
+    def fail(reason):
+        if seen < len(expected_markers):
+            missing = ", ".join(marker.decode() for marker in expected_markers[seen:])
+            reason += f"; missing boot markers: {missing}"
+        captured = TERMINAL_ESCAPE.sub(b"", output).decode("utf-8", errors="replace")
+        raise RuntimeError(f"{reason}\n{captured or '(no firmware output)'}")
+
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    if require_halt and seen == len(expected_markers) and process.poll() is None:
+                        return TERMINAL_ESCAPE.sub(b"", output)
+                    fail(failure)
+                capacity = OUTPUT_LIMIT - len(output)
+                chunk = os.read(process.stdout.fileno(), min(4096, capacity + 1))
+                if not chunk:
+                    status = process.poll()
+                    reason = ("QEMU exited or closed its output" if status is None
+                              else f"QEMU exited ({status})")
+                    fail(f"{reason} before the boot check completed")
+                if not output:
+                    deadline = time.monotonic() + output_timeout
+                    failure = "QEMU output timed out before the smoke sequence completed"
+                output.extend(chunk[:capacity])
+                if len(chunk) > capacity:
+                    fail(f"QEMU exceeded the {OUTPUT_LIMIT}-byte output limit")
+                *lines, pending_line = (pending_line + chunk).split(b"\n")
+                for line in lines:
+                    line = TERMINAL_ESCAPE.sub(b"", line).removesuffix(b"\r")
+                    if line in forbidden_markers:
+                        fail(f"QEMU emitted a forbidden boot marker: {line.decode()}")
+                    if line in expected_markers:
+                        if seen == len(expected_markers) or line != expected_markers[seen]:
+                            fail(f"QEMU boot marker out of order: {line.decode()}")
+                        seen += 1
+                # Fault checks observe the full output window to detect a later success marker.
+                if seen == len(expected_markers) and not require_halt:
+                    return TERMINAL_ESCAPE.sub(b"", output)
+    except OSError as error:
+        fail(f"could not read QEMU output: {error}")
 
 
-def boot(image, qemu, firmware_code, firmware_vars, startup_timeout, output_timeout):
+def boot(image, kernel, qemu, firmware_code, firmware_vars, startup_timeout, output_timeout,
+         *, expected_markers=MARKERS, forbidden_markers=(), require_halt=False):
     with tempfile.TemporaryDirectory(prefix="k18-asm-smoke-") as directory:
         directory = Path(directory)
         disk = directory / "disk"
         boot_directory = disk / "EFI" / "BOOT"
         boot_directory.mkdir(parents=True)
         shutil.copyfile(image, boot_directory / "BOOTAA64.EFI")
+        shutil.copyfile(kernel, disk / "KERNEL.ELF")
         writable_vars = directory / "vars.fd"
         shutil.copyfile(firmware_vars, writable_vars)
         code_arg = str(firmware_code.resolve()).replace(",", ",,")
@@ -82,7 +112,10 @@ def boot(image, qemu, firmware_code, firmware_vars, startup_timeout, output_time
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         ) as process:
             try:
-                return read_boot_output(process, startup_timeout, output_timeout)
+                return read_boot_output(
+                    process, startup_timeout, output_timeout, expected_markers=expected_markers,
+                    forbidden_markers=forbidden_markers, require_halt=require_halt,
+                )
             finally:
                 if process.poll() is None:
                     process.terminate()
@@ -103,6 +136,7 @@ def positive_seconds(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", type=Path, required=True)
+    parser.add_argument("--kernel", type=Path, required=True, help="path to the external kernel ELF")
     parser.add_argument("--qemu", default="qemu-system-aarch64")
     parser.add_argument("--firmware-code", type=Path, required=True)
     parser.add_argument("--firmware-vars", type=Path, required=True)
@@ -112,9 +146,11 @@ def main():
                         help="seconds from initial output to all boot markers")
     args = parser.parse_args()
     try:
-        output = boot(args.efi, args.qemu, args.firmware_code, args.firmware_vars,
+        output = boot(args.efi, args.kernel, args.qemu, args.firmware_code, args.firmware_vars,
                       args.startup_timeout, args.output_timeout)
-    except (OSError, RuntimeError) as error:
+    except OSError as error:
+        parser.exit(1, f"{error}\n(no firmware output)\n")
+    except RuntimeError as error:
         parser.exit(1, f"{error}\n")
     sys.stdout.buffer.write(output)
 

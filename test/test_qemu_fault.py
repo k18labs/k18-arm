@@ -1,11 +1,13 @@
 import os
 from pathlib import Path
+import struct
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
 from tools import qemu_fault_smoke as fault
+from tools.check_kernel_elf import ELF_HEADER, PROGRAM_HEADER
 
 MARKERS = (
     b"K18 ARM kernel entry v1",
@@ -16,7 +18,7 @@ RECORD = (
     b"record=544c55414638314b",
     b"vector=0000000000000004",
     b"esr=00000000f2000018",
-    b"elr=0000000000001000",
+    b"elr=0000000040001000",
     b"far=0000000000000000",
     b"spsr=00000000600003c5",
 )
@@ -40,6 +42,18 @@ time.sleep(20)
 '''
 
 
+def fault_elf_fixture():
+    """Minimal valid AArch64 PIE with one executable BRK #0x18 instruction."""
+    data = bytearray(0x1004)
+    ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    ELF_HEADER.pack_into(data, 0, ident, 3, 183, 1, 0x4000, 64, 0, 0,
+                         64, 56, 1, 0, 0, 0)
+    PROGRAM_HEADER.pack_into(data, 64, 1, 5, 0x1000, 0x4000, 0x4000,
+                             4, 4, 0x1000)
+    struct.pack_into("<I", data, 0x1000, 0xD4200300)
+    return data
+
+
 class FaultRunnerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -51,8 +65,9 @@ class FaultRunnerTests(unittest.TestCase):
         self.kernel = self.root / "KERNEL.ELF"
         self.code = self.root / "code.fd"
         self.vars = self.root / "vars.fd"
-        for path in (self.efi, self.kernel, self.code, self.vars):
+        for path in (self.efi, self.code, self.vars):
             path.write_bytes(b"fixture")
+        self.kernel.write_bytes(fault_elf_fixture())
 
     def tearDown(self):
         self.temp.cleanup()
@@ -79,9 +94,12 @@ class FaultRunnerTests(unittest.TestCase):
 
     def test_fault_smoke_accepts_fragmented_final_record_line(self):
         output = b"\r\n".join((*MARKERS, *RECORD)) + b"\r\n"
-        split = output.index(b"spsr=") + len(b"spsr=") + 7
-        captured = self.invoke_fragmented(output, split)
-        self.assertIn(RECORD[-1], captured)
+        splits = (output.index(b"spsr=") + len(b"spsr=") + 7,
+                  output.rfind(b"\r\n") + 1)
+        for split in splits:
+            with self.subTest(split=split):
+                captured = self.invoke_fragmented(output, split)
+                self.assertIn(RECORD[-1], captured)
 
     def test_fault_smoke_does_not_accept_normal_success(self):
         output = b"\r\n".join((MARKERS[0], b"K18 ARM diagnostic UART ready")) + b"\r\n"
@@ -96,19 +114,37 @@ class FaultRunnerTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(RuntimeError):
                 self.invoke(b"\n".join((*MARKERS, *fields)).decode() + "\n")
 
+    def test_fault_smoke_rejects_bad_elr_and_far(self):
+        cases = (
+            (3, b"elr=0000000040001002"),  # Not A64 aligned.
+            (3, b"elr=0000000040001004"),  # Does not yield a page-aligned load base.
+            (3, b"elr=0000000050001000"),  # Outside QEMU RAM.
+            (4, b"far=0000000000000001"),  # Pinned QEMU BRK leaves FAR at zero.
+        )
+        for index, replacement in cases:
+            fields = list(RECORD)
+            fields[index] = replacement
+            with self.subTest(field=replacement), self.assertRaises(RuntimeError):
+                self.invoke(b"\r\n".join((*MARKERS, *fields)).decode() + "\r\n")
+
+    def test_fault_smoke_rejects_extra_blank_line_after_record(self):
+        output = b"\r\n".join((*MARKERS, *RECORD)) + b"\r\n\r\n"
+        with self.assertRaisesRegex(RuntimeError, "malformed|trailing"):
+            self.invoke(output.decode())
+
     def test_fault_smoke_rejects_early_exit(self):
         output = b"\n".join((*MARKERS, *RECORD)).decode() + "\n"
         with self.assertRaisesRegex(RuntimeError, "exited|closed"):
             self.invoke(output, exit_early=True)
 
     def test_fault_smoke_rejects_later_boot_success(self):
-        output = b"\n".join((*MARKERS, *RECORD, b"K18 ARM diagnostic UART ready"))
+        output = b"\r\n".join((*MARKERS, *RECORD, b"K18 ARM diagnostic UART ready"))
         with self.assertRaisesRegex(RuntimeError, "forbidden|success|continued|malformed"):
             self.invoke(output.decode())
 
     def test_fault_smoke_rejects_any_serial_after_record(self):
-        output = b"\n".join((*MARKERS, *RECORD, b"unexpected serial bytes"))
-        with self.assertRaisesRegex(RuntimeError, "continued after"):
+        output = b"\r\n".join((*MARKERS, *RECORD, b"unexpected serial bytes"))
+        with self.assertRaisesRegex(RuntimeError, "trailing serial output"):
             self.invoke(output.decode())
 
     def test_fault_smoke_rejects_output_overflow(self):

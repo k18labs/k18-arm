@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import selectors
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,8 +15,10 @@ import time
 
 if __package__:
     from . import qemu_asm_smoke as harness
+    from .check_kernel_elf import ELF_HEADER, PROGRAM_HEADER, PF_X, PT_LOAD, check_kernel_elf
 else:
     import qemu_asm_smoke as harness
+    from check_kernel_elf import ELF_HEADER, PROGRAM_HEADER, PF_X, PT_LOAD, check_kernel_elf
 
 
 MARKERS = (
@@ -25,57 +28,118 @@ MARKERS = (
 )
 FORBIDDEN = (b"K18 ARM diagnostic UART ready",)
 FIELDS = (b"record", b"vector", b"esr", b"elr", b"far", b"spsr")
-FIELD_RE = re.compile(rb"^(record|vector|esr|elr|far|spsr)=([0-9a-f]{16})$")
+RECORD_RE = re.compile(
+    rb"record=([0-9a-f]{16})\r\n"
+    rb"vector=([0-9a-f]{16})\r\n"
+    rb"esr=([0-9a-f]{16})\r\n"
+    rb"elr=([0-9a-f]{16})\r\n"
+    rb"far=([0-9a-f]{16})\r\n"
+    rb"spsr=([0-9a-f]{16})"
+)
 RECORD_MAGIC = b"544c55414638314b"  # 64-bit little-endian encoding of K18FAULT
 OUTPUT_LIMIT = 64 * 1024
+BRK_18_INSTRUCTION = 0xD4200300
+QEMU_RAM_BASE = 0x40000000
+QEMU_RAM_END = 0x50000000
+PAGE_SIZE = 4096
+
+
+def fault_instruction_offset(kernel):
+    """Return the unique BRK #0x18 file offset relative to the ELF load base."""
+    path = Path(kernel)
+    layout = check_kernel_elf(path)
+    data = path.read_bytes()
+    (_ident, _kind, _machine, _version, _entry, phoff, _shoff, _flags, _ehsize,
+     phentsize, phnum, *_rest) = ELF_HEADER.unpack_from(data)
+    offsets = []
+    for index in range(phnum):
+        position = phoff + index * phentsize
+        kind, flags, file_offset, vaddr, _paddr, filesz, _memsz, _align = \
+            PROGRAM_HEADER.unpack_from(data, position)
+        if kind != PT_LOAD or not flags & PF_X:
+            continue
+        for relative in range(0, filesz - 3, 4):
+            instruction = struct.unpack_from("<I", data, file_offset + relative)[0]
+            if instruction == BRK_18_INSTRUCTION:
+                offsets.append(vaddr + relative - layout.load_min_vaddr)
+    if len(offsets) != 1:
+        raise RuntimeError("fault-test ELF must contain exactly one file-backed BRK #0x18")
+    return offsets[0], layout.load_span
+
+
+def _is_record_prefix(body):
+    """Recognize a well-formed partial record without accepting trailing bytes."""
+    if body.endswith(b"\r"):
+        body = body[:-1]  # The CR and LF can arrive in separate pipe reads.
+    lines = body.split(b"\r\n")
+    if len(lines) > len(FIELDS):
+        return False
+    for index, line in enumerate(lines):
+        prefix = FIELDS[index] + b"="
+        if len(line) < len(prefix):
+            return index == len(lines) - 1 and prefix.startswith(line)
+        if not line.startswith(prefix):
+            return False
+        digits = line[len(prefix):]
+        if len(digits) > 16 or any(byte not in b"0123456789abcdef" for byte in digits):
+            return False
+        if index < len(lines) - 1 and len(digits) != 16:
+            return False
+    return True
 
 
 def _record_if_complete(output):
     """Return None until all fields arrive; reject malformed or trailing record output."""
-    has_line_terminator = output.endswith(b"\n")
-    lines = [line.removesuffix(b"\r") for line in output.split(b"\n")]
-    if has_line_terminator and lines and lines[-1] == b"":
-        lines.pop()  # The writer's final CRLF is framing, not an extra output line.
-    try:
-        marker_index = lines.index(MARKERS[-1])
-    except ValueError:
+    marker_position = output.find(MARKERS[-1])
+    if marker_position < 0:
         return None
-    following = lines[marker_index + 1:]
-    if len(following) < len(FIELDS):
+    tail = output[marker_position + len(MARKERS[-1]):]
+    if not tail.startswith(b"\r\n"):
         return None
-    if not has_line_terminator and len(following) == len(FIELDS):
-        return None  # The final serial line may be split across pipe reads.
-    parsed = []
-    for line in following[:len(FIELDS)]:
-        match = FIELD_RE.fullmatch(line)
-        if not match:
-            raise RuntimeError(f"terminal fault record field is malformed or out of order: {line!r}")
-        parsed.append((match.group(1), match.group(2)))
-    if tuple(name for name, _value in parsed) != FIELDS:
-        raise RuntimeError("terminal fault record fields are missing or out of order")
-    if any(line for line in following[len(FIELDS):]):
-        raise RuntimeError("serial output continued after the terminal fault record")
-    if not has_line_terminator:
+    body = tail[2:]
+    has_final_crlf = body.endswith(b"\r\n")
+    if has_final_crlf:
+        body = body[:-2]  # Normalize exactly the record's final CRLF.
+    match = RECORD_RE.fullmatch(body)
+    if not match:
+        if _is_record_prefix(body):
+            return None  # Any record line, including the last one, can be fragmented.
+        raise RuntimeError("terminal fault record is malformed or has trailing serial output")
+    if not has_final_crlf:
         return None
-    if parsed[0][1] != RECORD_MAGIC:
+    parsed = tuple(int(value, 16) for value in match.groups())
+    if match.group(1) != RECORD_MAGIC:
         raise RuntimeError("terminal fault record magic is invalid")
-    if int(parsed[1][1], 16) != 4:
+    if parsed[1] != 4:
         raise RuntimeError("terminal fault did not use the EL1h synchronous vector")
-    syndrome = int(parsed[2][1], 16)
+    syndrome = parsed[2]
     if syndrome >> 26 != 0x3C or not (syndrome & (1 << 25)) or syndrome & 0xFFFF != 0x18:
         raise RuntimeError("terminal fault ESR does not describe the expected BRK #0x18")
-    saved_pstate = int(parsed[5][1], 16)
+    if parsed[4] != 0:
+        raise RuntimeError("QEMU BRK #0x18 FAR must remain zero")
+    elr = parsed[3]
+    if elr & 3:
+        raise RuntimeError("terminal fault ELR is not AArch64 instruction aligned")
+    saved_pstate = parsed[5]
     if saved_pstate & 0x3FF != 0x3C5:
         raise RuntimeError("saved PSTATE is not masked EL1h")
-    return output
+    return parsed
 
 
-def verify_fault_record(output):
+def verify_fault_record(output, kernel):
     """Require a complete, ordered, fixed-width rendering of the 48-byte record."""
+    fault_offset, load_span = fault_instruction_offset(kernel)
     result = _record_if_complete(output)
     if result is None:
         raise RuntimeError("terminal fault record is incomplete")
-    return result
+    values = result
+    elr = values[3]
+    if elr < fault_offset:
+        raise RuntimeError("terminal fault ELR precedes the loaded kernel base")
+    load_base = elr - fault_offset
+    if load_base % PAGE_SIZE or load_base < QEMU_RAM_BASE or load_base + load_span > QEMU_RAM_END:
+        raise RuntimeError("terminal fault ELR is outside the loaded executable QEMU RAM range")
+    return output
 
 
 def _stage_and_command(efi, kernel, qemu, firmware_code, firmware_vars, directory):
@@ -167,6 +231,7 @@ def boot(efi, kernel, qemu, firmware_code, firmware_vars, startup_timeout,
                         clean_output = harness.TERMINAL_ESCAPE.sub(b"", bytes(output))
                         complete = _record_if_complete(clean_output) if seen == len(MARKERS) else None
                         if complete is not None:
+                            verify_fault_record(clean_output, kernel)
                             record_complete = True
                             halt_deadline = time.monotonic() + halt_observation
                 finally:

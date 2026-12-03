@@ -78,6 +78,18 @@ class QemuSha256Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(FAILURE, result.stderr)
 
+    def test_rejects_output_over_64k_before_markers(self):
+        flood = ["x"] * 33000
+        result = self.boot([*flood, *MARKERS])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("output exceeded", result.stderr)
+
+    def test_rejects_output_over_64k_after_partial_markers(self):
+        flood = ["x"] * 33000
+        result = self.boot([*MARKERS[:-1], *flood, MARKERS[-1]])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("output exceeded", result.stderr)
+
     def test_times_out_when_qemu_stalls(self):
         result = self.boot(MARKERS[:1], wait=True)
         self.assertEqual(result.returncode, 1, result.stderr)

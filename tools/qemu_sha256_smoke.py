@@ -49,8 +49,9 @@ def read_test_output(process, timeout):
             chunk = os.read(process.stdout.fileno(), 4096)
             if not chunk:
                 fail("QEMU exited before the SHA-256 tests completed")
+            if len(output) + len(chunk) > OUTPUT_LIMIT:
+                fail(f"QEMU output exceeded the {OUTPUT_LIMIT}-byte limit")
             output.extend(chunk)
-            del output[:-OUTPUT_LIMIT]
             *lines, pending_line = (pending_line + chunk).split(b"\n")
             if len(pending_line) > OUTPUT_LIMIT:
                 # A truncated line cannot become an exact marker.

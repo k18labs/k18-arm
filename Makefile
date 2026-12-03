@@ -1,0 +1,30 @@
+CLANG ?= clang
+LLD_LINK ?= lld-link
+LLVM_READOBJ ?= llvm-readobj
+BUILD ?= build
+
+ASM_OBJECTS := $(BUILD)/uefi_smoke.obj $(BUILD)/kernel_smoke.obj
+EFI_IMAGE := $(BUILD)/BOOTAA64.EFI
+EFI_MAP := $(BUILD)/BOOTAA64.map
+
+.DEFAULT_GOAL := asm-smoke
+.DELETE_ON_ERROR:
+.PHONY: asm-smoke
+
+asm-smoke: $(EFI_IMAGE) $(EFI_MAP)
+
+$(BUILD):
+	mkdir -p "$@"
+
+$(BUILD)/%.obj: src/arm64/%.S | $(BUILD)
+	$(CLANG) --target=aarch64-unknown-windows -fintegrated-as -c "$<" -o "$@"
+
+$(EFI_IMAGE) $(EFI_MAP) &: $(ASM_OBJECTS) Makefile
+	@set -e; for object in $(ASM_OBJECTS); do \
+		headers=$$($(LLVM_READOBJ) --file-headers "$$object"); \
+		if ! printf '%s\n' "$$headers" | grep -q 'Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)'; then \
+			printf '%s is not AArch64 COFF\n' "$$object" >&2; \
+			exit 1; \
+		fi; \
+	done
+	$(LLD_LINK) /machine:arm64 /subsystem:efi_application /entry:efi_main /nodefaultlib /timestamp:0 /map:"$(EFI_MAP)" /out:"$(EFI_IMAGE)" $(ASM_OBJECTS)

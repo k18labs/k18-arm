@@ -1,11 +1,11 @@
-"""Check the Lib:Object column of an LLD COFF link map against the assembly inputs."""
+"""Verify the linker's complete object list and its reported COFF symbol origins."""
 
 import argparse
 from pathlib import Path
 import re
 
 
-def check(map_file, sources, objects):
+def check_response(response_file, sources):
     for source in sources:
         if source.suffix != ".S" or not source.is_file():
             raise ValueError(f"expected an existing .S source: {source}")
@@ -13,13 +13,26 @@ def check(map_file, sources, objects):
     if len(stems) != len(sources):
         raise ValueError("assembly source stems must be unique")
 
-    for obj in objects:
-        if obj.stem not in stems or obj.suffix != ".obj":
-            raise ValueError(f"object has no matching .S source: {obj}")
-    if len(objects) != len(stems) or {obj.stem for obj in objects} != stems:
-        raise ValueError("each assembly source must have exactly one listed object")
+    expected = {response_file.parent / (stem + ".obj") for stem in stems}
+    seen = set()
+    # The recipe emits one double-quoted path per line. Reject any other
+    # syntax, including nested response files and additional linker options.
+    for line in response_file.read_text().splitlines():
+        match = re.fullmatch(r'"([^"\\\x00-\x1f]+)"', line)
+        if not match:
+            raise ValueError(f"invalid response file entry: {line!r}")
+        obj = Path(match[1])
+        if obj not in expected:
+            raise ValueError(f"unlisted link input: {obj}")
+        if obj in seen:
+            raise ValueError(f"duplicate link input: {obj}")
+        seen.add(obj)
+    if expected - seen:
+        raise ValueError(f"objects missing from response file: {sorted(map(str, expected - seen))}")
+    return {obj.name for obj in expected}
 
-    expected = {obj.name for obj in objects}
+
+def check_map(map_file, expected):
     seen = set()
     symbols = False
     for line in map_file.read_text().splitlines():
@@ -43,10 +56,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--map", type=Path, required=True)
     parser.add_argument("--source", type=Path, action="append", required=True)
-    parser.add_argument("--object", type=Path, action="append", required=True)
+    parser.add_argument("--response-file", type=Path, required=True)
     args = parser.parse_args()
     try:
-        check(args.map, args.source, args.object)
+        expected = check_response(args.response_file, args.source)
+        check_map(args.map, expected)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

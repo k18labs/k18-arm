@@ -4,11 +4,28 @@ K18 ARM is an assembly-first restart for AArch64. The current executable is a UE
 
 ## Build and boot
 
-Use Linux or WSL Ubuntu 26.04 on x86-64. CI uses GNU Make, Python 3, LLVM 21.1.8 (Clang, LLD and llvm-readobj), QEMU 10.2.1 and the AAVMF firmware from Ubuntu's edk2 package. Install the CI package versions as root.
+Use Linux or WSL Ubuntu 26.04 on x86-64. CI uses GNU Make, Python 3, LLVM 21.1.8 (Clang, LLD and llvm-readobj), QEMU 10.2.1 and the AAVMF firmware from Ubuntu's edk2 package. Install the CI package versions as root using the signed Ubuntu archive at snapshot `20261203T164701Z`. The commands below use temporary package indexes for this build. [Ubuntu Snapshot Service](https://snapshot.ubuntu.com/)
 
 ```sh
-apt-get update
-apt-get install -y --no-install-recommends make python3 \
+snapshot_dir=$(mktemp -d)
+chmod 755 "$snapshot_dir"
+cat > "$snapshot_dir/ubuntu.sources" <<'EOF'
+Types: deb
+URIs: https://snapshot.ubuntu.com/ubuntu/20261203T164701Z/
+Suites: resolute resolute-updates
+Components: main universe
+Targets: Packages
+By-Hash: no
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+Check-Valid-Until: no
+EOF
+snapshot_apt() {
+  apt-get -o Acquire::Retries=2 -o Dir::Etc::sourcelist="$snapshot_dir/ubuntu.sources" \
+    -o Dir::Etc::sourceparts=- -o Dir::State::lists="$snapshot_dir/lists" "$@"
+}
+mkdir "$snapshot_dir/lists"
+snapshot_apt update --error-on=any
+snapshot_apt install -y --no-install-recommends make python3 \
   clang-21=1:21.1.8-6ubuntu1 lld-21=1:21.1.8-6ubuntu1 llvm-21=1:21.1.8-6ubuntu1 \
   qemu-system-arm=1:10.2.1+ds-1ubuntu3.3 qemu-efi-aarch64=2025.11-3ubuntu7.4
 ```

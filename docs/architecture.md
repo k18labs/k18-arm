@@ -1,6 +1,6 @@
 # Assembly-first architecture
 
-The build produces one AArch64 PE/COFF EFI application. Clang's integrated assembler emits one COFF object per explicitly listed assembly unit. LLD links the objects with `efi_main` as the entry point, the EFI application subsystem, a zero timestamp and default libraries disabled. The build checks each object's machine type. The link-map guard compares the reported symbol origins with the declared object list.
+The build produces one AArch64 PE/COFF EFI application. Clang's integrated assembler emits one COFF object per explicitly listed assembly unit. LLD links the objects with `efi_main` as the entry point, the EFI application subsystem, a zero timestamp and default libraries disabled. The build checks each object's machine type. The build derives the complete object list from the declared assembly sources and writes it to `BOOTAA64.rsp`. LLD reads its object inputs from that file. The guard checks each response-file path against the expected build directory and source stem, then compares the map's symbol origins with the same list.
 
 ## Firmware call sequence
 

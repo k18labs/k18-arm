@@ -47,10 +47,15 @@ class AssemblySmokeTests(unittest.TestCase):
             output = self.build_image(build)
             link_command = next((line for line in output.splitlines() if "/entry:efi_main" in line), "")
             arguments = shlex.split(link_command)
-            self.assertIn("/nodefaultlib", arguments)
+            response = build / "BOOTAA64.rsp"
+            self.assertCountEqual(arguments[1:], [
+                "/machine:arm64", "/subsystem:efi_application", "/entry:efi_main",
+                "/nodefaultlib", "/timestamp:0", f"/map:{build / 'BOOTAA64.map'}",
+                f"/out:{build / 'BOOTAA64.EFI'}", f"@{response}",
+            ])
             expected_objects = {"uefi_smoke.obj", "kernel_smoke.obj"}
             self.assertCountEqual(
-                [Path(arg).name for arg in arguments if arg.endswith(".obj")], expected_objects
+                shlex.split(response.read_text()), [str(build / name) for name in expected_objects]
             )
             link_map = (build / "BOOTAA64.map").read_text()
             self.assertEqual(set(re.findall(r"[\w.-]+\.obj\b", link_map)), expected_objects)

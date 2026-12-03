@@ -55,10 +55,17 @@ class AssemblyLinkTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(name, result.stderr)
 
-    def run_elf_guard(self, *, extra_origin=None, missing=None):
+    def run_elf_guard(self, *, extra_origin=None, missing=None, extra_response=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             objects = [root / name for name in ("kernel_entry.o", "exception_vectors.o", "pl011_diag.o")]
+            response = root / "KERNEL.rsp"
+            if extra_response == "duplicate-first":
+                extras = [objects[0]]
+            else:
+                extras = extra_response if isinstance(extra_response, (tuple, list)) else [extra_response]
+            response_objects = [*objects, *(Path(obj) for obj in extras if obj is not None)]
+            response.write_text("".join(f'"{obj}"\n' for obj in response_objects))
             lines = [f"  1000 1000 100 {obj}:(.text)" for obj in objects
                      if missing != obj.name]
             if extra_origin is not None:
@@ -67,6 +74,7 @@ class AssemblyLinkTests(unittest.TestCase):
             link_map.write_text("VMA LMA Size Input\n" + "\n".join(lines) + "\n")
             return subprocess.run(
                 [sys.executable, ROOT / "tools/check_assembly_only.py", "--elf-map", link_map,
+                 "--elf-response", response,
                  *(argument for obj in objects for argument in ("--object", obj))],
                 capture_output=True, text=True,
             )
@@ -82,3 +90,19 @@ class AssemblyLinkTests(unittest.TestCase):
         result = self.run_elf_guard(missing="kernel_entry.o")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("kernel_entry.o", result.stderr)
+
+    def test_elf_response_rejects_unexpected_object_without_map_symbol(self):
+        result = self.run_elf_guard(extra_response="runtime.o")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unlisted link input", result.stderr)
+        self.assertIn("runtime.o", result.stderr)
+
+    def test_elf_response_rejects_duplicate_and_foreign_path(self):
+        duplicate = self.run_elf_guard(extra_response="duplicate-first")
+        self.assertNotEqual(duplicate.returncode, 0)
+        self.assertIn("duplicate link input", duplicate.stderr)
+
+        foreign = self.run_elf_guard(extra_response="foreign/kernel_entry.o")
+        self.assertNotEqual(foreign.returncode, 0)
+        self.assertIn("unlisted link input", foreign.stderr)
+        self.assertIn("foreign", foreign.stderr)

@@ -4,7 +4,7 @@ The project is an assembly-first port of K18 for AArch64. Only the hand-written 
 
 ## Phase 1: firmware handoff and terminal exceptions
 
-**Status: implementation complete; whole-scope review and build/CI integration in progress.** The phase defines boot-info ABI v1, hashes and validates a restricted raw kernel ELF, copies its segments, retries stale UEFI memory-map keys within fixed bounds, transitions to EL1h, validates the first-instruction state, installs all EL1 exception vectors, and records terminal faults. QEMU/AAVMF is the validated environment. The early PL011 profile is temporary and QEMU-specific.
+**Status: implementation and whole-scope technical review complete; parent final sign-off is pending.** The phase defines boot-info ABI v1, hashes and validates a restricted raw kernel ELF, copies its segments, retries stale UEFI memory-map keys within fixed bounds, transitions to EL1h, validates the first-instruction state, installs all EL1 exception vectors, and records terminal faults. QEMU/AAVMF is the validated environment. The early PL011 profile is temporary and QEMU-specific.
 
 Acceptance includes deterministic assembly-only EFI and kernel outputs, no undefined symbols/imports/relocations or W+X ELF segments, host parser and harness tests, SHA/ELF known-answer QEMU tests, normal handoff, tamper and malformed-input rejection, real ExitBootServices stale-key recovery/exhaustion, and a fault record followed by a silent halt. These checks do not establish physical hardware support, Secure Boot, signing, anti-rollback, or measured hardware performance.
 

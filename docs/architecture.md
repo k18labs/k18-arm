@@ -11,7 +11,7 @@ K18 ARM is being rebuilt as a fully assembly-written AArch64 product. The shippe
 5. After a successful exit, the loader makes no further firmware calls. It cleans retained ranges, normalizes EL1/EL2 state, masks interrupts, and enters the kernel at EL1h. At the first instruction x0 points to boot-info, x1–x29 are zero, x30 points to the EFI return trap, and SP is aligned.
 6. The kernel validates its entry state and boot-info fields, checks x30 against the retained EFI LoaderCode range and the return-trap instructions, installs the 16-slot EL1 vector table, and prints a bounded diagnostic on the test UART. Synchronous exceptions write the 48-byte terminal fault record before output and then halt.
 
-The ABI layout and exact handoff contract are in [`boot_abi.inc`](../src/arm64/boot_abi.inc). The approved implementation design is in [`firmware-handoff-design.md`](superpowers/specs/2026-12-03-firmware-handoff-design.md).
+The ABI layout and exact handoff contract are in [`boot_abi.inc`](../src/arm64/boot_abi.inc). The approved design is in [`firmware-handoff-design.md`](superpowers/specs/2026-12-03-firmware-handoff-design.md), and its execution plan is in [`2026-12-03-firmware-handoff.md`](superpowers/plans/2026-12-03-firmware-handoff.md).
 
 ## Current platform limits
 

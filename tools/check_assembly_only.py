@@ -72,20 +72,44 @@ def check_elf_map(map_file, objects):
         raise ValueError(f"objects missing from ELF link map: {', '.join(sorted(missing))}")
 
 
+def check_elf_response(response_file, objects):
+    expected = {str(Path(path)) for path in objects}
+    if len(expected) != len(objects) or not expected:
+        raise ValueError("ELF object list must be nonempty and unique")
+    seen = set()
+    for line in response_file.read_text().splitlines():
+        match = re.fullmatch(r'"([^"\\\x00-\x1f]+)"', line)
+        if not match:
+            raise ValueError(f"invalid ELF response file entry: {line!r}")
+        obj = match[1]
+        if obj not in expected:
+            raise ValueError(f"unlisted link input: {obj}")
+        if obj in seen:
+            raise ValueError(f"duplicate link input: {obj}")
+        seen.add(obj)
+    missing = expected - seen
+    if missing:
+        raise ValueError(f"objects missing from ELF response file: {', '.join(sorted(missing))}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--map", type=Path)
     parser.add_argument("--source", type=Path, action="append")
     parser.add_argument("--response-file", type=Path)
     parser.add_argument("--elf-map", type=Path)
+    parser.add_argument("--elf-response", type=Path)
     parser.add_argument("--object", type=Path, action="append", default=[])
     args = parser.parse_args()
     try:
-        if args.elf_map is not None:
+        if args.elf_map is not None or args.elf_response is not None:
             if args.response_file is not None or args.map is not None or args.source:
                 raise ValueError("ELF-map mode cannot be combined with COFF map arguments")
+            if args.elf_map is None or args.elf_response is None:
+                raise ValueError("ELF-map mode requires --elf-map and --elf-response")
             if not args.object:
                 raise ValueError("ELF-map mode requires one or more --object arguments")
+            check_elf_response(args.elf_response, args.object)
             check_elf_map(args.elf_map, args.object)
         else:
             if args.response_file is None or args.map is None or not args.source:

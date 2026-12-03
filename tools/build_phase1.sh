@@ -66,7 +66,8 @@ build_kernel() {
     printf '"%s"\n' "${objects[@]}" > "$directory/KERNEL.rsp"
     "$LD_LLD" -pie --no-dynamic-linker -z max-page-size=4096 -T src/arm64/kernel.ld \
         "-Map=$directory/kernel.map" -o "$directory/KERNEL.ELF" "@$directory/KERNEL.rsp"
-    local checker=("$PYTHON" tools/check_assembly_only.py --elf-map "$directory/kernel.map")
+    local checker=("$PYTHON" tools/check_assembly_only.py --elf-response "$directory/KERNEL.rsp" \
+        --elf-map "$directory/kernel.map")
     for object in "${objects[@]}"; do checker+=(--object "$object"); done
     "${checker[@]}"
     "$PYTHON" tools/check_kernel_elf.py "$directory/KERNEL.ELF"

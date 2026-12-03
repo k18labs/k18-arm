@@ -1,11 +1,14 @@
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 import subprocess
 import sys
 import tempfile
 import textwrap
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from tools.check_kernel_elf import ElfError, ElfLayout, check_kernel_elf
 
@@ -132,6 +135,25 @@ class RunnerTests(unittest.TestCase):
         result = self.boot(f"{PASS}\n", later=("returning\n",), stall=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("exited", result.stderr)
+
+    def test_drains_bytes_already_queued_at_cutoff(self):
+        with patch.object(sys, "path", [str(RUNNER.parent), *sys.path]):
+            read_result = run_path(str(RUNNER))["read_result"]
+        pass_line = (PASS + "\n").encode()
+        for marker, reason in ((FAIL, "validator failed"), (PASS, "duplicate")):
+            with self.subTest(marker=marker):
+                reader, writer = os.pipe()
+                with os.fdopen(reader, "rb") as stream, os.fdopen(writer, "wb", buffering=0) as out:
+                    # All bytes precede the deadline. Short pipe reads leave two reads'
+                    # worth of ordinary output, then an unterminated marker, behind PASS.
+                    out.write(pass_line + b"x\n" * len(pass_line) + marker.encode())
+                    process = SimpleNamespace(stdout=stream, poll=lambda: None)
+                    ticks = iter((0.0, 0.5))
+                    read = os.read
+                    with patch("time.monotonic", side_effect=lambda: next(ticks, 1.0)), \
+                         patch("os.read", side_effect=lambda fd, n: read(fd, min(n, len(pass_line)))):
+                        with self.assertRaisesRegex(RuntimeError, reason):
+                            read_result(process, timeout=1)
 
 
 if __name__ == "__main__":

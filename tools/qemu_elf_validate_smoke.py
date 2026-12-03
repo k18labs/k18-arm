@@ -42,14 +42,18 @@ def read_result(process, timeout):
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not selector.select(remaining):
-                break
-            chunk = os.read(process.stdout.fileno(), 4096)
+            # At cutoff, poll without waiting until the pipe has no queued bytes.
+            remaining = max(0.0, deadline - time.monotonic())
+            if not selector.select(remaining):
+                if remaining == 0:
+                    break
+                continue
+            capacity = OUTPUT_LIMIT - len(captured)
+            chunk = os.read(process.stdout.fileno(), min(4096, capacity + 1))
             if not chunk:
                 fail("QEMU exited or closed its output before validator completion")
-            captured.extend(chunk)
-            if len(captured) > OUTPUT_LIMIT:
+            captured.extend(chunk[:capacity])
+            if len(chunk) > capacity:
                 fail("QEMU exceeded the serial output limit")
             *lines, pending = (pending + chunk).split(b"\n")
             for line in lines:

@@ -50,10 +50,27 @@ arm_sha256_test:
     cmp     x22, x9
     b.ne    .Lvector
 
-    // Null output and a byte count whose conversion to bits would overflow.
+    // A null output or a 32-byte output range that wraps.
     mov     x0, xzr
     mov     x1, x21
     mov     x2, #3
+    bl      arm_sha256_digest
+    cbz     x0, .Lfailure
+    mov     x0, #-16
+    mov     x1, x21
+    mov     x2, #3
+    bl      arm_sha256_digest
+    cbz     x0, .Lfailure
+
+    // A nonempty null input, an input range that wraps, or a bit length overflow.
+    add     x0, sp, #KAT_DIGEST
+    mov     x1, xzr
+    mov     x2, #1
+    bl      arm_sha256_digest
+    cbz     x0, .Lfailure
+    add     x0, sp, #KAT_DIGEST
+    mov     x1, #-16
+    mov     x2, #32
     bl      arm_sha256_digest
     cbz     x0, .Lfailure
     add     x0, sp, #KAT_DIGEST

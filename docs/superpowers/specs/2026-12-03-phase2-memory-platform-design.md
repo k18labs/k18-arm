@@ -138,7 +138,7 @@ For `compatible` string lists, `status`, `reg`, `#address-cells`, `#size-cells`,
 Disabled devices are not candidates. A missing FDT is an error in Phase 2. The Phase 1
 QEMU-absence exception is removed once the loader integration for this phase is ready.
 
-Private assembly interfaces (AAPCS64, x0-x2 inputs):
+Private assembly interfaces (AAPCS64, inputs are listed per routine):
 
 - `k18_fdt_validate(x0=blob, x1=bytes, x2=workspace) -> x0=status` validates and fills
   the bounded parsed-node table and reservation list.
@@ -152,9 +152,13 @@ Private assembly interfaces (AAPCS64, x0-x2 inputs):
   this phase.
 - `k18_mmu_build(x0=boot_info, x1=platform_out, x2=memory_state) -> x0=status` allocates
   and fills the translation tables without enabling them.
-- `k18_mmu_enable(x0=ttbr0_pa, x1=tcr_value, x2=mair_value) -> no return` installs the
-  table regime, synchronizes TLBs, enables M/C/I and WXN, switches SP to its guarded
-  alias, then branches back to its caller in the same identity-mapped code.
+- `k18_mmu_enable(x0=ttbr0_pa, x1=tcr_value, x2=mair_value,
+  x3=kernel_stack_alias_top) -> noreturn` is entered with a tail `b`, not `bl`. It installs
+  the table regime, synchronizes TLBs, enables M/C/I and WXN, switches SP to the already
+  active guarded alias, then branches to the distinct identity-mapped symbol
+  `k18_mmu_enabled_continue`. Before entering it, the caller stores the exception-stack
+  alias top in the mapped kernel-private runtime variable used by the vector handler. It
+  never returns through LR.
 - `k18_clock_frequency() -> x0=Hz` and `k18_clock_read() -> x0=counter ticks`; zero
   frequency or inaccessible/trapped counter is a platform-init failure.
 
@@ -203,11 +207,17 @@ both guard faults reach the terminal record without writing into adjacent mapped
 
 Build all tables while the Phase 1 MMU is still off. With interrupts masked and vectors
 installed, finish table writes, execute `DSB SY`, write MAIR/TCR/TTBR0, invalidate the
-EL1 TLB with the required `DSB`/`TLBI`/`DSB`/`ISB` sequence, program SCTLR_EL1 M/C/I/WXN,
-execute `ISB`, then switch SP to its alias before the first stack access. The exact
-register encoding and enable order must be checked against the Arm architecture guide
-and tested on both firmware source levels. Do not claim generic cache coherency or DMA
-safety from the QEMU tests.
+EL1 TLB with the required `DSB`/`TLBI`/`DSB`/`ISB` sequence, and program SCTLR_EL1
+M/C/I/WXN. `k18_mmu_enable` is a noreturn handoff: it has no prologue, spills, push/pop,
+or return path. It keeps the current code and old physical stack identity-mapped during
+the transition, executes `ISB`, then loads SP from the caller-supplied guarded-alias top
+and immediately branches to `k18_mmu_enabled_continue`. No instruction after the SP
+write may read or write the old stack; stack use resumes only at the continuation, where
+the guarded alias is active. The continuation is itself identity-mapped executable
+kernel text. This avoids relying on an LR saved on the old stack and makes the control
+flow explicit. The exact register encoding and enable order must be checked against the
+Arm architecture guide and tested on both firmware source levels. Do not claim generic
+cache coherency or DMA safety from the QEMU tests.
 
 ### Concrete AAVMF/QEMU MMIO-descriptor probe
 
@@ -270,7 +280,10 @@ host-parser success for guest-assembly behavior.
   Verify normal WBWA identity RAM, no Device mapping over RAM, Device-nGnRnE only on
   approved MMIO, no user access, kernel text RO/X, rodata RO/XN, writable sections
   RW/XN, stacks/page tables RW/XN, FDT/map/boot-info RO/XN, unmapped stack guards, and no
-  W+X physical alias.
+  W+X physical alias. The continuation marker reports SP and must show it inside the
+  guarded kernel-stack alias. Inspect disassembly from SCTLR.M enable through the
+  continuation to confirm that after `mov sp, alias_top` there is no stack load/store,
+  push/pop, or return before the branch reaches the continuation.
 - Fault probes: test-only writes to `.text`/`.rodata`, execute from `.data`, and access
   each guard page. Each must produce the expected data/instruction abort record and
   remain in the terminal halt; a normal marker or silent timeout alone cannot pass.
@@ -337,6 +350,15 @@ ownership. Phase 2 success alone does not mean networking or full K18 behavior i
 complete.
 
 ## Independent design review
+
+- **Minor finding:** `k18_mmu_enable` was described as non-returning but also as
+  branching back to its caller, leaving control flow and stack/LR use unclear at the
+  moment translation becomes active.
+- **Response:** The interface is now explicitly `noreturn`, entered by a tail branch,
+  and transfers to the named `k18_mmu_enabled_continue` symbol after switching SP to the
+  guarded alias. The transition routine has no return path or stack spills; no old-stack
+  access is permitted after SP changes. The continuation remains in identity-mapped
+  executable text and can use the new stack normally.
 
 - **Minor finding:** The original MMIO rule required descriptor and non-RAM proof for
   the raw FDT register interval, which could allow a 4 KiB Device mapping to extend into

@@ -65,6 +65,32 @@ _start:
     cmp     w9, #4
     b.ne    fail_valid
 
+    ldr x9, =k18_rng_state
+    ldr x10, [x9, #K18_RNG_PREVIOUS_RAW]
+    cmp x10, #0x404
+    b.ne fail_health_state
+    ldr w10, [x9, #K18_RNG_SOURCE_HEALTH]
+    cmp w10, #1
+    b.ne fail_health_state
+
+    // The adjacent-word health check continues across source collections.
+    mov w9, #5
+    ldr x10, =scenario
+    str w9, [x10]
+    ldr x10, =read_calls
+    str wzr, [x10]
+    mov x0, #0xa5
+    bl fill_seed
+    bl k18_rng_source_init
+    cmp x0, #K18_RNG_HEALTH
+    b.ne fail_cross_call_status
+    ldr x9, =read_calls
+    ldr w9, [x9]
+    cmp w9, #1
+    b.ne fail_cross_call_count
+    bl seed_is_zero
+    cbnz x0, fail_cross_call_wipe
+
     // Exhausted attempts stop at eight and wipe partial seed material.
     mov     w9, #1
     ldr     x10, =scenario
@@ -191,6 +217,11 @@ fail_partial_status: ldr x0, =msg_status; b fail
 fail_partial_count: ldr x0, =msg_count; b fail
 fail_partial_wipe: ldr x0, =msg_wipe; b fail
 fail_health:    ldr x0, =msg_health; b fail
+fail_cross_call_health: ldr x0, =msg_cross_call_health; b fail
+fail_cross_call_status: ldr x0, =msg_cross_call_status; b fail
+fail_cross_call_count: ldr x0, =msg_cross_call_count; b fail
+fail_cross_call_wipe: ldr x0, =msg_cross_call_wipe; b fail
+fail_health_state: ldr x0, =msg_health_state; b fail
 fail:
     bl      semihost_write0
     mov     x0, #0x20
@@ -229,6 +260,8 @@ k18_rng_test_read:
 .Lprovider_value:
     cmp     w11, #3
     b.eq    .Lprovider_repeat
+    cmp     w11, #5
+    b.eq    .Lprovider_cross_call
     // Normal source words are 0x101, 0x202, 0x303, and 0x404.
     lsl     x0, x10, #8
     add     x0, x0, x10
@@ -236,6 +269,10 @@ k18_rng_test_read:
     ret
 .Lprovider_repeat:
     mov     x0, #0x55
+    mov     x1, #1
+    ret
+.Lprovider_cross_call:
+    mov     x0, #0x404
     mov     x1, #1
     ret
 .Lprovider_partial:
@@ -261,6 +298,11 @@ msg_count: .asciz "RNG_SOURCE_FAIL_COUNT\n"
 msg_wipe: .asciz "RNG_SOURCE_FAIL_WIPE\n"
 msg_recovery: .asciz "RNG_SOURCE_FAIL_RETRY_RECOVERY\n"
 msg_health: .asciz "RNG_SOURCE_FAIL_REPEAT_WIPE\n"
+msg_cross_call_health: .asciz "RNG_SOURCE_FAIL_CROSS_CALL_REPEAT\n"
+msg_cross_call_status: .asciz "RNG_SOURCE_FAIL_CROSS_CALL_STATUS\n"
+msg_cross_call_count: .asciz "RNG_SOURCE_FAIL_CROSS_CALL_COUNT\n"
+msg_cross_call_wipe: .asciz "RNG_SOURCE_FAIL_CROSS_CALL_WIPE\n"
+msg_health_state: .asciz "RNG_SOURCE_FAIL_STORED_HEALTH_STATE\n"
 expected_seed:
     .xword 0x101, 0x202, 0x303, 0x404
 

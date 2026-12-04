@@ -16,7 +16,7 @@ The output must be a new or existing child directory of `build/phase2/`. The bui
 
 ## Manifest contract
 
-The root must be a JSON object. Unknown keys are rejected. All keys are required; keys not used by a mode must be `null` or an empty array as specified below.
+The root must be a JSON object. Unknown keys are rejected. `kind`, `efi_sources`, `kernel_sources`, `defines`, and `include_paths` are always required. Mode-specific entry names and `kernel_linker_script` may be omitted when unused; if present but unused, they should be `null`. For an unused `kernel_linker_script`, an empty string is also treated as unset.
 
 | Key | Type | Rule |
 | --- | --- | --- |

@@ -1,0 +1,113 @@
+import unittest
+import socket
+import time
+
+from tools.qemu_mmio_map_probe import parse_guest_report, prove_coverage, qmp_command, qmp_connect
+
+
+def report(*descriptors, map_bytes=None):
+    if map_bytes is None:
+        map_bytes = len(descriptors) * 64
+    header = (f"K18MAP1 fdt=0x{0x1000:016x} fdt_bytes=0x{0x100:016x} "
+              f"map=0x{0x2000:016x} map_bytes=0x{map_bytes:016x} "
+              f"stride=0x{64:016x} version=0x{1:016x} fdt_source=0x{1:016x}\n")
+    rows = "".join(f"D 0x{a:016x} 0x{b:016x} 0x{t:016x}\n" for a, b, t in descriptors)
+    return parse_guest_report((header + rows).encode())
+
+
+class ProbeReportTests(unittest.TestCase):
+    def test_valid_full_page_mmio_coverage_and_ram_ranges(self):
+        parsed = report((0x9000000, 0x9001000, 11), (0x40000000, 0x50000000, 7), (0xa000000, 0xa0001000, 11))
+        result = prove_coverage([("pl011", 0x9000000, 0x1000), ("virtio", 0xa000000, 0x100)], parsed)
+        self.assertEqual(result[0]["descriptor_type"], 11)
+        self.assertEqual(result[0]["rounded"], (0x9000000, 0x9001000))
+
+    def test_partial_page_descriptor_fails(self):
+        parsed = report((0x9000000, 0x9001000, 11))
+        with self.assertRaisesRegex(ValueError, "full MMIO descriptor coverage"):
+            prove_coverage([("uart", 0x9000ff0, 0x20)], parsed)
+
+    def test_ram_overlap_fails(self):
+        parsed = report((0x9000000, 0x9001000, 11), (0x9000000, 0x9010000, 7))
+        with self.assertRaisesRegex(ValueError, "overlaps RAM"):
+            prove_coverage([("uart", 0x9000000, 0x100)], parsed)
+
+    def test_wrong_descriptor_type_fails_closed(self):
+        parsed = report((0x9000000, 0x9001000, 0))
+        with self.assertRaisesRegex(ValueError, "MemoryMappedIO"):
+            prove_coverage([("uart", 0x9000000, 0x100)], parsed)
+
+    def test_overflow_and_duplicate_ranges_rejected(self):
+        with self.assertRaises(ValueError):
+            prove_coverage([("uart", 0xfffffffffffff000, 0x2000)], {"descriptors": [], "ram": []})
+        parsed = {"descriptors": [{"start": 0x9000000, "end": 0x9001000, "type": 11}] * 2, "ram": []}
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            prove_coverage([], parsed)
+
+    def test_missing_field_and_oversized_report_rejected(self):
+        with self.assertRaisesRegex(ValueError, "missing report fields"):
+            parse_guest_report(b"K18MAP1 fdt=0x0000000000001000\n")
+        with self.assertRaisesRegex(ValueError, "output limit"):
+            parse_guest_report(b"x" * 65537)
+
+    def test_early_qemu_exit_is_failure(self):
+        from tools.qemu_mmio_map_probe import require_guest_report
+        with self.assertRaisesRegex(RuntimeError, "exited"):
+            require_guest_report(b"", returncode=1)
+
+
+class FakeSocket:
+    def __init__(self, replies=(), *, stall=False):
+        self.replies = [bytearray(reply) for reply in replies]
+        self.stall = stall
+        self.timeouts = []
+        self.sent = []
+        self.connected = None
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+
+    def connect(self, address):
+        self.connected = address
+
+    def sendall(self, value):
+        self.sent.append(value)
+
+    def recv(self, size):
+        if self.replies:
+            chunk = self.replies[0]
+            result = bytes(chunk[:size])
+            del chunk[:size]
+            if not chunk:
+                self.replies.pop(0)
+            return result
+        if self.stall:
+            timeout = self.timeouts[-1]
+            time.sleep(min(timeout + 0.01, 0.05))
+            raise socket.timeout("fake timeout")
+        return b""
+
+
+class QmpDeadlineTests(unittest.TestCase):
+    def test_qmp_timeout_uses_socket_deadline(self):
+        fake = FakeSocket([b'{"QMP":{}}\r\n'], stall=True)
+        with self.assertRaisesRegex(RuntimeError, "QMP read failed or timed out"):
+            qmp_command(fake, 1, "stop", deadline=time.monotonic() + 0.02)
+        self.assertGreaterEqual(len(fake.timeouts), 2)
+        self.assertLessEqual(fake.timeouts[0], 0.02)
+
+    def test_oversized_qmp_line_is_rejected(self):
+        fake = FakeSocket([b"x" * 65537])
+        with self.assertRaisesRegex(RuntimeError, "response line exceeds size limit"):
+            qmp_command(fake, 1, "stop", deadline=time.monotonic() + 1)
+
+    def test_qmp_connect_sets_remaining_deadline(self):
+        fake = FakeSocket()
+        qmp_connect(fake, "qmp.sock", time.monotonic() + 1)
+        self.assertEqual(fake.connected, "qmp.sock")
+        self.assertGreater(fake.timeouts[0], 0)
+        self.assertLessEqual(fake.timeouts[0], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

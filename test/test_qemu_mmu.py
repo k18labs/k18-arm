@@ -58,13 +58,18 @@ class MmuEnableTests(unittest.TestCase):
     def test_el2_source_profile_reports_firmware_el1_return_trap(self):
         self.assertTrue(smoke.is_el1_efi_return_trap({
             "PC": 0x4EA48158, "X30": 0x4EA48150, "PSTATE": 0x800003C5,
-        }))
+        }, (0x4EA46000, 0x4EA49000)))
         self.assertFalse(smoke.is_el1_efi_return_trap({
             "PC": 0x4E9B2A0C, "X30": 0x4E9B2A90, "PSTATE": 0x600003C5,
-        }))
+        }, (0x4EA46000, 0x4EA49000)))
         self.assertFalse(smoke.is_el1_efi_return_trap({
             "PC": 0x4EA48158, "X30": 0x4EA48150, "PSTATE": 0x800003C9,
-        }))
+        }, (0x4EA46000, 0x4EA49000)))
+        # A real terminal fault can also stop 12 bytes after LR. It is kernel
+        # text, outside the loaded EFI image, so it must not be called EFI trap.
+        self.assertFalse(smoke.is_el1_efi_return_trap({
+            "PC": 0x4E9B2A9C, "X30": 0x4E9B2A90, "PSTATE": 0x600003C5,
+        }, (0x4EA46000, 0x4EA49000)))
 
     def test_full_post_enable_map_comparison_rejects_mutations(self):
         expected = [

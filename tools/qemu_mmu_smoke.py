@@ -224,15 +224,44 @@ def _registers(qmp) -> tuple[dict[str, int], str]:
     return values, response
 
 
-def is_el1_efi_return_trap(registers: dict[str, int]) -> bool:
+def _efi_image_range(qmp, directory: Path, registers: dict[str, int]) -> tuple[int, int] | None:
+    """Read the loader context's recorded EFI ImageBase/ImageSize pair."""
+    context = registers.get("X19")
+    if context is None:
+        return None
+    try:
+        image = qmp.read_physical(directory, context + 72, 16,
+                                  "task6-efi-image-range.bin")
+    except (OSError, RuntimeError):
+        return None
+    base, size = struct.unpack("<QQ", image)
+    end = base + size
+    # In the EFI handoff, x19 is the internal loader context inside this image.
+    # In the kernel it is boot-info, whose +72 field is kernel size, not an EFI
+    # image base; requiring the context itself to lie in the image avoids that
+    # ambiguity and prevents kernel terminal PCs from matching the trap check.
+    if (base < 0x40000000 or size == 0 or end <= base or end > 0x50000000
+            or not base <= context < end):
+        return None
+    return base, end
+
+
+def is_el1_efi_return_trap(registers: dict[str, int],
+                           image_range: tuple[int, int] | None) -> bool:
     """Recognize the EL1 `efi_return_trap` loop in an EL2-only fixture."""
     pc = registers.get("PC")
     link = registers.get("X30")
     pstate = registers.get("PSTATE")
+    if image_range is None:
+        return False
+    image_start, image_end = image_range
     # The handoff seeds X30 with efi_return_trap. Its bounded loop is
-    # `msr DAIFSet; wfe; b .Lhalt_start`; CurrentEL is EL1 in PSTATE[3:2].
+    # `msr DAIFSet; wfe; b .Lhalt_start`; both addresses must also lie within
+    # the EFI image range recovered from the live loader context.
     return (pc is not None and link is not None and pstate is not None
-            and pstate & 0xC == 0x4 and link <= pc <= link + 12
+            and pstate & 0xC == 0x4
+            and image_start <= link < image_end and image_start <= pc < image_end
+            and link <= pc <= link + 12
             and (pc - link) % 4 == 0)
 
 
@@ -428,7 +457,8 @@ def run_qemu_case(efi: Path, kernel: Path, *, qemu: str,
                     qmp = platform.QMP(connection, deadline)
                 registers, _register_text = _registers(qmp)
                 if (expected_source_el == 2
-                        and is_el1_efi_return_trap(registers)):
+                        and is_el1_efi_return_trap(
+                            registers, _efi_image_range(qmp, directory, registers))):
                     raise RuntimeError(
                         "EL2 source profile unavailable: firmware entered EFI app at EL1")
                 if kernel_base is None:

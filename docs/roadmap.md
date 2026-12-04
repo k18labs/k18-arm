@@ -20,6 +20,8 @@ Acceptance: valid and malformed generated DTBs; allocator boundary, exhaustion a
 
 ## Phase 3: virtio and network stack
 
+The assembly DHCPv4 client has isolated QEMU RAM-model coverage for lease acquisition, unicast renewal, broadcast rebinding, and expiration. Live DHCP integration remains blocked by the AAVMF gate above.
+
 Implement virtio-net MMIO negotiation, bounded queue configuration, descriptor and buffer ownership, reset behavior, and cache/barrier rules. Add DHCP, ARP, IPv4, IPv6 neighbor discovery and ICMPv6, then TCP state, checksums, retransmission, deadlines, and backpressure. Keep packet and queue parsing bounded and fail closed on malformed device data.
 
 Acceptance: malformed descriptor/packet corpus, ring wrap and reset tests, QEMU DHCP and IPv4/IPv6 TCP connections, connection loss and backpressure tests, repeated resource exhaustion, and memory-corruption checks.

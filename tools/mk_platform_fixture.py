@@ -299,6 +299,11 @@ def fixture_cases():
         ("uart_rounded_virtio_overlap", make_tree(children=rounded_uart_overlap), 8, 1),
         ("memory_map_mismatch", make_tree(children=memory_mismatch), 8, 1),
         ("memory_overlaps_mmio", make_tree(children=memory_overlaps_mmio), 8, 1),
+        ("memory_contains_type9_fdt", make_tree(children=children), 0, 1),
+        ("memory_contains_unusable_fdt_pages", make_tree(children=children), 8, 0),
+        ("memory_contains_acpi_nvs_fdt_pages", make_tree(children=children), 8, 0),
+        ("memory_contains_mmio_fdt_pages", make_tree(children=children), 8, 0),
+        ("memory_contains_unknown_fdt_pages", make_tree(children=children), 8, 0),
         ("malformed_memory_reg", make_tree(children=malformed_memory_reg), 5, 1),
         ("memreserve_entry", make_tree(children=children,
                                         reservations=[(0x41000000, 0x1000)]), 0, 1),
@@ -311,7 +316,7 @@ def fixture_cases():
         ("one_cell_reg_tuples", make_tree(root_props=one_cell_root,
                                            children=one_cell_children), 0, 1),
         ("unsupported_root_cells", make_tree(root_props=unsupported_cells_root,
-                                              children=children), 8, 0xFFFFFFFF),
+                                              children=children), 8, 0),
         ("wrong_root_profile", make_tree(root_props=wrong_root_profile,
                                            children=children), 8, 1),
         ("singleton_root_profile", make_tree(root_props=singleton_root_profile,
@@ -328,11 +333,31 @@ def fixture_cases():
                                                                  0x1000)
                                                                 for i in range(65)]), 8, 1),
     ]
+    # Use the declared tuple widths, so rejection must come from the selected
+    # PL011 bus width check instead of a later tuple-length mismatch.
+    bus_name, _, _ = identity_bus[-1]
+    for name, address, size in (
+        ("device_bus_zero_address_cells", (), (0, 0x1000)),
+        ("device_bus_three_address_cells", (0, 0, 0x09000000), (0, 0x1000)),
+        ("device_bus_zero_size_cells", (0, 0x09000000), ()),
+    ):
+        bus_props = [("#address-cells", struct.pack(">I", len(address))),
+                     ("#size-cells", struct.pack(">I", len(size))), ("ranges", b"")]
+        uart_props = [("compatible", b"arm,pl011\0"),
+                      ("reg", struct.pack(">" + "I" * (len(address) + len(size)),
+                                          *address, *size))]
+        bus = (bus_name, bus_props, [(children[1][0], uart_props)])
+        cases.append((name, make_nested_tree(children=identity_bus[:-1] + [bus]), 8, 0))
     reservation_counts = {"memreserve_entry": 1, "static_reserved_memory": 1}
     timer_nodes = {"single_timer": 6}
     map_cases = {"uart_adjacent_mmio": 1,
                  "uart_conflicting_ram_descriptor": 2,
-                 "uart_rounded_virtio_overlap": 3}
+                 "uart_rounded_virtio_overlap": 3,
+                 "memory_contains_type9_fdt": 9,
+                 "memory_contains_unusable_fdt_pages": 8,
+                 "memory_contains_acpi_nvs_fdt_pages": 10,
+                 "memory_contains_mmio_fdt_pages": 11,
+                 "memory_contains_unknown_fdt_pages": 0xFFFFFFFF}
     return [(name, blob, status, virtio, reservation_counts.get(name, 0),
              timer_nodes.get(name, 0), map_cases.get(name, 0))
             for name, blob, status, virtio in cases]

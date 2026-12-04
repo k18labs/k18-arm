@@ -516,7 +516,7 @@ k18_platform_discover:
     ldr     w10, [x9]
     rev     w10, w10
     cmp     w10, #1
-    b.lo    .Lbus_bad
+    b.lo    .Lbus_unsupported
     cmp     w10, #2
     b.hi    .Lbus_unsupported
     cmp     w10, w22
@@ -538,7 +538,7 @@ k18_platform_discover:
     ldr     w10, [x9]
     rev     w10, w10
     cmp     w10, #1
-    b.lo    .Lbus_bad
+    b.lo    .Lbus_unsupported
     cmp     w10, #2
     b.hi    .Lbus_unsupported
     cmp     w10, w23
@@ -1047,16 +1047,19 @@ k18_platform_discover:
     cmp     x14, x19
     b.ls    .Lram_descriptor_next
     cmp     w10, #1
-    b.lo    .Lram_non_ram_overlap
+    b.lo    .Lram_proof_fail
     cmp     w10, #7
-    b.hi    .Lram_non_ram_overlap
+    b.ls    .Lram_covering_row
+    // EfiACPIReclaimMemory may contain the firmware DTB. It participates
+    // only in this read-only /memory consistency proof.
+    cmp     w10, #9
+    b.ne    .Lram_proof_fail
+.Lram_covering_row:
     cmp     x11, x23
     b.hi    .Lram_descriptor_next
     cmp     x14, x28
     csel    x28, x14, x28, hi
     b       .Lram_descriptor_next
-.Lram_non_ram_overlap:
-    b       .Lram_proof_fail
 .Lram_descriptor_next:
     add     x9, x9, x27
     subs    x24, x24, #1

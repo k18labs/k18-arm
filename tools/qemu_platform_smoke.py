@@ -114,8 +114,7 @@ def decode_result_record(data: bytes, address: int | None = None) -> dict:
     return result
 
 
-def decode_platform_fdt(blob: bytes) -> list[tuple[str, int, int]]:
-    """Decode only enabled Task 3 candidates and supported identity buses."""
+def _decode_fdt_nodes(blob: bytes) -> list[dict]:
     if len(blob) < 40 or struct.unpack_from(">I", blob)[0] != 0xD00DFEED:
         raise ValueError("invalid live FDT header")
     total, struct_off, strings_off, _reserve_off, version = struct.unpack_from(
@@ -178,25 +177,30 @@ def decode_platform_fdt(blob: bytes) -> list[tuple[str, int, int]]:
             raise ValueError("unknown FDT structure token")
     if not ended or stack or not nodes or nodes[0]["name"] != "":
         raise ValueError("incomplete FDT structure")
+    return nodes
 
+
+def _fdt_cells(node: dict, name: str) -> int:
+    value = node["props"].get(name)
+    if value is None:
+        raise ValueError(f"missing {name}")
+    if len(value) != 4:
+        raise ValueError(f"invalid {name}")
+    return struct.unpack(">I", value)[0]
+
+
+def _root_cell_widths(root: dict) -> tuple[int, int]:
+    ac, sc = _fdt_cells(root, "#address-cells"), _fdt_cells(root, "#size-cells")
+    if ac not in (1, 2) or sc not in (1, 2):
+        raise ValueError("unsupported root cell widths")
+    return ac, sc
+
+
+def _decode_platform_devices(nodes: list[dict]) -> list[tuple[str, int, int]]:
     root = nodes[0]
     if root["props"].get("compatible") != b"linux,dummy-virt\0":
         raise ValueError("root compatible is not the pinned singleton")
-
-    def cells(node: dict, name: str, default: int | None = None) -> int:
-        value = node["props"].get(name)
-        if value is None:
-            if default is None:
-                raise ValueError(f"missing {name}")
-            return default
-        if len(value) != 4:
-            raise ValueError(f"invalid {name}")
-        return struct.unpack(">I", value)[0]
-
-    root_ac = cells(root, "#address-cells")
-    root_sc = cells(root, "#size-cells")
-    if root_ac not in (1, 2) or root_sc not in (1, 2):
-        raise ValueError("unsupported root cell widths")
+    root_ac, root_sc = _root_cell_widths(root)
 
     def enabled(index: int) -> bool:
         current: int | None = index
@@ -230,7 +234,7 @@ def decode_platform_fdt(blob: bytes) -> list[tuple[str, int, int]]:
                 raise ValueError("unsupported or disabled candidate bus")
             if bus["props"].get("ranges") != b"":
                 raise ValueError("candidate bus lacks explicit empty identity ranges")
-            ac, sc = cells(bus, "#address-cells"), cells(bus, "#size-cells")
+            ac, sc = _fdt_cells(bus, "#address-cells"), _fdt_cells(bus, "#size-cells")
             if ac not in (1, 2) or sc not in (1, 2) or ac > root_ac or sc > root_sc:
                 raise ValueError("unsupported child bus cell widths")
         reg = node["props"].get("reg", b"")
@@ -257,6 +261,48 @@ def decode_platform_fdt(blob: bytes) -> list[tuple[str, int, int]]:
     return found
 
 
+def decode_platform_fdt(blob: bytes) -> list[tuple[str, int, int]]:
+    """Decode only enabled Task 3 candidates and supported identity buses."""
+    return _decode_platform_devices(_decode_fdt_nodes(blob))
+
+
+def _decode_memory_range(nodes: list[dict]) -> tuple[int, int]:
+    memory = [node for node in nodes if node["props"].get("device_type") == b"memory\0"]
+    if len(memory) != 1 or memory[0]["parent"] != 0:
+        raise ValueError("expected one direct-root memory node")
+    ac, sc = _root_cell_widths(nodes[0])
+    split = ac * 4
+    reg = memory[0]["props"].get("reg", b"")
+    if len(reg) != split + sc * 4:
+        raise ValueError("memory reg must contain one tuple")
+    base = int.from_bytes(reg[:split], "big")
+    size = int.from_bytes(reg[split:], "big")
+    if not size or base + size >= 1 << 64:
+        raise ValueError("invalid memory range")
+    return base, size
+
+
+def _prove_memory_coverage(memory: tuple[int, int], descriptors: list[dict]) -> None:
+    base, size = memory
+    end = base + size
+    ranges = []
+    for row in descriptors:
+        if row["start"] >= end or row["end"] <= base:
+            continue
+        # Type 9 is physical RAM for this cross-check, including the EFI DTB.
+        if not (1 <= row["type"] <= 7 or row["type"] == 9):
+            raise ValueError("memory interval overlaps a non-RAM EFI descriptor")
+        ranges.append((row["start"], row["end"]))
+    covered = base
+    for start, stop in sorted(ranges):
+        if start > covered:
+            break
+        covered = max(covered, stop)
+        if covered >= end:
+            return
+    raise ValueError("memory interval lacks full EFI RAM descriptor coverage")
+
+
 def prove_task3_uart_coverage(uart: tuple[int, int], report: dict) -> None:
     base, size = uart
     if base < 0 or size <= 0 or base + size > (1 << 64):
@@ -280,7 +326,9 @@ def compare_live_discovery(fdt_blob: bytes, map_blob: bytes, descriptor_bytes: i
         raise ValueError("invalid EFI memory map length")
     if len(output_blob) != PLATFORM_OUT_BYTES:
         raise ValueError("platform output record has the wrong length")
-    devices = decode_platform_fdt(fdt_blob)
+    nodes = _decode_fdt_nodes(fdt_blob)
+    devices = _decode_platform_devices(nodes)
+    memory = _decode_memory_range(nodes)
     uart = [(base, size) for name, base, size in devices if name == "pl011"]
     virtio = sorted((base, size) for name, base, size in devices if name == "virtio-mmio")
     if len(uart) != 1 or len(virtio) > 32:
@@ -306,12 +354,15 @@ def compare_live_discovery(fdt_blob: bytes, map_blob: bytes, descriptor_bytes: i
     if output_virtio_count != result["live_virtio_count"]:
         raise ValueError("live virtio count differs from the guest result summary")
     out_flags, = struct.unpack_from("<I", output_blob, 16)
+    out_ram_checks, = struct.unpack_from("<I", output_blob, 48)
     out_reservations, = struct.unpack_from("<I", output_blob, 52)
     out_timer, = struct.unpack_from("<I", output_blob, 44)
     if (out_flags != result["live_flags"]
             or out_reservations != result["live_reservations"]
             or out_timer != result["live_timer_node"]):
         raise ValueError("live output summary fields differ from the RAM result record")
+    if out_ram_checks != 1:
+        raise ValueError("expected one successful guest RAM cross-check")
     descriptors = []
     for off in range(0, len(map_blob), descriptor_bytes):
         kind, = struct.unpack_from("<I", map_blob, off)
@@ -327,7 +378,9 @@ def compare_live_discovery(fdt_blob: bytes, map_blob: bytes, descriptor_bytes: i
                 if d["type"] in qemu_mmio_map_probe.EFI_RAM_TYPES],
     }
     prove_task3_uart_coverage(uart[0], report)
-    return {"uart": uart[0], "virtio": virtio, "descriptors": len(descriptors)}
+    _prove_memory_coverage(memory, descriptors)
+    return {"uart": uart[0], "virtio": virtio, "memory": memory,
+            "descriptors": len(descriptors)}
 
 
 class QMP:
@@ -538,7 +591,7 @@ def boot(args):
                         f"stage={result['failure_stage']} fixtures={result['fixtures']} "
                         f"expected={result['expected']} actual={result['actual']}"
                     )
-                if result["fixtures"] != 42:
+                if result["fixtures"] != 50:
                     raise RuntimeError(f"guest fixture count mismatch: {result['fixtures']}")
                 if result["live_status"] != args.expect_live_status:
                     raise RuntimeError(
@@ -551,7 +604,7 @@ def boot(args):
                 if connection:
                     connection.close()
                 sys.stdout.buffer.write(harness.TERMINAL_ESCAPE.sub(b"", output))
-                print("QMP RAM result: PASS; fixtures=42; "
+                print(f"QMP RAM result: PASS; fixtures={result['fixtures']}; "
                       f"live_status={result['live_status']}; "
                       f"record_pa=0x{result['record_address']:x}")
                 if live_comparison is not None:

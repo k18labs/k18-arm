@@ -122,6 +122,8 @@ kernel_entry:
     b.eq    .Lmap_conflict
     cmp     w0, #3
     b.eq    .Lmap_uart_overlap
+    cmp     w0, #8
+    b.hs    .Lmap_fdt_in_ram
     mov     x10, #80
     str     x10, [x24, #MEMORY_MAP_BYTES_OFFSET]
     mov     w10, #11
@@ -198,6 +200,49 @@ kernel_entry:
     str     x10, [x9, #8]
     mov     x10, #0x10000
     str     x10, [x9, #24]
+    ret
+.Lmap_fdt_in_ram:
+    // The synthetic map describes the actual fixture FDT pages inside the
+    // /memory tuple. Its map selector is the EFI type for those pages.
+    mov     x10, #160
+    str     x10, [x24, #MEMORY_MAP_BYTES_OFFSET]
+    mov     w10, #11
+    str     w10, [x9]
+    ldr     x10, =0x09000000
+    str     x10, [x9, #8]
+    mov     x10, #1
+    str     x10, [x9, #24]
+    ldr     x10, [x24, #FDT_OFFSET]
+    ldr     x11, [x24, #FDT_BYTES_OFFSET]
+    add     x11, x10, x11
+    add     x11, x11, #4095
+    and     x11, x11, #0xfffffffffffff000
+    and     x10, x10, #0xfffffffffffff000
+    ldr     x12, =0x40000000
+    ldr     x13, =0x50000000
+    cmp     x10, x12
+    b.ls    .Lunexpected
+    cmp     x11, x13
+    b.hs    .Lunexpected
+    add     x9, x9, #40
+    mov     w14, #7
+    str     w14, [x9]
+    str     x12, [x9, #8]
+    sub     x15, x10, x12
+    lsr     x15, x15, #12
+    str     x15, [x9, #24]
+    add     x9, x9, #40
+    str     w0, [x9]
+    str     x10, [x9, #8]
+    sub     x15, x11, x10
+    lsr     x15, x15, #12
+    str     x15, [x9, #24]
+    add     x9, x9, #40
+    str     w14, [x9]
+    str     x11, [x9, #8]
+    sub     x15, x13, x11
+    lsr     x15, x15, #12
+    str     x15, [x9, #24]
     ret
 .Lafter_setup_fixture_map:
 
@@ -320,6 +365,9 @@ kernel_entry:
     ldr     w10, [x9, #K18_PLATFORM_OUT_FLAGS]
     tst     w10, #K18_PLATFORM_FLAG_UART_AUTHORIZED
     b.eq    .Lauthorization_failed
+    ldr     w10, [x9, #K18_PLATFORM_OUT_RAM_CHECKS]
+    cmp     w10, #1
+    b.ne    .Lunexpected
     ldr     w10, [x9, #K18_PLATFORM_OUT_VIRTIO_COUNT]
     cmp     w10, w28
     b.ne    .Lvirtio_count_failed
@@ -370,7 +418,7 @@ kernel_entry:
     str     w26, [x29, #K18_PLATFORM_TEST_FIXTURES]
     b       .Lfixture_next
 .Lfixture_matrix_done:
-    cmp     x26, #42
+    cmp     x26, #50
     b.ne    .Lunexpected
     mov     w9, #1
     str     w9, [x29, #K18_PLATFORM_TEST_STATUS_OFFSET]

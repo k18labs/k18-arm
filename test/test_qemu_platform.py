@@ -30,7 +30,11 @@ class PlatformActivationTests(unittest.TestCase):
              ("uart_rounded_mmio_gap", 7),
              ("uart_adjacent_mmio", 0), ("uart_conflicting_ram_descriptor", 7),
              ("uart_rounded_virtio_overlap", 8), ("memory_map_mismatch", 8),
-             ("memory_overlaps_mmio", 8), ("malformed_memory_reg", 5),
+             ("memory_overlaps_mmio", 8), ("memory_contains_type9_fdt", 0),
+             ("memory_contains_unusable_fdt_pages", 8),
+             ("memory_contains_acpi_nvs_fdt_pages", 8),
+             ("memory_contains_mmio_fdt_pages", 8),
+             ("memory_contains_unknown_fdt_pages", 8), ("malformed_memory_reg", 5),
              ("memreserve_entry", 0), ("static_reserved_memory", 0),
              ("dynamic_reserved_memory", 8), ("reserved_missing_ranges", 8),
              ("reserved_memory_cell_mismatch", 8),
@@ -40,8 +44,21 @@ class PlatformActivationTests(unittest.TestCase):
              ("root_profile_extra_entry", 8),
              ("nonidentity_device_bus", 8), ("identity_device_bus", 0),
              ("missing_bus_ranges", 8), ("one_cell_identity_bus", 0),
-             ("disabled_identity_bus", 8), ("reservation_list_overflow", 8)],
+             ("disabled_identity_bus", 8), ("reservation_list_overflow", 8),
+             ("device_bus_zero_address_cells", 8), ("device_bus_three_address_cells", 8),
+             ("device_bus_zero_size_cells", 8)],
         )
+
+    def test_live_profile_decoder_rejects_unsupported_consumed_cell_counts(self):
+        cases = {name: blob for name, blob, *_ in fixture_cases()}
+        for name, error in (
+            ("unsupported_root_cells", "unsupported root cell widths"),
+            ("device_bus_zero_address_cells", "unsupported child bus cell widths"),
+            ("device_bus_three_address_cells", "unsupported child bus cell widths"),
+            ("device_bus_zero_size_cells", "unsupported child bus cell widths"),
+        ):
+            with self.subTest(case=name), self.assertRaisesRegex(ValueError, error):
+                qemu_platform_smoke.decode_platform_fdt(cases[name])
 
     def test_fixture_has_valid_64bit_reg_at_four_mod_eight_offset(self):
         fixtures = dict((name, blob) for name, blob, _status, _virtio, _reservations, _timer, _map
@@ -155,17 +172,19 @@ class PlatformActivationTests(unittest.TestCase):
     def test_bounded_live_output_matches_independent_fdt_and_map_decode(self):
         name, fdt, *_rest = fixture_cases()[0]
         self.assertEqual(name, "valid")
-        memory_map = bytearray(80)
-        struct.pack_into("<I", memory_map, 0, 11)
-        struct.pack_into("<Q", memory_map, 8, 0x09000000)
-        struct.pack_into("<Q", memory_map, 24, 1)
-        struct.pack_into("<I", memory_map, 40, 7)
-        struct.pack_into("<Q", memory_map, 48, 0x40000000)
-        struct.pack_into("<Q", memory_map, 64, 0x10000)
+        descriptor = struct.Struct("<I4xQQQQ")
+        memory_map = bytearray(b"".join(
+            descriptor.pack(kind, base, 0, pages, 0)
+            for kind, base, pages in (
+                (11, 0x09000000, 1), (7, 0x40000000, 0xf454),
+                (9, 0x4f454000, 2), (7, 0x4f456000, 0x0baa),
+            )
+        ))
         output = bytearray(1600)
         struct.pack_into("<I", output, 16, 7)
         struct.pack_into("<QQ", output, 24, 0x09000000, 0x1000)
         struct.pack_into("<I", output, 40, 1)
+        struct.pack_into("<I", output, 48, 1)
         struct.pack_into("<QQ", output, 64, 0x0A000000, 0x200)
         summary = {"live_uart_base": 0x09000000, "live_uart_bytes": 0x1000,
                    "live_virtio_count": 1, "live_flags": 7,
@@ -174,6 +193,14 @@ class PlatformActivationTests(unittest.TestCase):
             fdt, bytes(memory_map), 40, bytes(output), summary)
         self.assertEqual(verified["uart"], (0x09000000, 0x1000))
         self.assertEqual(verified["virtio"], [(0x0A000000, 0x200)])
+        self.assertEqual(verified["memory"], (0x40000000, 0x10000000))
+        for kind in (8, 10, 11, 0xFFFFFFFF):
+            with self.subTest(descriptor_type=kind):
+                struct.pack_into("<I", memory_map, 80, kind)
+                with self.assertRaisesRegex(ValueError, "memory interval overlaps a non-RAM"):
+                    qemu_platform_smoke.compare_live_discovery(
+                        fdt, bytes(memory_map), 40, bytes(output), summary)
+        struct.pack_into("<I", memory_map, 80, 9)
         struct.pack_into("<Q", output, 24, 0x09001000)
         with self.assertRaisesRegex(ValueError, "UART interval differs"):
             qemu_platform_smoke.compare_live_discovery(

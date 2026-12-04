@@ -1,0 +1,25 @@
+{
+  "kind": "efi-kernel",
+  "efi_sources": [
+    "src/arm64/sha256.S",
+    "src/arm64/elf_validate.S",
+    "src/arm64/uefi_handoff.S"
+  ],
+  "kernel_sources": [
+    "src/arm64/kernel_entry.S",
+    "src/arm64/exception_vectors.S",
+    "src/arm64/mmu_enable.S",
+    "src/arm64/kernel_mmu_test.S",
+    "src/arm64/mmu_tables.S",
+    "src/arm64/memory_init.S",
+    "src/arm64/page_alloc.S",
+    "src/arm64/platform_discover.S",
+    "src/arm64/fdt_validate.S",
+    "src/arm64/pl011_diag.S"
+  ],
+  "efi_entry": "efi_main",
+  "kernel_entry": "kernel_entry",
+  "defines": ["K18_MMU_TEST=1"],
+  "include_paths": ["src/arm64"],
+  "kernel_linker_script": "src/arm64/kernel.ld"
+}

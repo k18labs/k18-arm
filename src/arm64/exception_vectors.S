@@ -42,6 +42,21 @@ k18_vectors_end:
     .type k18_vector_terminal,%function
 k18_vector_terminal:
     msr     DAIFSet, #15
+#if defined(K18_PHASE2) || defined(K18_MMU_TEST)
+    adrp    x17, k18_mmu_active
+    add     x17, x17, :lo12:k18_mmu_active
+    ldr     w14, [x17]
+    cbz     w14, .Lphysical_exception_stack
+    adrp    x17, k18_mmu_exception_stack_alias_top
+    add     x17, x17, :lo12:k18_mmu_exception_stack_alias_top
+    ldr     x14, [x17]
+    cbz     x14, .Lfatal_halt
+    mov     sp, x14
+    b       .Lexception_stack_ready
+#else
+    b       .Lphysical_exception_stack
+#endif
+.Lphysical_exception_stack:
     adrp    x17, k18_boot_info_ptr
     add     x17, x17, :lo12:k18_boot_info_ptr
     ldr     x17, [x17]
@@ -49,6 +64,7 @@ k18_vector_terminal:
     ldr     x14, [x17, #EXCEPTION_STACK_BASE_OFFSET]
     add     x14, x14, #EXCEPTION_STACK_SIZE
     mov     sp, x14
+.Lexception_stack_ready:
 
     adrp    x17, k18_fault_record
     add     x17, x17, :lo12:k18_fault_record
@@ -68,7 +84,26 @@ k18_vector_terminal:
     str     x12, [x17, #FAULT_SPSR_OFFSET]
     ldr     x14, =FAULT_RECORD_MAGIC
     str     x14, [x17, #FAULT_MAGIC_OFFSET]
+    mrs     x9, CTR_EL0
+    ubfx    x9, x9, #16, #4              // DminLine: log2(words per line).
+    mov     x10, #4
+    lsl     x10, x10, x9
+    sub     x11, x10, #1
+    bic     x12, x17, x11
+    add     x13, x17, #FAULT_RECORD_SIZE
+.Lclean_fault_record:
+    dc      cvac, x12
+    add     x12, x12, x10
+    cmp     x12, x13
+    b.lo    .Lclean_fault_record
     dsb     sy
+
+    // Do not touch the UART unless Task 3 proved both FDT identity and full
+    // page-rounded EFI type-11 coverage. The QMP record is always available.
+    adrp    x17, k18_uart_authorized
+    add     x17, x17, :lo12:k18_uart_authorized
+    ldr     w14, [x17]
+    cbz     w14, .Lfatal_halt
 
     adrp    x15, k18_boot_info_ptr
     add     x15, x15, :lo12:k18_boot_info_ptr

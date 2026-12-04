@@ -1,10 +1,17 @@
 #include "boot_abi.inc"
+#include "phase2_fdt_abi.inc"
+#include "phase2_platform_abi.inc"
+#include "phase2_memory_abi.inc"
+#include "phase2_mmu_abi.inc"
 
     .section .text.entry,"ax"
     .balign 4
     .global kernel_entry
     .type kernel_entry,%function
 kernel_entry:
+#ifdef K18_MMU_TEST
+    b       k18_mmu_test_entry
+#else
     // Check the loader's register contract before using any scratch register.
     cbnz    x1, .Lpark
     cbnz    x2, .Lpark
@@ -210,6 +217,66 @@ kernel_entry:
     msr     VBAR_EL1, x1
     isb
 
+#ifdef K18_PHASE2
+    // Parse only the supplied bounded FDT, then require the final EFI map to
+    // authorize the complete UART page before the first PL011 access.
+    ldr     x0, [x19, #FDT_OFFSET]
+    ldr     x1, [x19, #FDT_BYTES_OFFSET]
+    cbz     x0, .Ldiscover_missing_fdt
+    cbz     x1, .Ldiscover_missing_fdt
+    adrp    x2, k18_fdt_workspace
+    add     x2, x2, :lo12:k18_fdt_workspace
+    bl      k18_fdt_validate
+    cbnz    x0, .Lpark
+    adrp    x0, k18_fdt_workspace
+    add     x0, x0, :lo12:k18_fdt_workspace
+    b       .Ldiscover_platform
+.Ldiscover_missing_fdt:
+    mov     x0, #0                     // Platform discovery reports FDT_MISSING.
+.Ldiscover_platform:
+    mov     x1, x19
+    adrp    x2, k18_platform_output
+    add     x2, x2, :lo12:k18_platform_output
+    bl      k18_platform_discover
+    cbnz    x0, .Lpark
+
+    adrp    x9, k18_uart_authorized
+    add     x9, x9, :lo12:k18_uart_authorized
+    mov     w10, #1
+    str     w10, [x9]
+    mov     x0, x19
+    adrp    x1, k18_platform_output
+    add     x1, x1, :lo12:k18_platform_output
+    adrp    x2, k18_memory_state
+    add     x2, x2, :lo12:k18_memory_state
+    bl      k18_memory_init
+    cbnz    x0, .Lpark
+    mov     x0, x19
+    adrp    x1, k18_platform_output
+    add     x1, x1, :lo12:k18_platform_output
+    adrp    x2, k18_memory_state
+    add     x2, x2, :lo12:k18_memory_state
+    bl      k18_mmu_build
+    cbnz    x0, .Lpark
+    mov     x0, x19
+    adrp    x1, k18_mmu_output
+    add     x1, x1, :lo12:k18_mmu_output
+    adrp    x2, k18_memory_state
+    add     x2, x2, :lo12:k18_memory_state
+    bl      k18_mmu_map_stack_aliases
+    cbnz    x0, .Lpark
+    adrp    x20, k18_mmu_output
+    add     x20, x20, :lo12:k18_mmu_output
+    ldr     x0, [x20, #K18_MMU_OUT_TTBR0]
+    ldr     x1, [x20, #K18_MMU_OUT_TCR]
+    ldr     x2, [x20, #K18_MMU_OUT_MAIR]
+    adrp    x9, k18_mmu_kernel_stack_alias_top
+    add     x9, x9, :lo12:k18_mmu_kernel_stack_alias_top
+    ldr     x3, [x9]
+    b       k18_mmu_enable
+#else
+    // Phase 1 keeps its original diagnostic contract until Task 8 integrates
+    // the reviewed Phase 2 object set and enables K18_PHASE2 in product builds.
     adr     x1, .Lentry_marker
     mov     x2, #(.Lentry_end-.Lentry_marker)
     bl      write_qemu_line
@@ -226,15 +293,43 @@ kernel_entry:
     mov     x2, #(.Lready_end-.Lready_marker)
     bl      write_qemu_line
 #endif
+#endif
 .Lpark:
     msr     DAIFSet, #15
 .Lwait:
     wfe
     b       .Lwait
+#endif
+
+// Task 5 continuation symbol. Task 6's transition reaches this point only
+// after switching SP to the active kernel-stack alias.
+    .balign 4
+    .global k18_kernel_after_mmu
+    .type k18_kernel_after_mmu,%function
+k18_kernel_after_mmu:
+#ifdef K18_MMU_TEST
+    b       k18_mmu_test_after
+#else
+    adr     x1, .Lready_marker
+    mov     x2, #(.Lready_end-.Lready_marker)
+    bl      write_qemu_line
+    msr     DAIFSet, #15
+.Lafter_mmu_wait:
+    wfe
+    b       .Lafter_mmu_wait
+#endif
 
 // x1=bytes, x2=count; uses only the validated QEMU PL011 profile.
+    .global write_qemu_line
+    .type write_qemu_line,%function
 write_qemu_line:
+#if defined(K18_PHASE2) || defined(K18_MMU_TEST)
+    adrp    x0, k18_platform_output
+    add     x0, x0, :lo12:k18_platform_output
+    ldr     x0, [x0, #K18_PLATFORM_OUT_UART_BASE]
+#else
     ldr     x0, [x19, #UART_BASE_OFFSET]
+#endif
     b       k18_pl011_write
     .ltorg
 
@@ -261,5 +356,18 @@ k18_boot_info_ptr:
 k18_fault_record:
     .zero FAULT_RECORD_SIZE
 k18_fault_record_end:
+
+    .balign 8
+    .global k18_uart_authorized
+k18_uart_authorized:
+    .zero 4
+    .balign 8
+    .global k18_platform_output
+k18_platform_output:
+    .zero K18_PLATFORM_OUT_BYTES
+    .balign 8
+    .global k18_fdt_workspace
+k18_fdt_workspace:
+    .zero K18_FDT_WORKSPACE_BYTES
 
     .section .note.GNU-stack,"",%progbits

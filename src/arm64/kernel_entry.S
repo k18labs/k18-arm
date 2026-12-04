@@ -3,6 +3,9 @@
 #include "phase2_platform_abi.inc"
 #include "phase2_memory_abi.inc"
 #include "phase2_mmu_abi.inc"
+#ifdef K18_CLOCK_TEST
+#include "clock_test_abi.inc"
+#endif
 
     .section .text.entry,"ax"
     .balign 4
@@ -10,6 +13,24 @@
     .type kernel_entry,%function
 kernel_entry:
 #ifdef K18_MMU_TEST
+#ifdef K18_CLOCK_TEST
+    // Test-only no-call snapshot before MMU setup. Preserve x0 and x30 for
+    // k18_mmu_test_entry, and clear every scratch register touched here.
+    adrp    x14, k18_clock_test_pre_record
+    add     x14, x14, :lo12:k18_clock_test_pre_record
+    str     x1, [x14, #CLOCK_PRE_CNTHCTL]
+    str     x2, [x14, #CLOCK_PRE_HCR_EL2]
+    mrs     x12, CNTFRQ_EL0
+    str     x12, [x14, #CLOCK_PRE_FREQUENCY]
+#ifndef K18_CLOCK_TEST_TRAP
+    mrs     x12, CNTPCT_EL0
+    str     x12, [x14, #CLOCK_PRE_COUNTER]
+#endif
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x12, xzr
+    mov     x14, xzr
+#endif
     b       k18_mmu_test_entry
 #else
     // Check the loader's register contract before using any scratch register.
@@ -307,7 +328,25 @@ kernel_entry:
     .global k18_kernel_after_mmu
     .type k18_kernel_after_mmu,%function
 k18_kernel_after_mmu:
+#if defined(K18_PHASE2) || defined(K18_CLOCK_TEST)
+#ifdef K18_CLOCK_TEST
+    b       k18_clock_test_after
+#else
+    bl      k18_clock_init
+    cbnz    x0, .Lpark
+#endif
 #ifdef K18_MMU_TEST
+    b       k18_mmu_test_after
+#else
+    adr     x1, .Lready_marker
+    mov     x2, #(.Lready_end-.Lready_marker)
+    bl      write_qemu_line
+    msr     DAIFSet, #15
+.Lclock_after_mmu_wait:
+    wfe
+    b       .Lclock_after_mmu_wait
+#endif
+#elif defined(K18_MMU_TEST)
     b       k18_mmu_test_after
 #else
     adr     x1, .Lready_marker

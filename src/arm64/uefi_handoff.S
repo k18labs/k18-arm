@@ -1,4 +1,7 @@
 #include "boot_abi.inc"
+#ifdef K18_CLOCK_TEST
+#include "clock_test_abi.inc"
+#endif
 
 // UEFI 2.11 sections 4.3, 4.4, 9.1, 12.4, 13.4 and 13.5.
 // AArch64 uses a 24-byte EFI_TABLE_HEADER and eight-byte dispatch slots.
@@ -936,6 +939,11 @@ enter_kernel:
     mov     x12, #(1 << 31)           // RW=1; remaining HCR controls clear.
     msr     HCR_EL2, x12
     isb
+#ifdef K18_CLOCK_TEST
+    adrp    x13, k18_clock_test_hcr_snapshot
+    add     x13, x13, :lo12:k18_clock_test_hcr_snapshot
+    str     x12, [x13]
+#endif
     mrs     x12, SCTLR_EL1
     bic     x12, x12, #1
     bic     x12, x12, #4
@@ -943,6 +951,26 @@ enter_kernel:
     bic     x12, x12, #(1 << 25)      // Little-endian EL1.
     msr     SCTLR_EL1, x12
     isb
+#ifdef K18_CLOCK_TEST_TRAP
+    // This test-only path deliberately withholds EL1PCTEN and catches the
+    // resulting lower-EL system-register trap in an EL2 RAM-record vector.
+    adrp    x13, k18_clock_el2_vectors
+    add     x13, x13, :lo12:k18_clock_el2_vectors
+    msr     VBAR_EL2, x13
+    isb
+#endif
+    mrs     x12, CNTHCTL_EL2
+#ifdef K18_CLOCK_TEST_TRAP
+    bic     x12, x12, #1              // Deliberate negative test only.
+#else
+    orr     x12, x12, #1              // EL1PCTEN; preserve all other controls.
+#endif
+    msr     CNTHCTL_EL2, x12
+#ifdef K18_CLOCK_TEST
+    adrp    x13, k18_clock_test_cnthctl_snapshot
+    add     x13, x13, :lo12:k18_clock_test_cnthctl_snapshot
+    str     x12, [x13]
+#endif
     msr     SP_EL1, x10
     msr     ELR_EL2, x9
     msr     SPSR_EL2, x11
@@ -955,8 +983,78 @@ enter_kernel:
     .irp n,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29
     mov     x\n, xzr
     .endr
+#ifdef K18_CLOCK_TEST
+    // Pass the value captured immediately before ERET in x1. The test kernel
+    // snapshots it with a no-call hook before entering Task 6's fixture.
+    adrp    x1, k18_clock_test_cnthctl_snapshot
+    add     x1, x1, :lo12:k18_clock_test_cnthctl_snapshot
+    ldr     x1, [x1]
+    adrp    x2, k18_clock_test_hcr_snapshot
+    add     x2, x2, :lo12:k18_clock_test_hcr_snapshot
+    ldr     x2, [x2]
+#endif
     eret
     .ltorg
+
+#ifdef K18_CLOCK_TEST_TRAP
+// EL2 lower-EL AArch64 synchronous exception slot (VBAR_EL2 + 0x400).
+// This handler is only linked into a Task 7 test EFI image.
+    .balign 2048
+    .global k18_clock_el2_vectors
+k18_clock_el2_vectors:
+    .irp n,0,1,2,3,4,5,6,7
+    .balign 128
+    mov     x16, #\n
+    b       .Lclock_el2_unexpected
+    .endr
+    .balign 128
+    mov     x16, #8
+    b       .Lclock_el2_sync
+    .irp n,9,10,11,12,13,14,15
+    .balign 128
+    mov     x16, #\n
+    b       .Lclock_el2_unexpected
+    .endr
+
+.Lclock_el2_sync:
+    msr     DAIFSet, #15
+    // x9 is seeded by the test-only k18_clock_read immediately before MRS.
+    ldr     x10, =CLOCK_EL2_FAULT_BUSY
+    str     x10, [x9, #0]
+    str     x16, [x9, #8]
+    mrs     x10, ESR_EL2
+    str     x10, [x9, #16]
+    mrs     x10, ELR_EL2
+    str     x10, [x9, #24]
+    mrs     x10, FAR_EL2
+    str     x10, [x9, #32]
+    mrs     x10, SPSR_EL2
+    str     x10, [x9, #40]
+    ldr     x10, =CLOCK_EL2_FAULT_MAGIC
+    str     x10, [x9, #0]
+    mrs     x10, CTR_EL0
+    ubfx    x10, x10, #16, #4
+    mov     x11, #4
+    lsl     x11, x11, x10
+    sub     x12, x11, #1
+    bic     x13, x9, x12
+    add     x14, x9, #CLOCK_EL2_FAULT_RECORD_BYTES
+.Lclock_el2_clean:
+    dc      cvac, x13
+    add     x13, x13, x11
+    cmp     x13, x14
+    b.lo    .Lclock_el2_clean
+    dsb     sy
+.Lclock_el2_halt:
+    wfe
+    b       .Lclock_el2_halt
+.Lclock_el2_unexpected:
+    msr     DAIFSet, #15
+    dsb     sy
+.Lclock_el2_unexpected_halt:
+    wfe
+    b       .Lclock_el2_unexpected_halt
+#endif
 
 #if defined(K18_TEST_FDT) || defined(K18_TEST_STALE) || defined(K18_TEST_EL2)
 #include "uefi_handoff_test.inc"
@@ -996,3 +1094,13 @@ msg_error:       .asciz "K18 ARM loader error"
     .balign 8
 loader_context:
     .space context_size
+#ifdef K18_CLOCK_TEST
+    .balign 8
+    .global k18_clock_test_hcr_snapshot
+k18_clock_test_hcr_snapshot:
+    .space 8
+    .balign 8
+    .global k18_clock_test_cnthctl_snapshot
+k18_clock_test_cnthctl_snapshot:
+    .space 8
+#endif

@@ -89,12 +89,30 @@ class FakeSocket:
 
 
 class QmpDeadlineTests(unittest.TestCase):
+    def test_qmp_greeting_timeout_uses_shared_deadline(self):
+        fake = FakeSocket(stall=True)
+        with self.assertRaisesRegex(RuntimeError, "QMP read failed or timed out"):
+            qmp_command(fake, 1, "stop", deadline=time.monotonic() + 0.02)
+        self.assertEqual(fake.sent, [])
+        self.assertEqual(len(fake.timeouts), 1)
+        self.assertLessEqual(fake.timeouts[0], 0.02)
+
     def test_qmp_timeout_uses_socket_deadline(self):
         fake = FakeSocket([b'{"QMP":{}}\r\n'], stall=True)
         with self.assertRaisesRegex(RuntimeError, "QMP read failed or timed out"):
             qmp_command(fake, 1, "stop", deadline=time.monotonic() + 0.02)
         self.assertGreaterEqual(len(fake.timeouts), 2)
         self.assertLessEqual(fake.timeouts[0], 0.02)
+
+    def test_qmp_command_reply_timeout_uses_shared_deadline(self):
+        fake = FakeSocket([b'{"QMP":{}}\r\n', b'{"return":{},"id":0}\r\n'], stall=True)
+        with self.assertRaisesRegex(RuntimeError, "QMP read failed or timed out"):
+            qmp_command(fake, 7, "human-monitor-command", deadline=time.monotonic() + 0.02)
+        self.assertEqual(len(fake.sent), 2)
+        self.assertIn(b'"id":0', fake.sent[0])
+        self.assertIn(b'"id":7', fake.sent[1])
+        self.assertEqual(len(fake.timeouts), 5)
+        self.assertLessEqual(max(fake.timeouts), 0.02)
 
     def test_oversized_qmp_line_is_rejected(self):
         fake = FakeSocket([b"x" * 65537])

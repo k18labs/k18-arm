@@ -1,0 +1,12 @@
+{
+  "kind": "efi-only",
+  "efi_sources": [
+    "src/arm64/fdt_test_efi.S",
+    "src/arm64/fdt_test.S",
+    "src/arm64/fdt_validate.S"
+  ],
+  "kernel_sources": [],
+  "efi_entry": "efi_main",
+  "defines": ["K18_PHASE2_FDT_TEST=1"],
+  "include_paths": ["src/arm64"]
+}

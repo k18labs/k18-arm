@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""Run the platform guest contract and read its RAM result through QMP."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+import qemu_asm_smoke as harness
+import qemu_mmio_map_probe
+
+MAGIC = 0x315453455438314B
+RESULT_SYMBOL = "k18_platform_test_result"
+RESULT_SIZE = 128
+RESULT = struct.Struct("<Q9I4x2Q4IQ5Q")
+BOOT_MARKERS = (
+    b"K18 ARM UEFI entry",
+    b"K18 ARM kernel SHA-256 pin verified",
+    b"K18 ARM kernel ELF loaded",
+)
+BOOT_INFO_MAGIC = 0x31544F4F4238314B
+BOOT_INFO_SIZE = 128
+PLATFORM_OUT_BYTES = 1600
+RAM_START = 0x40000000
+RAM_END = 0x50000000
+FORBIDDEN = (
+    b"K18 ARM platform discovery unexpected result",
+    b"K18 ARM platform fixture FDT parse FAIL",
+    b"K18 ARM platform fixture discovery FAIL",
+    b"K18 ARM platform UART authorization assertion FAIL",
+    b"K18 ARM platform virtio count assertion FAIL",
+    b"K18 ARM platform reservation count assertion FAIL",
+    b"K18 ARM platform timer node assertion FAIL",
+    b"K18 ARM platform UART base assertion FAIL",
+    b"K18 ARM platform UART size assertion FAIL",
+    b"K18 ARM platform ready",
+    b"K18 ARM virtio mapped",
+)
+
+
+def positive_seconds(value: str) -> float:
+    return harness.positive_seconds(value)
+
+
+def elf_symbol(path: Path, wanted: str) -> int:
+    data = path.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4:6] != b"\x02\x01":
+        raise RuntimeError("kernel is not a little-endian ELF64 image")
+    shoff, = struct.unpack_from("<Q", data, 40)
+    shentsize, shnum, _shstr = struct.unpack_from("<HHH", data, 58)
+    if shentsize < 64 or not shnum or shoff + shentsize * shnum > len(data):
+        raise RuntimeError("kernel section table is out of bounds")
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize)
+                for i in range(shnum)]
+    matches = []
+    for section in sections:
+        _name, kind, _flags, _addr, offset, size, link, _info, _align, entsize = section
+        if kind != 2:  # SHT_SYMTAB
+            continue
+        if link >= len(sections) or entsize < 24 or offset + size > len(data):
+            raise RuntimeError("kernel symbol table is malformed")
+        strings_section = sections[link]
+        strings_offset, strings_size = strings_section[4], strings_section[5]
+        if strings_offset + strings_size > len(data):
+            raise RuntimeError("kernel string table is out of bounds")
+        strings = data[strings_offset:strings_offset + strings_size]
+        for cursor in range(offset, offset + size, entsize):
+            name_offset, _info, _other, shndx, value, _sym_size = struct.unpack_from(
+                "<IBBHQQ", data, cursor)
+            if name_offset >= len(strings):
+                continue
+            end = strings.find(b"\0", name_offset)
+            if end < 0:
+                continue
+            if strings[name_offset:end].decode("ascii", errors="ignore") == wanted:
+                if shndx == 0:
+                    raise RuntimeError(f"kernel symbol {wanted} is undefined")
+                matches.append(value)
+    if len(matches) != 1:
+        raise RuntimeError(f"expected one {wanted} symbol, found {len(matches)}")
+    return matches[0]
+
+
+RESULT_FIELDS = (
+    "magic", "version", "status", "live_status", "fixtures", "failure_stage",
+    "expected", "actual", "timer_expected", "map_case", "live_uart_base",
+    "live_uart_bytes", "live_virtio_count", "live_flags", "live_reservations",
+    "live_timer_node", "live_output_address", "live_fdt_address", "live_fdt_bytes",
+    "live_map_address", "live_map_bytes", "live_descriptor_bytes",
+)
+
+
+def decode_result_record(data: bytes, address: int | None = None) -> dict:
+    if len(data) != RESULT_SIZE:
+        raise ValueError("RAM result record has the wrong length")
+    values = RESULT.unpack(data)
+    if values[0] != MAGIC or values[1] != 1:
+        raise ValueError("RAM result record magic/version mismatch")
+    result = dict(zip(RESULT_FIELDS, values))
+    if address is not None:
+        result["record_address"] = address
+    return result
+
+
+def decode_platform_fdt(blob: bytes) -> list[tuple[str, int, int]]:
+    """Decode only enabled Task 3 candidates and supported identity buses."""
+    if len(blob) < 40 or struct.unpack_from(">I", blob)[0] != 0xD00DFEED:
+        raise ValueError("invalid live FDT header")
+    total, struct_off, strings_off, _reserve_off, version = struct.unpack_from(
+        ">IIIII", blob, 4)
+    strings_size, struct_size = struct.unpack_from(">II", blob, 32)
+    if (version < 17 or total < 40 or total > len(blob)
+            or struct_off > total or struct_size > total - struct_off
+            or strings_off > total or strings_size > total - strings_off):
+        raise ValueError("live FDT block bounds are invalid")
+    strings = blob[strings_off:strings_off + strings_size]
+    stop = struct_off + struct_size
+    pos = struct_off
+    nodes: list[dict] = []
+    stack: list[int] = []
+    ended = False
+    while pos + 4 <= stop:
+        token, = struct.unpack_from(">I", blob, pos)
+        pos += 4
+        if token == 1:
+            end = blob.find(b"\0", pos, stop)
+            if end < 0:
+                raise ValueError("unterminated FDT node name")
+            try:
+                name = blob[pos:end].decode("ascii", "strict")
+            except UnicodeDecodeError as error:
+                raise ValueError("non-ASCII FDT node name") from error
+            pos = (end + 4) & ~3
+            parent = stack[-1] if stack else None
+            nodes.append({"name": name, "props": {}, "parent": parent})
+            stack.append(len(nodes) - 1)
+        elif token == 2:
+            if not stack:
+                raise ValueError("unbalanced FDT end-node")
+            stack.pop()
+        elif token == 3:
+            if not stack or pos + 8 > stop:
+                raise ValueError("invalid FDT property header")
+            length, nameoff = struct.unpack_from(">II", blob, pos)
+            pos += 8
+            if length > stop - pos or nameoff >= len(strings):
+                raise ValueError("FDT property outside bounds")
+            name_end = strings.find(b"\0", nameoff)
+            if name_end < 0:
+                raise ValueError("unterminated FDT property name")
+            try:
+                prop_name = strings[nameoff:name_end].decode("ascii", "strict")
+            except UnicodeDecodeError as error:
+                raise ValueError("non-ASCII FDT property name") from error
+            props = nodes[stack[-1]]["props"]
+            if prop_name in props:
+                raise ValueError("duplicate FDT property")
+            props[prop_name] = blob[pos:pos + length]
+            pos = (pos + length + 3) & ~3
+        elif token == 4:
+            continue
+        elif token == 9:
+            ended = True
+            break
+        else:
+            raise ValueError("unknown FDT structure token")
+    if not ended or stack or not nodes or nodes[0]["name"] != "":
+        raise ValueError("incomplete FDT structure")
+
+    root = nodes[0]
+    if root["props"].get("compatible") != b"linux,dummy-virt\0":
+        raise ValueError("root compatible is not the pinned singleton")
+
+    def cells(node: dict, name: str, default: int | None = None) -> int:
+        value = node["props"].get(name)
+        if value is None:
+            if default is None:
+                raise ValueError(f"missing {name}")
+            return default
+        if len(value) != 4:
+            raise ValueError(f"invalid {name}")
+        return struct.unpack(">I", value)[0]
+
+    root_ac = cells(root, "#address-cells")
+    root_sc = cells(root, "#size-cells")
+    if root_ac not in (1, 2) or root_sc not in (1, 2):
+        raise ValueError("unsupported root cell widths")
+
+    def enabled(index: int) -> bool:
+        current: int | None = index
+        while current is not None:
+            status = nodes[current]["props"].get("status")
+            if status is not None and status not in (b"okay\0", b"ok\0"):
+                return False
+            current = nodes[current]["parent"]
+        return True
+
+    found = []
+    for index, node in enumerate(nodes):
+        if index == 0 or not enabled(index):
+            continue
+        compat_raw = node["props"].get("compatible")
+        if compat_raw is None or not compat_raw.endswith(b"\0"):
+            continue
+        compatible = compat_raw[:-1].split(b"\0")
+        kind = ("pl011" if b"arm,pl011" in compatible else
+                "virtio-mmio" if b"virtio,mmio" in compatible else None)
+        if kind is None:
+            continue
+        parent = node["parent"]
+        if parent is None:
+            raise ValueError("candidate has no parent bus")
+        if parent == 0:
+            ac, sc = root_ac, root_sc
+        else:
+            bus = nodes[parent]
+            if bus["parent"] != 0 or not enabled(parent):
+                raise ValueError("unsupported or disabled candidate bus")
+            if bus["props"].get("ranges") != b"":
+                raise ValueError("candidate bus lacks explicit empty identity ranges")
+            ac, sc = cells(bus, "#address-cells"), cells(bus, "#size-cells")
+            if ac not in (1, 2) or sc not in (1, 2) or ac > root_ac or sc > root_sc:
+                raise ValueError("unsupported child bus cell widths")
+        reg = node["props"].get("reg", b"")
+        width = (ac + sc) * 4
+        if not reg or len(reg) != width:
+            raise ValueError("candidate reg must contain one tuple")
+        values = struct.unpack(">" + "I" * (ac + sc), reg)
+        base = 0
+        for value in values[:ac]:
+            base = (base << 32) | value
+        size = 0
+        for value in values[ac:]:
+            size = (size << 32) | value
+        if not size or base + size > (1 << 64):
+            raise ValueError("invalid candidate reg range")
+        if kind == "virtio-mmio":
+            interrupts = node["props"].get("interrupts", b"")
+            if len(interrupts) != 12:
+                raise ValueError("invalid virtio interrupts length")
+            irq_type, number, flags = struct.unpack(">III", interrupts)
+            if irq_type != 0 or number > 987 or flags not in (1, 4):
+                raise ValueError("invalid virtio interrupt tuple")
+        found.append((kind, base, size))
+    return found
+
+
+def prove_task3_uart_coverage(uart: tuple[int, int], report: dict) -> None:
+    base, size = uart
+    if base < 0 or size <= 0 or base + size > (1 << 64):
+        raise ValueError("invalid UART interval")
+    low = base & ~4095
+    high = (base + size + 4095) & ~4095
+    # Scan the complete map before the generic contiguous coverage walk; a
+    # later-sorted conflicting descriptor cannot be hidden by an early match.
+    for desc in report["descriptors"]:
+        if desc["start"] < high and low < desc["end"] and desc["type"] != 11:
+            raise ValueError("UART rounded interval overlaps a non-MMIO descriptor")
+    qemu_mmio_map_probe.prove_coverage([("pl011", base, size)], report)
+
+
+def compare_live_discovery(fdt_blob: bytes, map_blob: bytes, descriptor_bytes: int,
+                           output_blob: bytes, result: dict) -> dict:
+    """Independently decode a bounded live FDT/map and compare discovery output."""
+    if not 40 <= descriptor_bytes <= 4096 or descriptor_bytes % 8:
+        raise ValueError("invalid EFI descriptor stride")
+    if not map_blob or len(map_blob) > 1048576 or len(map_blob) % descriptor_bytes:
+        raise ValueError("invalid EFI memory map length")
+    if len(output_blob) != PLATFORM_OUT_BYTES:
+        raise ValueError("platform output record has the wrong length")
+    devices = decode_platform_fdt(fdt_blob)
+    uart = [(base, size) for name, base, size in devices if name == "pl011"]
+    virtio = sorted((base, size) for name, base, size in devices if name == "virtio-mmio")
+    if len(uart) != 1 or len(virtio) > 32:
+        raise ValueError("live FDT candidate counts are unsupported")
+    for base, size in virtio:
+        if (size != 0x200 or base < 0x0A000000
+                or base + size > 0x0A004000):
+            raise ValueError("live virtio interval is outside the measured aperture")
+    for prior, current in zip(virtio, virtio[1:]):
+        if prior[0] + prior[1] > current[0]:
+            raise ValueError("live virtio intervals overlap")
+    output_uart = struct.unpack_from("<QQ", output_blob, 24)
+    output_virtio_count, = struct.unpack_from("<I", output_blob, 40)
+    if output_virtio_count > 32:
+        raise ValueError("platform output virtio count exceeds capacity")
+    output_virtio = sorted(struct.unpack_from("<QQ", output_blob, 64 + i * 16)
+                           for i in range(output_virtio_count))
+    if (output_uart != uart[0] or output_uart !=
+            (result["live_uart_base"], result["live_uart_bytes"])):
+        raise ValueError("live UART interval differs from independent FDT decoding")
+    if output_virtio_count != len(virtio) or output_virtio != virtio:
+        raise ValueError("live virtio intervals differ from independent FDT decoding")
+    if output_virtio_count != result["live_virtio_count"]:
+        raise ValueError("live virtio count differs from the guest result summary")
+    out_flags, = struct.unpack_from("<I", output_blob, 16)
+    out_reservations, = struct.unpack_from("<I", output_blob, 52)
+    out_timer, = struct.unpack_from("<I", output_blob, 44)
+    if (out_flags != result["live_flags"]
+            or out_reservations != result["live_reservations"]
+            or out_timer != result["live_timer_node"]):
+        raise ValueError("live output summary fields differ from the RAM result record")
+    descriptors = []
+    for off in range(0, len(map_blob), descriptor_bytes):
+        kind, = struct.unpack_from("<I", map_blob, off)
+        start, = struct.unpack_from("<Q", map_blob, off + 8)
+        pages, = struct.unpack_from("<Q", map_blob, off + 24)
+        if not pages or pages > ((1 << 64) - start) // 4096:
+            raise ValueError("invalid EFI descriptor range")
+        end = start + pages * 4096
+        descriptors.append({"start": start, "end": end, "type": kind})
+    report = {
+        "descriptors": descriptors,
+        "ram": [(d["start"], d["end"]) for d in descriptors
+                if d["type"] in qemu_mmio_map_probe.EFI_RAM_TYPES],
+    }
+    prove_task3_uart_coverage(uart[0], report)
+    return {"uart": uart[0], "virtio": virtio, "descriptors": len(descriptors)}
+
+
+class QMP:
+    def __init__(self, connection: socket.socket, deadline: float):
+        self.connection = connection
+        self.deadline = deadline
+        self.buffer = bytearray()
+        self.sequence = 0
+        if "QMP" not in self.receive():
+            raise RuntimeError("missing QMP greeting")
+        self.command("qmp_capabilities")
+
+    def receive(self):
+        while b"\n" not in self.buffer:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("QMP timed out")
+            self.connection.settimeout(remaining)
+            try:
+                chunk = self.connection.recv(4096)
+            except TimeoutError as error:
+                raise RuntimeError("QMP timed out") from error
+            if not chunk or len(self.buffer) + len(chunk) > 65536:
+                raise RuntimeError("closed or oversized QMP response")
+            self.buffer.extend(chunk)
+        line, _, self.buffer = self.buffer.partition(b"\n")
+        reply = json.loads(line)
+        if not isinstance(reply, dict):
+            raise RuntimeError("malformed QMP response")
+        return reply
+
+    def command(self, name: str, **arguments):
+        self.sequence += 1
+        request = {"execute": name, "id": self.sequence, "arguments": arguments}
+        self.connection.settimeout(max(0.01, self.deadline - time.monotonic()))
+        self.connection.sendall(json.dumps(request).encode() + b"\r\n")
+        while True:
+            if self.deadline <= time.monotonic():
+                raise RuntimeError("QMP command timed out")
+            reply = self.receive()
+            if "event" in reply:
+                continue
+            if reply.get("id") != self.sequence or "return" not in reply:
+                raise RuntimeError(f"QMP {name} failed: {reply!r}")
+            return reply["return"]
+
+    def hmp(self, command: str) -> str:
+        value = self.command("human-monitor-command", **{"command-line": command,
+                                                               "cpu-index": 0})
+        if not isinstance(value, str):
+            raise RuntimeError(f"QMP HMP response is not text: {value!r}")
+        return value
+
+    def read_guest_result(self, directory: Path):
+        # x29 is the test kernel's stable result-record pointer while it parks.
+        registers = self.hmp("info registers")
+        match = re.search(r"\bX29=([0-9a-fA-F]{16})\b", registers)
+        if not match:
+            return None
+        result_address = int(match.group(1), 16)
+        if not 0x40000000 <= result_address <= 0x4FFFFFFF - RESULT_SIZE:
+            return None
+        output = directory / "platform-result.bin"
+        output.unlink(missing_ok=True)
+        response = self.hmp(f"pmemsave 0x{result_address:x} {RESULT_SIZE} platform-result.bin")
+        if response or not output.exists() or output.stat().st_size != RESULT_SIZE:
+            return None
+        try:
+            result = decode_result_record(output.read_bytes(), result_address)
+        except ValueError:
+            return None
+        return result
+
+    def read_physical(self, directory: Path, address: int, size: int, filename: str) -> bytes:
+        if (size <= 0 or size > 1048576 or address < RAM_START
+                or address > RAM_END - size):
+            raise RuntimeError("QMP physical read is outside bounded guest RAM")
+        output = directory / filename
+        output.unlink(missing_ok=True)
+        response = self.hmp(f"pmemsave 0x{address:x} {size} {filename}")
+        if response or not output.exists() or output.stat().st_size != size:
+            raise RuntimeError("QMP failed to copy bounded guest RAM")
+        return output.read_bytes()
+
+    def verify_live_profile(self, directory: Path, result: dict) -> dict:
+        registers = self.hmp("info registers")
+        match = re.search(r"\bX19=([0-9a-fA-F]{16})\b", registers)
+        if not match:
+            raise RuntimeError("QMP could not locate the live boot_info pointer")
+        boot_info_address = int(match.group(1), 16)
+        if boot_info_address & 7:
+            raise RuntimeError("live boot_info pointer is unaligned")
+        boot_info = self.read_physical(directory, boot_info_address, BOOT_INFO_SIZE,
+                                       "live-boot-info.bin")
+        magic, version, size = struct.unpack_from("<QII", boot_info)
+        if magic != BOOT_INFO_MAGIC or version != 1 or size != BOOT_INFO_SIZE:
+            raise RuntimeError("live boot_info header changed after guest validation")
+        map_address, map_bytes, descriptor_bytes = struct.unpack_from("<QQQ", boot_info, 16)
+        descriptor_version, = struct.unpack_from("<I", boot_info, 40)
+        fdt_address, fdt_bytes = struct.unpack_from("<QQ", boot_info, 48)
+        if ((fdt_address, fdt_bytes, map_address, map_bytes, descriptor_bytes) !=
+                (result["live_fdt_address"], result["live_fdt_bytes"],
+                 result["live_map_address"], result["live_map_bytes"],
+                 result["live_descriptor_bytes"])):
+            raise RuntimeError("live result pointers/lengths differ from boot_info")
+        if (descriptor_version != 1 or not 40 <= map_bytes <= 1048576
+                or descriptor_bytes < 40 or descriptor_bytes % 8
+                or map_bytes % descriptor_bytes or not 40 <= fdt_bytes <= 262144):
+            raise RuntimeError("live FDT/map bounds are invalid for an expected OK profile")
+        fdt = self.read_physical(directory, fdt_address, fdt_bytes, "live-fdt.bin")
+        memory_map = self.read_physical(directory, map_address, map_bytes, "live-map.bin")
+        output_address = result["live_output_address"]
+        platform_output = self.read_physical(directory, output_address, PLATFORM_OUT_BYTES,
+                                             "live-platform-output.bin")
+        try:
+            comparison = compare_live_discovery(fdt, memory_map, descriptor_bytes,
+                                                platform_output, result)
+        except ValueError as error:
+            raise RuntimeError(f"independent live FDT/map comparison failed: {error}") from error
+        return comparison
+
+
+@contextmanager
+def qemu_session(args):
+    with tempfile.TemporaryDirectory(prefix="k18-platform-qmp-") as name:
+        directory = Path(name).resolve()
+        disk = directory / "disk"
+        boot_dir = disk / "EFI" / "BOOT"
+        boot_dir.mkdir(parents=True)
+        shutil.copyfile(args.efi, boot_dir / "BOOTAA64.EFI")
+        shutil.copyfile(args.kernel, disk / "KERNEL.ELF")
+        shutil.copyfile(args.firmware_vars, directory / "vars.fd")
+        code = str(args.firmware_code.resolve()).replace(",", ",,")
+        executable = shutil.which(args.qemu)
+        if executable is None:
+            raise FileNotFoundError(f"QEMU executable not found: {args.qemu}")
+        command = [str(Path(executable).resolve()), "-machine", "virt", "-cpu", "cortex-a72",
+                   "-m", "256M", "-nodefaults", "-display", "none", "-serial", "stdio",
+                   "-monitor", "none",
+                   "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={code}",
+                   "-drive", "if=pflash,format=raw,unit=1,file=vars.fd",
+                   "-drive", "if=none,format=raw,id=boot,readonly=on,file=fat:disk",
+                   "-device", "virtio-blk-device,drive=boot",
+                   "-qmp", "unix:qmp.sock,server=on,wait=off"]
+        with subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+            try:
+                yield process, directory
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+
+
+def boot(args):
+    elf_symbol(args.kernel, RESULT_SYMBOL)
+    deadline = time.monotonic() + args.timeout
+    output = bytearray()
+    seen = 0
+    connection = None
+    qmp = None
+    with qemu_session(args) as (process, directory):
+        with harness.selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, harness.selectors.EVENT_READ)
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise RuntimeError(f"QEMU exited ({process.returncode}) before RAM result")
+                ready = selector.select(min(0.05, deadline - time.monotonic()))
+                if ready:
+                    chunk = os.read(process.stdout.fileno(), 4096)
+                    if not chunk:
+                        raise RuntimeError("QEMU closed serial output before RAM result")
+                    output.extend(chunk)
+                    if len(output) > harness.OUTPUT_LIMIT:
+                        raise RuntimeError("QEMU serial output limit exceeded")
+                    clean = harness.TERMINAL_ESCAPE.sub(b"", output)
+                    lines = clean.splitlines()
+                    if any(line in FORBIDDEN for line in lines):
+                        raise RuntimeError("guest emitted a forbidden MMIO diagnostic marker")
+                    while seen < len(BOOT_MARKERS) and BOOT_MARKERS[seen] in lines:
+                        seen += 1
+                    if any(marker in lines for marker in BOOT_MARKERS[seen:]):
+                        raise RuntimeError("QEMU boot markers arrived out of order")
+                if seen < len(BOOT_MARKERS):
+                    continue
+                if qmp is None:
+                    connection = socket.socket(socket.AF_UNIX)
+                    connection.settimeout(max(0.01, deadline - time.monotonic()))
+                    try:
+                        connection.connect(str(directory / "qmp.sock"))
+                    except OSError:
+                        connection.close()
+                        connection = None
+                        continue
+                    qmp = QMP(connection, deadline)
+                result = qmp.read_guest_result(directory)
+                if result is None or result["status"] == 0:
+                    time.sleep(0.05)
+                    continue
+                if result["status"] != 1:
+                    raise RuntimeError(
+                        "guest RAM result failed: "
+                        f"status={result['status']} live_status={result['live_status']} "
+                        f"stage={result['failure_stage']} fixtures={result['fixtures']} "
+                        f"expected={result['expected']} actual={result['actual']}"
+                    )
+                if result["fixtures"] != 42:
+                    raise RuntimeError(f"guest fixture count mismatch: {result['fixtures']}")
+                if result["live_status"] != args.expect_live_status:
+                    raise RuntimeError(
+                        f"live discovery status {result['live_status']} != "
+                        f"expected {args.expect_live_status}"
+                    )
+                live_comparison = None
+                if args.expect_live_status == 0:
+                    live_comparison = qmp.verify_live_profile(directory, result)
+                if connection:
+                    connection.close()
+                sys.stdout.buffer.write(harness.TERMINAL_ESCAPE.sub(b"", output))
+                print("QMP RAM result: PASS; fixtures=42; "
+                      f"live_status={result['live_status']}; "
+                      f"record_pa=0x{result['record_address']:x}")
+                if live_comparison is not None:
+                    print("Independent live FDT/map comparison: PASS; "
+                          f"uart={live_comparison['uart']} "
+                          f"virtio={len(live_comparison['virtio'])} "
+                          f"descriptors={live_comparison['descriptors']}")
+                return result
+        if connection:
+            connection.close()
+        tail = harness.TERMINAL_ESCAPE.sub(b"", output)[-1024:]
+        raise RuntimeError(
+            "QEMU timed out before the guest RAM result completed; "
+            f"boot_markers={seen}/{len(BOOT_MARKERS)} serial_tail={tail!r}"
+        )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--efi", type=Path, required=True)
+    parser.add_argument("--kernel", type=Path, required=True)
+    parser.add_argument("--qemu", default="qemu-system-aarch64")
+    parser.add_argument("--firmware-code", type=Path, required=True)
+    parser.add_argument("--firmware-vars", type=Path, required=True)
+    parser.add_argument("--timeout", type=positive_seconds, default=24)
+    parser.add_argument("--expect-live-status", type=int, choices=(0, 3, 4, 7), default=3)
+    args = parser.parse_args()
+    try:
+        boot(args)
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()

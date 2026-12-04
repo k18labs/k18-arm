@@ -1,0 +1,184 @@
+from pathlib import Path
+import sys
+import struct
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "tools"
+sys.path.insert(0, str(TOOLS))
+
+import qemu_mmio_map_probe
+import qemu_platform_smoke
+from mk_platform_fixture import fixture_cases, render
+
+
+class PlatformActivationTests(unittest.TestCase):
+    def test_compact_assembly_fixture_matrix_is_reproducible(self):
+        checked_in = ROOT / "src" / "arm64" / "platform_fixture.inc"
+        self.assertEqual(checked_in.read_text(encoding="ascii"), render())
+        self.assertEqual(
+            [(name, status) for name, _blob, status, _virtio, _reservations, _timer, _map
+             in fixture_cases()],
+            [("valid", 0), ("no_virtio", 0), ("unaligned_64bit_cells", 0),
+             ("no_pl011", 8), ("disabled_pl011", 8),
+             ("duplicate_pl011", 8), ("malformed_reg", 5),
+             ("malformed_interrupts", 5), ("duplicate_virtio", 8),
+             ("out_of_range_virtio", 8), ("multiple_virtio", 0),
+             ("zero_spi_valid", 0), ("bad_spi_number", 5),
+             ("bad_trigger_flags", 5), ("last_virtio_window", 0),
+             ("wrong_virtio_length", 8), ("beyond_virtio_aperture", 8),
+             ("uart_rounded_mmio_gap", 7),
+             ("uart_adjacent_mmio", 0), ("uart_conflicting_ram_descriptor", 7),
+             ("uart_rounded_virtio_overlap", 8), ("memory_map_mismatch", 8),
+             ("memory_overlaps_mmio", 8), ("malformed_memory_reg", 5),
+             ("memreserve_entry", 0), ("static_reserved_memory", 0),
+             ("dynamic_reserved_memory", 8), ("reserved_missing_ranges", 8),
+             ("reserved_memory_cell_mismatch", 8),
+             ("single_timer", 0), ("duplicate_timer", 8),
+             ("one_cell_reg_tuples", 0), ("unsupported_root_cells", 8),
+             ("wrong_root_profile", 8), ("singleton_root_profile", 0),
+             ("root_profile_extra_entry", 8),
+             ("nonidentity_device_bus", 8), ("identity_device_bus", 0),
+             ("missing_bus_ranges", 8), ("one_cell_identity_bus", 0),
+             ("disabled_identity_bus", 8), ("reservation_list_overflow", 8)],
+        )
+
+    def test_fixture_has_valid_64bit_reg_at_four_mod_eight_offset(self):
+        fixtures = dict((name, blob) for name, blob, _status, _virtio, _reservations, _timer, _map
+                        in fixture_cases())
+        uart_reg = struct.pack(">QQ", 0x09000000, 0x1000)
+        offset = fixtures["unaligned_64bit_cells"].index(uart_reg)
+        self.assertEqual(offset & 7, 4)
+
+    def test_live_qemu_pl011_candidate_is_not_authorized_without_mmio_descriptor(self):
+        report = {"descriptors": [], "ram": [(0x40000000, 0x50000000)]}
+        with self.assertRaisesRegex(ValueError, "lacks full MMIO descriptor coverage"):
+            qemu_mmio_map_probe.prove_coverage(
+                [("pl011", 0x09000000, 0x1000)], report)
+
+    def test_unclassified_gap_does_not_count_as_mmio(self):
+        report = {
+            "descriptors": [{"start": 0x09000000, "end": 0x09000800, "type": 11}],
+            "ram": [],
+        }
+        with self.assertRaisesRegex(ValueError, "full MMIO descriptor coverage"):
+            qemu_mmio_map_probe.prove_coverage(
+                [("pl011", 0x09000000, 0x1000)], report)
+
+    def test_task3_map_proof_scans_late_overlapping_non_mmio_descriptors(self):
+        report = {"descriptors": [
+            {"start": 0x09000000, "end": 0x09001000, "type": 11},
+            {"start": 0x09000800, "end": 0x09001000, "type": 9},
+        ], "ram": []}
+        with self.assertRaisesRegex(ValueError, "non-MMIO descriptor"):
+            qemu_platform_smoke.prove_task3_uart_coverage(
+                (0x09000000, 0x1000), report)
+
+    def test_ram_overlap_blocks_even_when_mmio_row_also_covers(self):
+        report = {
+            "descriptors": [{"start": 0x09000000, "end": 0x09001000, "type": 11}],
+            "ram": [(0x09000000, 0x09001000)],
+        }
+        with self.assertRaisesRegex(ValueError, "overlaps RAM"):
+            qemu_mmio_map_probe.prove_coverage(
+                [("pl011", 0x09000000, 0x1000)], report)
+
+    def test_contiguous_mmio_descriptors_cover_rounded_window(self):
+        report = {
+            "descriptors": [
+                {"start": 0x09000000, "end": 0x09000800, "type": 11},
+                {"start": 0x09000800, "end": 0x09001000, "type": 11},
+            ],
+            "ram": [],
+        }
+        result = qemu_mmio_map_probe.prove_coverage(
+            [("pl011", 0x09000020, 0x100)], report)
+        self.assertEqual(result[0]["rounded"], (0x09000000, 0x09001000))
+        self.assertEqual(result[0]["status"], "approved")
+
+    def test_platform_smoke_uses_ram_qmp_result_not_failure_uart(self):
+        self.assertEqual(qemu_platform_smoke.RESULT_SIZE, 128)
+        self.assertIn("k18_platform_test_result", qemu_platform_smoke.RESULT_SYMBOL)
+        source = (ROOT / "src" / "arm64" / "platform_test_kernel.S").read_text()
+        self.assertNotIn("k18_pl011_write", source)
+        self.assertIn("k18_platform_discover", source)
+        self.assertIn("K18_PLATFORM_STATUS_BOOT_INFO", source)
+        self.assertLess(source.index("tst     x19, #(BOOT_INFO_ALIGN-1)"),
+                        source.index("ldr     x20, [x19, #FDT_OFFSET]"))
+
+    def test_ram_result_layout_keeps_live_fields_at_abi_offsets(self):
+        uart_base, uart_bytes = 0x1122334455667788, 0x8877665544332211
+        output_ptr = 0x1020304050607080
+        qtail = (0x0102030405060708, 0x1112131415161718,
+                 0x2122232425262728, 0x3132333435363738,
+                 0x4142434445464748)
+        blob = qemu_platform_smoke.RESULT.pack(
+            qemu_platform_smoke.MAGIC, *range(1, 10), uart_base, uart_bytes,
+            0x61626364, 0x71727374, 0x81828384, 0x91929394,
+            output_ptr, *qtail)
+        self.assertEqual(len(blob), 128)
+        self.assertEqual(struct.unpack_from("<Q", blob, 48)[0], uart_base)
+        self.assertEqual(struct.unpack_from("<Q", blob, 56)[0], uart_bytes)
+        self.assertEqual(struct.unpack_from("<I", blob, 64)[0], 0x61626364)
+        self.assertEqual(struct.unpack_from("<I", blob, 68)[0], 0x71727374)
+        self.assertEqual(struct.unpack_from("<I", blob, 72)[0], 0x81828384)
+        self.assertEqual(struct.unpack_from("<I", blob, 76)[0], 0x91929394)
+        self.assertEqual(struct.unpack_from("<Q", blob, 80)[0], output_ptr)
+        self.assertEqual(struct.unpack_from("<Q", blob, 88)[0], qtail[0])
+        self.assertEqual(struct.unpack_from("<Q", blob, 120)[0], qtail[-1])
+        decoded = qemu_platform_smoke.decode_result_record(blob)
+        self.assertEqual([decoded[k] for k in ("version", "status", "live_status",
+                                               "fixtures", "failure_stage", "expected",
+                                               "actual", "timer_expected", "map_case")],
+                         list(range(1, 10)))
+        self.assertEqual(decoded["live_uart_base"], uart_base)
+        self.assertEqual(decoded["live_uart_bytes"], uart_bytes)
+        self.assertEqual(decoded["live_virtio_count"], 0x61626364)
+        self.assertEqual(decoded["live_flags"], 0x71727374)
+        self.assertEqual(decoded["live_reservations"], 0x81828384)
+        self.assertEqual(decoded["live_timer_node"], 0x91929394)
+        self.assertEqual(decoded["live_output_address"], output_ptr)
+        self.assertEqual(decoded["live_fdt_address"], qtail[0])
+        self.assertEqual(decoded["live_descriptor_bytes"], qtail[-1])
+
+    def test_task3_fdt_decoder_skips_disabled_and_allows_zero_virtio(self):
+        fixtures = {name: blob for name, blob, *_ in fixture_cases()}
+        no_virtio = qemu_platform_smoke.decode_platform_fdt(fixtures["no_virtio"])
+        self.assertEqual(no_virtio, [("pl011", 0x09000000, 0x1000)])
+        disabled_pl011 = qemu_platform_smoke.decode_platform_fdt(
+            fixtures["disabled_pl011"])
+        self.assertNotIn("pl011", [kind for kind, _base, _size in disabled_pl011])
+        disabled_bus = qemu_platform_smoke.decode_platform_fdt(
+            fixtures["disabled_identity_bus"])
+        self.assertNotIn("pl011", [kind for kind, _base, _size in disabled_bus])
+
+    def test_bounded_live_output_matches_independent_fdt_and_map_decode(self):
+        name, fdt, *_rest = fixture_cases()[0]
+        self.assertEqual(name, "valid")
+        memory_map = bytearray(80)
+        struct.pack_into("<I", memory_map, 0, 11)
+        struct.pack_into("<Q", memory_map, 8, 0x09000000)
+        struct.pack_into("<Q", memory_map, 24, 1)
+        struct.pack_into("<I", memory_map, 40, 7)
+        struct.pack_into("<Q", memory_map, 48, 0x40000000)
+        struct.pack_into("<Q", memory_map, 64, 0x10000)
+        output = bytearray(1600)
+        struct.pack_into("<I", output, 16, 7)
+        struct.pack_into("<QQ", output, 24, 0x09000000, 0x1000)
+        struct.pack_into("<I", output, 40, 1)
+        struct.pack_into("<QQ", output, 64, 0x0A000000, 0x200)
+        summary = {"live_uart_base": 0x09000000, "live_uart_bytes": 0x1000,
+                   "live_virtio_count": 1, "live_flags": 7,
+                   "live_reservations": 0, "live_timer_node": 0}
+        verified = qemu_platform_smoke.compare_live_discovery(
+            fdt, bytes(memory_map), 40, bytes(output), summary)
+        self.assertEqual(verified["uart"], (0x09000000, 0x1000))
+        self.assertEqual(verified["virtio"], [(0x0A000000, 0x200)])
+        struct.pack_into("<Q", output, 24, 0x09001000)
+        with self.assertRaisesRegex(ValueError, "UART interval differs"):
+            qemu_platform_smoke.compare_live_discovery(
+                fdt, bytes(memory_map), 40, bytes(output), summary)
+
+
+if __name__ == "__main__":
+    unittest.main()

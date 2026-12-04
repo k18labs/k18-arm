@@ -1,0 +1,1396 @@
+#include "boot_abi.inc"
+#include "phase2_fdt_abi.inc"
+#include "phase2_platform_abi.inc"
+
+// Bounded Phase 2 platform discovery.
+// x0 = validated FDT workspace, x1 = boot_info v1, x2 = output record.
+// It emits a partial record only after PL011 candidate and map validation.
+// This routine never touches a device and never treats unclassified addresses
+// as MMIO. Full platform activation remains unsupported until remaining
+// virtio, memory, and reservation checks are integrated.
+    .text
+    .p2align 2
+    .globl k18_platform_discover
+    .type k18_platform_discover,%function
+k18_platform_discover:
+    cbz     x2, .Largument
+    tst     x2, #7
+    b.ne    .Largument
+    adds    x9, x2, #K18_PLATFORM_OUT_BYTES
+    b.cs    .Largument
+    stp     x29, x30, [sp, #-32]!
+    mov     x29, sp
+    str     x2, [sp, #16]
+    // Clear output first so all error returns have no usable device data.
+    mov     x9, x2
+    mov     x10, #(K18_PLATFORM_OUT_BYTES/16)
+.Lclear_output:
+    stp     xzr, xzr, [x9], #16
+    subs    x10, x10, #1
+    b.ne    .Lclear_output
+    ldr     x9, =K18_PLATFORM_MAGIC
+    str     x9, [x2, #K18_PLATFORM_OUT_MAGIC]
+    mov     w9, #K18_PLATFORM_ABI_VERSION
+    str     w9, [x2, #K18_PLATFORM_OUT_VERSION]
+    cbz     x1, .Lboot_info
+    tst     x1, #(BOOT_INFO_ALIGN-1)
+    b.ne    .Lboot_info
+    ldr     x9, [x1, #MAGIC_OFFSET]
+    ldr     x10, =BOOT_INFO_MAGIC
+    cmp     x9, x10
+    b.ne    .Lboot_info
+    ldr     w9, [x1, #VERSION_OFFSET]
+    cmp     w9, #BOOT_INFO_VERSION
+    b.ne    .Lboot_info
+    ldr     w9, [x1, #SIZE_OFFSET]
+    cmp     w9, #BOOT_INFO_SIZE
+    b.ne    .Lboot_info
+
+    // Missing FDT is a normal AAVMF profile observation, but a hard Phase 2
+    // activation failure. Do not fall back to a guessed physical address.
+    ldr     x9, [x1, #FDT_OFFSET]
+    ldr     x10, [x1, #FDT_BYTES_OFFSET]
+    cbz     x9, .Lfdt_missing
+    cbz     x10, .Lfdt_missing
+    cmp     x10, #40
+    b.lo    .Lfdt_invalid
+    cmp     x10, #K18_FDT_MAX_BYTES
+    b.hi    .Lfdt_limit
+    tst     x9, #7
+    b.ne    .Lfdt_invalid
+    adds    x11, x9, x10
+    b.cs    .Lfdt_invalid
+    cbz     x0, .Lfdt_invalid
+    tst     x0, #7
+    b.ne    .Lfdt_invalid
+    ldr     w11, [x0, #K18_FDT_WS_MAGIC]
+    ldr     w12, =K18_FDT_MAGIC
+    cmp     w11, w12
+    b.ne    .Lfdt_invalid
+    ldr     w11, [x0, #K18_FDT_WS_VERSION]
+    cmp     w11, #K18_FDT_ABI_VERSION
+    b.ne    .Lfdt_invalid
+
+    // Validate final-map envelope before candidate lookups. Even a valid FDT
+    // cannot authorize a device until the full map can be safely scanned.
+    ldr     x9, [x1, #MEMORY_MAP_OFFSET]
+    ldr     x10, [x1, #MEMORY_MAP_BYTES_OFFSET]
+    ldr     x11, [x1, #DESCRIPTOR_BYTES_OFFSET]
+    ldr     w12, [x1, #DESCRIPTOR_VERSION_OFFSET]
+    cbz     x9, .Lmap_invalid
+    tst     x9, #7
+    b.ne    .Lmap_invalid
+    cmp     x10, #40
+    b.lo    .Lmap_invalid
+    cmp     x10, #1048576
+    b.hi    .Lmap_invalid
+    adds    x13, x9, x10
+    b.cs    .Lmap_invalid
+    cmp     x11, #40
+    b.lo    .Lmap_invalid
+    tst     x11, #7
+    b.ne    .Lmap_invalid
+    cmp     x11, x10
+    b.hi    .Lmap_invalid
+    udiv    x13, x10, x11
+    msub    x14, x13, x11, x10
+    cbnz    x14, .Lmap_invalid
+    cbz     x13, .Lmap_invalid
+    cmp     w12, #1
+    b.ne    .Lmap_invalid
+    bl      .Ldiscover_candidates
+    mov     w9, w0
+    b       .Lreturn
+.Largument:
+    mov     x0, #K18_PLATFORM_STATUS_ARGUMENT
+    ret
+.Lboot_info:
+    mov     w9, #K18_PLATFORM_STATUS_BOOT_INFO
+    b       .Lreturn
+.Lfdt_missing:
+    mov     w9, #K18_PLATFORM_STATUS_FDT_MISSING
+    b       .Lreturn
+.Lfdt_limit:
+    mov     w9, #K18_PLATFORM_STATUS_FDT_LIMIT
+    b       .Lreturn
+.Lfdt_invalid:
+    mov     w9, #K18_PLATFORM_STATUS_FDT_INVALID
+    b       .Lreturn
+.Lmap_invalid:
+    mov     w9, #K18_PLATFORM_STATUS_MAP_INVALID
+.Lreturn:
+    cbz     w9, .Lreturn_store_status
+    // Candidate outputs are only consumable after complete successful discovery.
+    // Erase any tentative virtio/reservation rows after a later validation fails.
+    ldr     x2, [sp, #16]
+    add     x2, x2, #16
+    mov     x10, #((K18_PLATFORM_OUT_BYTES-16)/16)
+.Lclear_failed_output:
+    stp     xzr, xzr, [x2], #16
+    subs    x10, x10, #1
+    b.ne    .Lclear_failed_output
+.Lreturn_store_status:
+    ldr     x2, [sp, #16]
+    str     w9, [x2, #K18_PLATFORM_OUT_STATUS]
+    mov     x0, x9
+    ldp     x29, x30, [sp], #32
+    ret
+
+// Resolve the enabled PL011 candidate and prove its rounded page against the
+// full descriptor array. Work on the parsed table; never read device MMIO.
+.Ldiscover_candidates:
+    stp     x29, x30, [sp, #-128]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0                      // FDT workspace
+    mov     x20, x1                      // boot_info
+    mov     x21, x2                      // output
+    ldr     x22, [x20, #FDT_OFFSET]      // validated read-only FDT base
+    ldr     w23, [x19, #K18_FDT_WS_NODE_COUNT]
+    cbz     w23, .Ldiscover_bad_fdt
+    // Require the measured singleton QEMU virt compatible value.
+    mov     x0, x19
+    mov     w1, #0
+    mov     x2, x22
+    adr     x3, .Lcompatible_name
+    mov     w4, #10
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Ldiscover_unsupported
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #17
+    b.ne    .Ldiscover_unsupported
+    mov     x0, x19
+    mov     w1, #0
+    mov     x2, x22
+    adr     x3, .Llinux_dummy_virt
+    mov     w4, #16
+    bl      .Lhas_compatible
+    cmp     w0, #2
+    b.eq    .Ldiscover_bad_fdt
+    cbz     w0, .Ldiscover_unsupported
+    // The bounded QEMU profile accepts one- or two-cell root values.
+    mov     x0, x19
+    mov     w1, #0
+    mov     x2, x22
+    adr     x3, .Laddress_cells_name
+    mov     w4, #14
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Ldiscover_unsupported
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Ldiscover_bad_fdt
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x22, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    cmp     w10, #1
+    b.eq    .Laddress_cells_valid
+    cmp     w10, #2
+    b.ne    .Ldiscover_unsupported
+.Laddress_cells_valid:
+    str     w10, [sp, #96]
+    mov     x0, x19
+    mov     w1, #0
+    mov     x2, x22
+    adr     x3, .Lsize_cells_name
+    mov     w4, #11
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Ldiscover_unsupported
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Ldiscover_bad_fdt
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x22, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    cmp     w10, #1
+    b.eq    .Lsize_cells_valid
+    cmp     w10, #2
+    b.ne    .Ldiscover_unsupported
+.Lsize_cells_valid:
+    str     w10, [sp, #100]
+    mov     w24, #0                      // enabled PL011 matches
+    mov     w25, #0                      // selected node index
+    mov     w26, #0                      // current node index
+.Lnode_loop:
+    cmp     w26, w23
+    b.hs    .Lnode_done
+    mov     x0, x19
+    mov     w1, w26
+    mov     x2, x22
+    adr     x3, .Lpl011_compatible
+    mov     w4, #9
+    bl      .Lhas_compatible
+    cmp     w0, #2
+    b.eq    .Ldiscover_bad_fdt
+    cmp     w0, #1
+    b.eq    .Lpl011_candidate
+    mov     x0, x19
+    mov     w1, w26
+    mov     x2, x22
+    adr     x3, .Lvirtio_compatible
+    mov     w4, #11
+    bl      .Lhas_compatible
+    cmp     w0, #2
+    b.eq    .Ldiscover_bad_fdt
+    cmp     w0, #1
+    b.eq    .Lvirtio_candidate
+    mov     x0, x19
+    mov     w1, w26
+    mov     x2, x22
+    adr     x3, .Ltimer_compatible
+    mov     w4, #15
+    bl      .Lhas_compatible
+    cmp     w0, #2
+    b.eq    .Ldiscover_bad_fdt
+    cmp     w0, #1
+    b.eq    .Ltimer_candidate
+    b       .Lnode_next
+.Lpl011_candidate:
+    mov     x0, x19
+    mov     w1, w26
+    mov     x2, x22
+    bl      .Lnode_enabled
+    cmp     w0, #2
+    b.eq    .Ldiscover_bad_fdt
+    cbz     w0, .Lnode_next
+    add     w24, w24, #1
+    mov     w25, w26
+    b       .Lnode_next
+.Lvirtio_candidate:
+    mov     x0, x19
+    mov     w1, w26
+    mov     x2, x22
+    bl      .Lnode_enabled
+    cmp     w0, #2
+    b.eq    .Ldiscover_bad_fdt
+    cbz     w0, .Lnode_next
+    mov     x0, x19
+    mov     w1, w26
+    mov     x2, x22
+    ldr     w3, [sp, #96]
+    ldr     w4, [sp, #100]
+    bl      .Lvalidate_device_bus
+    cmp     w0, #2
+    b.eq    .Ldiscover_bad_fdt
+    cbnz    w0, .Ldiscover_unsupported
+    str     w1, [sp, #116]
+    str     w2, [sp, #120]
+    ldr     w9, [x21, #K18_PLATFORM_OUT_VIRTIO_COUNT]
+    cmp     w9, #K18_PLATFORM_MAX_VIRTIO
+    b.hs    .Ldiscover_unsupported
+    add     x3, x21, #K18_PLATFORM_OUT_VIRTIO_OFFSET
+    add     x3, x3, x9, lsl #4
+    mov     x27, x3
+    mov     x0, x19
+    mov     w1, w26
+    mov     x2, x22
+    ldr     w4, [sp, #116]
+    ldr     w5, [sp, #120]
+    bl      .Lread_reg_tuple
+    cbnz    w0, .Ldiscover_bad_fdt
+    mov     x3, x27
+    ldr     x10, [x3]
+    ldr     x11, [x3, #8]
+    adds    x12, x10, x11
+    b.cs    .Ldiscover_bad_fdt
+    ldr     x13, =0x0a000000
+    cmp     x10, x13
+    b.lo    .Ldiscover_unsupported
+    cmp     x11, #0x200
+    b.ne    .Ldiscover_unsupported
+    ldr     x13, =0x0a004000
+    cmp     x12, x13
+    b.hi    .Ldiscover_unsupported
+    mov     x0, x19
+    mov     w1, w26
+    mov     x2, x22
+    bl      .Lvalid_interrupts
+    cbnz    w0, .Ldiscover_bad_fdt
+    // The interrupt helper may clobber caller-saved registers; reload the
+    // candidate interval before comparing it against prior virtio windows.
+    mov     x3, x27
+    ldr     x10, [x3]
+    ldr     x11, [x3, #8]
+    adds    x12, x10, x11
+    b.cs    .Ldiscover_bad_fdt
+    // Reject duplicate or overlapping virtio windows.
+    ldr     w14, [x21, #K18_PLATFORM_OUT_VIRTIO_COUNT]
+    add     x15, x21, #K18_PLATFORM_OUT_VIRTIO_OFFSET
+    mov     x16, #0
+.Lvirtio_overlap_loop:
+    cmp     x16, x14
+    b.hs    .Lvirtio_overlap_done
+    add     x17, x15, x16, lsl #4
+    ldr     x0, [x17]
+    ldr     x1, [x17, #8]
+    adds    x2, x0, x1
+    b.cs    .Ldiscover_bad_fdt
+    cmp     x10, x2
+    b.hs    .Lvirtio_overlap_next
+    cmp     x0, x12
+    b.lo    .Ldiscover_unsupported
+.Lvirtio_overlap_next:
+    add     x16, x16, #1
+    b       .Lvirtio_overlap_loop
+.Lvirtio_overlap_done:
+    add     w9, w14, #1
+    str     w9, [x21, #K18_PLATFORM_OUT_VIRTIO_COUNT]
+    b       .Lnode_next
+.Ltimer_candidate:
+    mov     x0, x19
+    mov     w1, w26
+    mov     x2, x22
+    bl      .Lnode_enabled
+    cmp     w0, #2
+    b.eq    .Ldiscover_bad_fdt
+    cbz     w0, .Lnode_next
+    ldr     w9, [x21, #K18_PLATFORM_OUT_TIMER_NODE]
+    cbnz    w9, .Ldiscover_unsupported
+    add     w9, w26, #1
+    str     w9, [x21, #K18_PLATFORM_OUT_TIMER_NODE]
+    b       .Lnode_next
+.Lnode_next:
+    add     w26, w26, #1
+    b       .Lnode_loop
+.Lnode_done:
+    // /memory is cross-check data only. Require one bounded tuple fully
+    // represented by EFI RAM descriptors; it never authorizes allocation.
+    mov     x0, x19
+    mov     x1, x22
+    mov     x2, x20
+    mov     x3, x21
+    ldr     w4, [sp, #96]
+    ldr     w5, [sp, #100]
+    bl      .Lvalidate_memory
+    cbnz    w0, .Ldiscover_return
+    mov     x0, x19
+    mov     x1, x22
+    mov     x2, x21
+    ldr     w3, [sp, #96]
+    ldr     w4, [sp, #100]
+    bl      .Lvalidate_reservations
+    cbnz    w0, .Ldiscover_return
+    cmp     w24, #1
+    b.ne    .Ldiscover_unsupported
+    mov     x0, x19
+    mov     w1, w25
+    mov     x2, x22
+    ldr     w3, [sp, #96]
+    ldr     w4, [sp, #100]
+    bl      .Lvalidate_device_bus
+    cmp     w0, #2
+    b.eq    .Ldiscover_bad_fdt
+    cbnz    w0, .Ldiscover_unsupported
+    str     w1, [sp, #116]
+    str     w2, [sp, #120]
+    mov     x0, x19
+    mov     w1, w25
+    mov     x2, x22
+    add     x3, sp, #104
+    ldr     w4, [sp, #116]
+    ldr     w5, [sp, #120]
+    bl      .Lread_reg_tuple
+    cbnz    w0, .Ldiscover_bad_fdt
+    ldr     x25, [sp, #104]
+    ldr     x26, [sp, #112]
+    cmp     x26, #0x1000
+    b.lo    .Ldiscover_bad_fdt
+    add     x14, x25, x26
+    and     x27, x25, #0xfffffffffffff000
+    adds    x28, x14, #4095
+    b.cs    .Ldiscover_bad_fdt
+    and     x28, x28, #0xfffffffffffff000
+    // The UART and virtio record-only windows must not overlap.
+    ldr     w15, [x21, #K18_PLATFORM_OUT_VIRTIO_COUNT]
+    add     x16, x21, #K18_PLATFORM_OUT_VIRTIO_OFFSET
+    mov     x17, #0
+.Luart_virtio_overlap:
+    cmp     x17, x15
+    b.hs    .Luart_virtio_overlap_done
+    add     x9, x16, x17, lsl #4
+    ldr     x10, [x9]
+    ldr     x11, [x9, #8]
+    adds    x12, x10, x11
+    b.cs    .Ldiscover_bad_fdt
+    cmp     x27, x12
+    b.hs    .Luart_virtio_next
+    cmp     x10, x28
+    b.lo    .Ldiscover_unsupported
+.Luart_virtio_next:
+    add     x17, x17, #1
+    b       .Luart_virtio_overlap
+.Luart_virtio_overlap_done:
+    mov     x0, x25
+    mov     x1, x26
+    mov     x2, x20
+    bl      .Lprove_uart_range
+    cbnz    w0, .Ldiscover_mmio_blocked
+    str     x25, [x21, #K18_PLATFORM_OUT_UART_BASE]
+    str     x26, [x21, #K18_PLATFORM_OUT_UART_BYTES]
+    mov     w9, #K18_PLATFORM_FLAG_CANDIDATES_VALID
+    orr     w9, w9, #K18_PLATFORM_FLAG_UART_AUTHORIZED
+    ldr     w10, [x21, #K18_PLATFORM_OUT_VIRTIO_COUNT]
+    cbz     w10, .Lplatform_flags_ready
+    orr     w9, w9, #K18_PLATFORM_FLAG_VIRTIO_RECORDED
+.Lplatform_flags_ready:
+    str     w9, [x21, #K18_PLATFORM_OUT_FLAGS]
+    mov     w0, #K18_PLATFORM_STATUS_OK
+    b       .Ldiscover_return
+.Ldiscover_bad_fdt:
+    mov     w0, #K18_PLATFORM_STATUS_FDT_INVALID
+    b       .Ldiscover_return
+.Ldiscover_unsupported:
+    mov     w0, #K18_PLATFORM_STATUS_UNSUPPORTED
+    b       .Ldiscover_return
+.Ldiscover_mmio_blocked:
+    mov     w0, #K18_PLATFORM_STATUS_MMIO_UNPROVEN
+.Ldiscover_return:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #128
+    ret
+
+// Accept a direct root child, or one child bus only when the bus explicitly
+// proves identity translation. Child widths may be smaller than root widths.
+// Returns w0=0 valid, w1/w2=reg address/size widths, 1 unsupported, 2 malformed.
+.Lvalidate_device_bus:
+    stp     x29, x30, [sp, #-80]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x19, x0
+    mov     w20, w1
+    mov     x21, x2
+    mov     w22, w3
+    mov     w23, w4
+    mov     x0, x19
+    mov     w1, #0
+    mov     x2, x21
+    bl      .Lnode_enabled
+    cmp     w0, #2
+    b.eq    .Lbus_bad
+    cbz     w0, .Lbus_unsupported
+    add     x9, x19, #K18_FDT_WS_NODES_OFFSET_VALUE
+    add     x9, x9, x20, lsl #5
+    ldr     w24, [x9, #K18_FDT_NODE_PARENT]
+    cbz     w24, .Lbus_direct
+    ldr     w10, [x19, #K18_FDT_WS_NODE_COUNT]
+    cmp     w24, w10
+    b.hs    .Lbus_bad
+    add     x9, x19, #K18_FDT_WS_NODES_OFFSET_VALUE
+    add     x9, x9, x24, lsl #5
+    ldr     w10, [x9, #K18_FDT_NODE_PARENT]
+    cbnz    w10, .Lbus_unsupported
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x21
+    bl      .Lnode_enabled
+    cmp     w0, #2
+    b.eq    .Lbus_bad
+    cbz     w0, .Lbus_unsupported
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x21
+    adr     x3, .Laddress_cells_name
+    mov     w4, #14
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lbus_unsupported
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lbus_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x21, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    cmp     w10, #1
+    b.lo    .Lbus_bad
+    cmp     w10, #2
+    b.hi    .Lbus_unsupported
+    cmp     w10, w22
+    b.hi    .Lbus_unsupported
+    mov     w22, w10
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x21
+    adr     x3, .Lsize_cells_name
+    mov     w4, #11
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lbus_unsupported
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lbus_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x21, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    cmp     w10, #1
+    b.lo    .Lbus_bad
+    cmp     w10, #2
+    b.hi    .Lbus_unsupported
+    cmp     w10, w23
+    b.hi    .Lbus_unsupported
+    mov     w23, w10
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x21
+    adr     x3, .Lranges_name
+    mov     w4, #6
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lbus_bad
+    cbz     w1, .Lbus_unsupported
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cbnz    w9, .Lbus_unsupported
+    b       .Lbus_valid
+.Lbus_direct:
+    // Direct root children use the root cell widths.
+.Lbus_valid:
+    mov     w1, w22
+    mov     w2, w23
+    mov     w0, #0
+    b       .Lbus_return
+.Lbus_unsupported:
+    mov     w0, #1
+    b       .Lbus_return
+.Lbus_bad:
+    mov     w0, #2
+.Lbus_return:
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+
+// x0=workspace, w1=node index, x2=FDT base, x3=property-name bytes, w4=len.
+// Returns x0=property record, w1=0 missing/1 found/2 duplicate.
+.Lfind_property:
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x19, x0
+    mov     w20, w1
+    mov     x21, x2
+    mov     x22, x3
+    mov     w23, w4
+    ldr     w9, [x19, #K18_FDT_WS_NODE_COUNT]
+    cmp     w20, w9
+    b.hs    .Lfind_missing
+    add     x10, x19, #K18_FDT_WS_NODES_OFFSET_VALUE
+    add     x10, x10, x20, lsl #5
+    ldr     w11, [x10, #K18_FDT_NODE_FIRST_PROPERTY]
+    ldr     w12, [x10, #K18_FDT_NODE_PROPERTY_COUNT]
+    mov     x13, #K18_FDT_WS_PROPERTIES_OFFSET_VALUE
+    add     x13, x19, x13
+    mov     x14, #0
+    mov     x15, #0
+.Lfind_prop_loop:
+    cmp     x14, x12
+    b.hs    .Lfind_prop_done
+    add     x17, x13, x11, lsl #4
+    add     x17, x17, x11, lsl #3
+    ldr     w9, [x17, #K18_FDT_PROPERTY_NAME_LENGTH]
+    cmp     w9, w23
+    b.ne    .Lfind_prop_next
+    ldr     w10, [x17, #K18_FDT_PROPERTY_NAME_OFFSET]
+    // Task 2 records this offset from the blob base, not the strings block.
+    add     x9, x21, x10
+    mov     x10, #0
+.Lfind_name_bytes:
+    cmp     x10, x23
+    b.hs    .Lfind_name_end
+    ldrb    w24, [x9, x10]
+    ldrb    w8, [x22, x10]
+    cmp     w24, w8
+    b.ne    .Lfind_prop_next
+    add     x10, x10, #1
+    b       .Lfind_name_bytes
+.Lfind_name_end:
+    ldrb    w24, [x9, x23]
+    cbnz    w24, .Lfind_prop_next
+    cbnz    x15, .Lfind_duplicate
+    mov     x15, x17
+.Lfind_prop_next:
+    add     w11, w11, #1
+    add     x14, x14, #1
+    b       .Lfind_prop_loop
+.Lfind_prop_done:
+    cbz     x15, .Lfind_missing
+    mov     x0, x15
+    mov     w1, #1
+    b       .Lfind_return
+.Lfind_duplicate:
+    mov     x0, #0
+    mov     w1, #2
+    b       .Lfind_return
+.Lfind_missing:
+    mov     x0, #0
+    mov     w1, #0
+.Lfind_return:
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    ret
+
+// x0=workspace, w1=node, x2=blob, x3=compatible bytes, w4=length.
+// Returns w0=0 no match, 1 match, 2 malformed/duplicate property.
+.Lhas_compatible:
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x19, x0
+    mov     w20, w1
+    mov     x21, x2
+    mov     x22, x3
+    mov     w23, w4
+    mov     x0, x19
+    mov     w1, w20
+    mov     x2, x21
+    adr     x3, .Lcompatible_name
+    mov     w4, #10
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lcompat_error
+    cbz     w1, .Lcompat_not_found
+    mov     x24, x0
+    ldr     w9, [x24, #K18_FDT_PROPERTY_LENGTH]
+    ldr     w10, [x24, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x10, x21, x10
+    mov     x11, #0
+.Lcompat_search:
+    cmp     x11, x9
+    b.hs    .Lcompat_not_found
+    mov     x12, x11
+.Lcompat_scan_string:
+    cmp     x12, x9
+    b.hs    .Lcompat_error
+    ldrb    w13, [x10, x12]
+    cbz     w13, .Lcompat_compare
+    add     x12, x12, #1
+    b       .Lcompat_scan_string
+.Lcompat_compare:
+    sub     x14, x12, x11
+    cmp     w14, w23
+    b.ne    .Lcompat_next_string
+    mov     x15, #0
+.Lcompat_compare_bytes:
+    cmp     w15, w23
+    b.hs    .Lcompat_found
+    add     x16, x10, x11
+    ldrb    w17, [x16, x15]
+    ldrb    w18, [x22, x15]
+    cmp     w17, w18
+    b.ne    .Lcompat_next_string
+    add     x15, x15, #1
+    b       .Lcompat_compare_bytes
+.Lcompat_next_string:
+    add     x11, x12, #1
+    b       .Lcompat_search
+.Lcompat_found:
+    mov     w0, #1
+    b       .Lcompat_return
+.Lcompat_not_found:
+    mov     w0, #0
+    b       .Lcompat_return
+.Lcompat_error:
+    mov     w0, #2
+.Lcompat_return:
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    ret
+
+// x0=workspace,w1=node,x2=blob. Return 1 enabled, 0 disabled, 2 invalid.
+.Lnode_enabled:
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x19, x0
+    mov     w20, w1
+    mov     x21, x2
+    mov     x0, x19
+    mov     w1, w20
+    mov     x2, x21
+    adr     x3, .Lstatus_name
+    mov     w4, #6
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lenabled_invalid
+    cbz     w1, .Lenabled_yes
+    mov     x24, x0
+    ldr     w9, [x24, #K18_FDT_PROPERTY_LENGTH]
+    ldr     w10, [x24, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x10, x21, x10
+    cmp     w9, #5
+    b.eq    .Lenabled_check_okay
+    cmp     w9, #3
+    b.eq    .Lenabled_check_ok
+    cmp     w9, #9
+    b.ne    .Lenabled_invalid
+    adr     x11, .Ldisabled_string
+    mov     x12, #9
+    b       .Lenabled_compare
+.Lenabled_check_okay:
+    adr     x11, .Lokay_string
+    mov     x12, #5
+    b       .Lenabled_compare
+.Lenabled_check_ok:
+    adr     x11, .Lok_string
+    mov     x12, #3
+.Lenabled_compare:
+    mov     x13, #0
+.Lenabled_bytes:
+    cmp     x13, x12
+    b.hs    .Lenabled_invalid
+    ldrb    w14, [x10, x13]
+    ldrb    w15, [x11, x13]
+    cmp     w14, w15
+    b.ne    .Lenabled_invalid
+    add     x13, x13, #1
+    cbnz    w15, .Lenabled_bytes
+    cmp     x12, #9
+    b.eq    .Lenabled_no
+.Lenabled_yes:
+    mov     w0, #1
+    b       .Lenabled_return
+.Lenabled_no:
+    mov     w0, #0
+    b       .Lenabled_return
+.Lenabled_invalid:
+    mov     w0, #2
+.Lenabled_return:
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    ret
+
+// x0=workspace,w1=node,x2=blob,x3=out pair,x4=address cells,w5=size cells.
+// Parses one big-endian reg tuple into x3={base,size}; return w0=0 on success.
+.Lread_reg_tuple:
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x19, x0
+    mov     w20, w1
+    mov     x21, x2
+    mov     x22, x3
+    mov     w23, w4
+    mov     w24, w5
+    mov     x0, x19
+    mov     w1, w20
+    mov     x2, x21
+    adr     x3, .Lreg_name
+    mov     w4, #3
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lreg_tuple_fail
+    add     w9, w23, w24
+    lsl     w9, w9, #2
+    ldr     w10, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, w10
+    b.ne    .Lreg_tuple_fail
+    ldr     w10, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x10, x21, x10
+    cmp     w23, #1
+    b.eq    .Lreg_addr_32
+    // FDT property values are only 4-byte aligned. SCTLR.A may be set, so
+    // assemble each 64-bit cell from two aligned-safe 32-bit big-endian reads.
+    ldr     w11, [x10]
+    rev     w11, w11
+    uxtw    x11, w11
+    lsl     x11, x11, #32
+    ldr     w13, [x10, #4]
+    rev     w13, w13
+    orr     x11, x11, x13
+    add     x10, x10, #8
+    b       .Lreg_size_start
+.Lreg_addr_32:
+    ldr     w11, [x10]
+    rev     w11, w11
+    uxtw    x11, w11
+    add     x10, x10, #4
+.Lreg_size_start:
+    cmp     w24, #1
+    b.eq    .Lreg_size_32
+    ldr     w12, [x10]
+    rev     w12, w12
+    uxtw    x12, w12
+    lsl     x12, x12, #32
+    ldr     w13, [x10, #4]
+    rev     w13, w13
+    orr     x12, x12, x13
+    b       .Lreg_values_ready
+.Lreg_size_32:
+    ldr     w12, [x10]
+    rev     w12, w12
+    uxtw    x12, w12
+.Lreg_values_ready:
+    cbz     x12, .Lreg_tuple_fail
+    adds    x13, x11, x12
+    b.cs    .Lreg_tuple_fail
+    stp     x11, x12, [x22]
+    mov     w0, #0
+    b       .Lreg_tuple_return
+.Lreg_tuple_fail:
+    mov     w0, #1
+.Lreg_tuple_return:
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    ret
+
+// x0=workspace,w1=node,x2=blob. Validate the QEMU three-cell interrupt tuple.
+// Returns w0=0 valid, 1 invalid.
+.Lvalid_interrupts:
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x19, x0
+    mov     w20, w1
+    mov     x21, x2
+    mov     x0, x19
+    mov     w1, w20
+    mov     x2, x21
+    adr     x3, .Linterrupts_name
+    mov     w4, #10
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lint_invalid
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #12
+    b.ne    .Lint_invalid
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x21, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    cbnz    w10, .Lint_invalid
+    ldr     w10, [x9, #4]
+    rev     w10, w10
+    cmp     w10, #987
+    bhi     .Lint_invalid
+    ldr     w11, [x9, #8]
+    rev     w11, w11
+    cmp     w11, #1
+    b.eq    .Lint_valid_flags
+    cmp     w11, #4
+    b.ne    .Lint_invalid
+.Lint_valid_flags:
+    mov     w0, #0
+    b       .Lint_return
+.Lint_invalid:
+    mov     w0, #1
+.Lint_return:
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    ret
+
+// Validate the single QEMU /memory node against the final EFI RAM map.
+// x0=workspace,x1=blob,x2=boot_info,x3=platform_out,w4/w5=root cells.
+// Return 0 on success, FDT_INVALID on malformed required properties, or
+// UNSUPPORTED on an unsupported hierarchy/map disagreement.
+.Lvalidate_memory:
+    stp     x29, x30, [sp, #-112]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x3
+    mov     w27, w4
+    mov     w28, w5
+    ldr     w23, [x19, #K18_FDT_WS_NODE_COUNT]
+    mov     w24, #0
+    mov     w25, #0
+.Lmemory_node_loop:
+    cmp     w24, w23
+    b.hs    .Lmemory_nodes_done
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    adr     x3, .Ldevice_type_name
+    mov     w4, #11
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lmemory_bad
+    cbz     w1, .Lmemory_node_next
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #7
+    b.ne    .Lmemory_node_next
+    ldr     w10, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x10, x20, x10
+    adr     x11, .Lmemory_type_string
+    mov     x12, #7
+.Lmemory_type_compare:
+    cbz     x12, .Lmemory_type_match
+    ldrb    w13, [x10], #1
+    ldrb    w14, [x11], #1
+    cmp     w13, w14
+    b.ne    .Lmemory_node_next
+    sub     x12, x12, #1
+    b       .Lmemory_type_compare
+.Lmemory_type_match:
+    add     x9, x19, #K18_FDT_WS_NODES_OFFSET_VALUE
+    add     x9, x9, x24, lsl #5
+    ldr     w10, [x9, #K18_FDT_NODE_PARENT]
+    cbnz    w10, .Lmemory_unsupported
+    add     w25, w25, #1
+    cmp     w25, #1
+    b.hi    .Lmemory_unsupported
+    add     x3, sp, #96
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    mov     w4, w27
+    mov     w5, w28
+    bl      .Lread_reg_tuple
+    cbnz    w0, .Lmemory_bad
+    ldr     x0, [sp, #96]
+    ldr     x1, [sp, #104]
+    mov     x2, x21
+    bl      .Lprove_ram_range
+    cbnz    w0, .Lmemory_unsupported
+.Lmemory_node_next:
+    add     w24, w24, #1
+    b       .Lmemory_node_loop
+.Lmemory_nodes_done:
+    cbz     w25, .Lmemory_unsupported
+    str     w25, [x22, #K18_PLATFORM_OUT_RAM_CHECKS]
+    mov     w0, #0
+    b       .Lmemory_return
+.Lmemory_bad:
+    mov     w0, #K18_PLATFORM_STATUS_FDT_INVALID
+    b       .Lmemory_return
+.Lmemory_unsupported:
+    mov     w0, #K18_PLATFORM_STATUS_UNSUPPORTED
+.Lmemory_return:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #112
+    ret
+
+// Require every byte of an FDT memory tuple to be covered by RAM map rows.
+// Non-RAM overlaps fail; contiguous adjacent RAM descriptors may cover it.
+.Lprove_ram_range:
+    stp     x29, x30, [sp, #-112]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    cbz     x20, .Lram_proof_fail
+    adds    x22, x19, x20
+    b.cs    .Lram_proof_fail
+    mov     x23, x19
+.Lram_coverage_loop:
+    cmp     x23, x22
+    b.hs    .Lram_proof_ok
+    ldr     x25, [x21, #MEMORY_MAP_OFFSET]
+    ldr     x26, [x21, #MEMORY_MAP_BYTES_OFFSET]
+    ldr     x27, [x21, #DESCRIPTOR_BYTES_OFFSET]
+    udiv    x24, x26, x27
+    mov     x28, x23
+    mov     x9, x25
+.Lram_descriptor_loop:
+    cbz     x24, .Lram_descriptor_done
+    ldr     w10, [x9]
+    ldr     x11, [x9, #8]
+    ldr     x12, [x9, #24]
+    cbz     x12, .Lram_descriptor_next
+    lsr     x13, x12, #52
+    cbnz    x13, .Lram_proof_fail
+    lsl     x12, x12, #12
+    adds    x14, x11, x12
+    b.cs    .Lram_proof_fail
+    // Ignore rows disjoint from the FDT range.
+    cmp     x11, x22
+    b.hs    .Lram_descriptor_next
+    cmp     x14, x19
+    b.ls    .Lram_descriptor_next
+    cmp     w10, #1
+    b.lo    .Lram_non_ram_overlap
+    cmp     w10, #7
+    b.hi    .Lram_non_ram_overlap
+    cmp     x11, x23
+    b.hi    .Lram_descriptor_next
+    cmp     x14, x28
+    csel    x28, x14, x28, hi
+    b       .Lram_descriptor_next
+.Lram_non_ram_overlap:
+    b       .Lram_proof_fail
+.Lram_descriptor_next:
+    add     x9, x9, x27
+    subs    x24, x24, #1
+    b.ne    .Lram_descriptor_loop
+.Lram_descriptor_done:
+    cmp     x28, x23
+    b.ls    .Lram_proof_fail
+    cmp     x28, x22
+    csel    x23, x28, x22, lo
+    b       .Lram_coverage_loop
+.Lram_proof_ok:
+    mov     w0, #0
+    b       .Lram_proof_return
+.Lram_proof_fail:
+    mov     w0, #1
+.Lram_proof_return:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #112
+    ret
+
+// Copy checked memreserve entries and static /reserved-memory child reg ranges
+// into the output exclusions list. Dynamic size allocation is unsupported.
+.Lvalidate_reservations:
+    stp     x29, x30, [sp, #-128]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     w22, w3
+    mov     w23, w4
+    ldr     w24, [x19, #K18_FDT_WS_RESERVATION_COUNT]
+    cmp     w24, #K18_PLATFORM_MAX_RESERVATIONS
+    b.hi    .Lreservation_unsupported
+    mov     w25, #0
+    ldr     x26, =K18_FDT_WS_RESERVATIONS_OFFSET_VALUE
+    add     x26, x19, x26
+.Lmemreserve_loop:
+    cmp     w25, w24
+    b.hs    .Lfind_reserved_memory_node
+    ldr     x0, [x26]
+    ldr     x1, [x26, #8]
+    mov     x2, x21
+    bl      .Lappend_reservation
+    cbnz    w0, .Lreservation_unsupported
+    add     x26, x26, #K18_FDT_RESERVATION_BYTES
+    add     w25, w25, #1
+    b       .Lmemreserve_loop
+.Lfind_reserved_memory_node:
+    ldr     w24, [x19, #K18_FDT_WS_NODE_COUNT]
+    mov     w25, #0
+    mov     w26, #-1
+.Lreserved_parent_scan:
+    cmp     w25, w24
+    b.hs    .Lreserved_parent_done
+    add     x9, x19, #K18_FDT_WS_NODES_OFFSET_VALUE
+    add     x9, x9, x25, lsl #5
+    ldr     w10, [x9, #K18_FDT_NODE_PARENT]
+    cbnz    w10, .Lreserved_parent_next
+    ldr     w10, [x9, #K18_FDT_NODE_NAME_LENGTH]
+    cmp     w10, #15
+    b.ne    .Lreserved_parent_next
+    ldr     w11, [x9, #K18_FDT_NODE_NAME_OFFSET]
+    add     x11, x20, x11
+    adr     x12, .Lreserved_memory_name
+    mov     x13, #15
+.Lreserved_parent_name_loop:
+    cbz     x13, .Lreserved_parent_name_match
+    ldrb    w14, [x11], #1
+    ldrb    w15, [x12], #1
+    cmp     w14, w15
+    b.ne    .Lreserved_parent_next
+    sub     x13, x13, #1
+    b       .Lreserved_parent_name_loop
+.Lreserved_parent_name_match:
+    cmn     w26, #1
+    b.ne    .Lreservation_unsupported
+    mov     w26, w25
+.Lreserved_parent_next:
+    add     w25, w25, #1
+    b       .Lreserved_parent_scan
+.Lreserved_parent_done:
+    cmn     w26, #1
+    b.eq    .Lreservation_success
+    // This bounded profile requires reserved-memory cell widths to match root.
+    mov     x0, x19
+    mov     w1, w26
+    mov     x2, x20
+    adr     x3, .Laddress_cells_name
+    mov     w4, #14
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lreservation_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lreservation_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    cmp     w10, w22
+    b.ne    .Lreservation_unsupported
+    mov     x0, x19
+    mov     w1, w26
+    mov     x2, x20
+    adr     x3, .Lsize_cells_name
+    mov     w4, #11
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lreservation_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lreservation_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    cmp     w10, w23
+    b.ne    .Lreservation_unsupported
+    mov     x0, x19
+    mov     w1, w26
+    mov     x2, x20
+    adr     x3, .Lranges_name
+    mov     w4, #6
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lreservation_bad
+    cbz     w1, .Lreservation_unsupported
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cbnz    w9, .Lreservation_unsupported
+.Lreserved_children_start:
+    mov     w25, #0
+.Lreserved_children_loop:
+    cmp     w25, w24
+    b.hs    .Lreservation_success
+    add     x9, x19, #K18_FDT_WS_NODES_OFFSET_VALUE
+    add     x9, x9, x25, lsl #5
+    ldr     w10, [x9, #K18_FDT_NODE_PARENT]
+    cmp     w10, w26
+    b.ne    .Lreserved_child_next
+    // Dynamic size requests cannot be silently ignored.
+    mov     x0, x19
+    mov     w1, w25
+    mov     x2, x20
+    adr     x3, .Lsize_property_name
+    mov     w4, #4
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lreservation_bad
+    cbnz    w1, .Lreservation_unsupported
+    mov     x0, x19
+    mov     w1, w25
+    mov     x2, x20
+    adr     x3, .Lreg_name
+    mov     w4, #3
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lreservation_bad
+    cbz     w1, .Lreserved_child_next
+    add     x3, sp, #96
+    mov     x0, x19
+    mov     w1, w25
+    mov     x2, x20
+    mov     w4, w22
+    mov     w5, w23
+    bl      .Lread_reg_tuple
+    cbnz    w0, .Lreservation_bad
+    ldr     x0, [sp, #96]
+    ldr     x1, [sp, #104]
+    mov     x2, x21
+    bl      .Lappend_reservation
+    cbnz    w0, .Lreservation_unsupported
+.Lreserved_child_next:
+    add     w25, w25, #1
+    b       .Lreserved_children_loop
+.Lreservation_bad:
+    mov     w0, #K18_PLATFORM_STATUS_FDT_INVALID
+    b       .Lreservation_return
+.Lreservation_unsupported:
+    mov     w0, #K18_PLATFORM_STATUS_UNSUPPORTED
+    b       .Lreservation_return
+.Lreservation_success:
+    mov     w0, #0
+.Lreservation_return:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #128
+    ret
+
+// Append one nonempty nonwrapping exclusion, rejecting overlap/overflow/capacity.
+.Lappend_reservation:
+    cbz     x1, .Lappend_reservation_fail
+    adds    x9, x0, x1
+    b.cs    .Lappend_reservation_fail
+    ldr     w10, [x2, #K18_PLATFORM_OUT_RESERVATIONS]
+    cmp     w10, #K18_PLATFORM_MAX_RESERVATIONS
+    b.hs    .Lappend_reservation_fail
+    add     x11, x2, #K18_PLATFORM_OUT_RESERVED_OFFSET
+    mov     x12, #0
+.Lappend_reservation_scan:
+    cmp     x12, x10
+    b.hs    .Lappend_reservation_store
+    add     x13, x11, x12, lsl #4
+    ldr     x14, [x13]
+    ldr     x15, [x13, #8]
+    adds    x16, x14, x15
+    b.cs    .Lappend_reservation_fail
+    cmp     x0, x16
+    b.hs    .Lappend_reservation_next
+    cmp     x14, x9
+    b.lo    .Lappend_reservation_fail
+.Lappend_reservation_next:
+    add     x12, x12, #1
+    b       .Lappend_reservation_scan
+.Lappend_reservation_store:
+    add     x13, x11, x10, lsl #4
+    stp     x0, x1, [x13]
+    add     w10, w10, #1
+    str     w10, [x2, #K18_PLATFORM_OUT_RESERVATIONS]
+    mov     w0, #0
+    ret
+.Lappend_reservation_fail:
+    mov     w0, #1
+    ret
+
+// x0=base,x1=size. Require full page-rounded EFI type-11 coverage and no RAM.
+// Returns 0 only for an authorized interval; it makes no device accesses.
+.Lprove_uart_range:
+    stp     x29, x30, [sp, #-112]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x25, x2                       // boot_info for descriptor lookup
+    add     x21, x19, x20
+    cmp     x21, x19
+    b.lo    .Lproof_fail
+    and     x22, x19, #0xfffffffffffff000
+    adds    x23, x21, #4095
+    b.cs    .Lproof_fail
+    and     x23, x23, #0xfffffffffffff000
+    mov     x24, x22
+.Lproof_loop:
+    cmp     x24, x23
+    b.hs    .Lproof_ok
+    mov     x9, x24
+    ldr     x10, [x25, #MEMORY_MAP_OFFSET]
+    ldr     x11, [x25, #MEMORY_MAP_BYTES_OFFSET]
+    ldr     x12, [x25, #DESCRIPTOR_BYTES_OFFSET]
+    udiv    x13, x11, x12
+    mov     x14, x10
+    mov     x15, #0                       // furthest covering MMIO end
+.Lproof_desc:
+    cbz     x13, .Lproof_desc_done
+    ldr     w16, [x14]
+    ldr     x17, [x14, #8]
+    ldr     x0, [x14, #24]
+    cbz     x0, .Lproof_desc_next
+    lsr     x1, x0, #52
+    cbnz    x1, .Lproof_fail
+    lsl     x0, x0, #12
+    adds    x1, x17, x0
+    b.cs    .Lproof_fail
+    // Any descriptor overlapping the rounded mapping must be type 11.
+    cmp     x22, x1
+    b.hs    .Lproof_type_check
+    cmp     x17, x23
+    b.hs    .Lproof_type_check
+    cmp     w16, #11
+    b.ne    .Lproof_fail
+.Lproof_type_check:
+    cmp     w16, #11
+    b.ne    .Lproof_desc_next
+    cmp     x17, x9
+    b.hi    .Lproof_desc_next
+    cmp     x1, x9
+    b.ls    .Lproof_desc_next
+    cmp     x1, x15
+    csel    x15, x1, x15, hi
+.Lproof_desc_next:
+    add     x14, x14, x12
+    subs    x13, x13, #1
+    b.ne    .Lproof_desc
+.Lproof_desc_done:
+    cmp     x15, x9
+    b.ls    .Lproof_fail
+    cmp     x15, x23
+    csel    x24, x15, x23, lo
+    b       .Lproof_loop
+.Lproof_ok:
+    mov     w0, #0
+    b       .Lproof_return
+.Lproof_fail:
+    mov     w0, #1
+.Lproof_return:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #112
+    ret
+
+    .section .rodata,"a"
+.Lcompatible_name: .asciz "compatible"
+.Llinux_dummy_virt: .ascii "linux,dummy-virt"
+.Lstatus_name: .asciz "status"
+.Lreg_name: .asciz "reg"
+.Lpl011_compatible: .asciz "arm,pl011"
+.Lvirtio_compatible: .asciz "virtio,mmio"
+.Ltimer_compatible: .asciz "arm,armv8-timer"
+.Laddress_cells_name: .asciz "#address-cells"
+.Lsize_cells_name: .asciz "#size-cells"
+.Linterrupts_name: .asciz "interrupts"
+.Ldevice_type_name: .asciz "device_type"
+.Lmemory_type_string: .asciz "memory"
+.Lreserved_memory_name: .ascii "reserved-memory"
+.Lranges_name: .asciz "ranges"
+.Lsize_property_name: .asciz "size"
+.Ldisabled_string: .asciz "disabled"
+.Lokay_string: .asciz "okay"
+.Lok_string: .asciz "ok"

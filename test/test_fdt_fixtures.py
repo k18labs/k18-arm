@@ -93,6 +93,11 @@ class FixtureTests(unittest.TestCase):
                                 if value_end > end or rounded_end > end or nameoff >= sz_strings:
                                     structurally_valid = False
                                     break
+                                name_start = off_strings + nameoff
+                                name_end = data.find(b"\0", name_start, off_strings + sz_strings)
+                                if name_end <= name_start or any(data[value_end:rounded_end]):
+                                    structurally_valid = False
+                                    break
                                 cursor = rounded_end
                             elif token == 4:
                                 pass
@@ -109,6 +114,7 @@ class FixtureTests(unittest.TestCase):
                     "structure_offset_oob", "structure_offset_wrap", "strings_offset_wrap",
                     "reserve_offset_wrap", "multiple_top_level_nodes", "property_after_child",
                     "root_name_nonempty", "property_value_oob", "property_rounded_end_oob",
+                    "property_name_unterminated", "property_name_empty", "property_padding_nonzero",
                 }
                 if case.valid:
                     self.assertTrue(structurally_valid)
@@ -132,6 +138,72 @@ class FixtureTests(unittest.TestCase):
             self.assertGreaterEqual(outputs[0].count(b".p2align 3"), len(cases) + 1)
             checked_in_include = ROOT / "src/arm64/fdt_fixtures.inc"
             self.assertEqual(outputs[0], checked_in_include.read_bytes())
+
+    def test_nonzero_property_padding_fixture_changes_only_one_pad_byte(self):
+        from tools.mk_fdt_fixtures import BEGIN_NODE, PROP, fixtures
+
+        by_name = {case.name: case for case in fixtures()}
+        valid = by_name["valid_qemu_profile"]
+        invalid = by_name["property_padding_nonzero"]
+        self.assertTrue(valid.valid)
+        self.assertFalse(invalid.valid)
+
+        structure, strings = struct.unpack_from(">II", valid.data, 8)
+        begin, root_name, token, length, name_offset = struct.unpack_from(">IIIII", valid.data, structure)
+        self.assertEqual((begin, root_name, token), (BEGIN_NODE, 0, PROP))
+        self.assertTrue(valid.data.startswith(b"compatible\0", strings + name_offset))
+        pad = structure + 20 + length
+        self.assertEqual(pad % 4, 3)
+        self.assertEqual(valid.data[pad], 0)
+        self.assertEqual(invalid.data, valid.data[:pad] + b"\x01" + valid.data[pad + 1:])
+
+    def test_invalid_property_names_point_into_the_strings_block(self):
+        from tools.mk_fdt_fixtures import BEGIN_NODE, PROP, fixtures
+
+        by_name = {case.name: case for case in fixtures()}
+        for name, name_bytes in (("property_name_unterminated", b"x"),
+                                 ("property_name_empty", b"\0")):
+            with self.subTest(case=name):
+                case = by_name[name]
+                self.assertFalse(case.valid)
+                self.assertEqual(case.reject_status, 8)
+                structure, strings = struct.unpack_from(">II", case.data, 8)
+                strings_bytes = struct.unpack_from(">I", case.data, 32)[0]
+                begin, root_name, token, length, name_offset = struct.unpack_from(
+                    ">IIIII", case.data, structure)
+                self.assertEqual((begin, root_name, token, length), (BEGIN_NODE, 0, PROP, 0))
+                self.assertEqual(name_offset, strings_bytes - 1)
+                self.assertEqual(case.data[strings + name_offset:strings + strings_bytes], name_bytes)
+
+    def test_cell_count_fixtures_encode_expected_declarations(self):
+        from tools.mk_fdt_fixtures import BEGIN_NODE, PROP, fixtures
+
+        by_name = {case.name: case for case in fixtures()}
+        for name, node, key, value, valid in (
+            ("cpus_zero_size_cells", b"cpus", b"#size-cells", bytes(4), True),
+            ("cpus_size_cells_unsupported", b"cpus", b"#size-cells", b"\0\0\0\3", False),
+            ("cpus_size_cells_bad_width", b"cpus", b"#size-cells", bytes(8), False),
+            ("interrupt_controller_zero_address_cells", b"interrupt-controller",
+             b"#address-cells", bytes(4), True),
+            ("pci_three_address_cells", b"pcie@10000000", b"#address-cells", b"\0\0\0\3", True),
+        ):
+            with self.subTest(case=name):
+                case = by_name[name]
+                self.assertEqual(case.valid, valid)
+                structure, strings = struct.unpack_from(">II", case.data, 8)
+                marker = struct.pack(">I", BEGIN_NODE) + node + b"\0"
+                cursor = case.data.index(marker, structure, strings) + len(marker)
+                cursor = (cursor + 3) & ~3
+                while struct.unpack_from(">I", case.data, cursor)[0] == PROP:
+                    length, name_offset = struct.unpack_from(">II", case.data, cursor + 4)
+                    cursor += 12
+                    if case.data.startswith(key + b"\0", strings + name_offset):
+                        self.assertEqual(length, len(value))
+                        self.assertEqual(case.data[cursor:cursor + length], value)
+                        break
+                    cursor = (cursor + length + 3) & ~3
+                else:
+                    self.fail(f"{node!r} fixture lacks {key!r}")
 
     def test_guest_and_qemu_interfaces_exist(self):
         self.assertTrue((ROOT / "src/arm64/fdt_validate.S").exists())

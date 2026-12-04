@@ -91,10 +91,10 @@ Task 0 establishes the local builder and is a prerequisite for every later task:
 - [x] Add guest-driver tests for all record fields/counts, NUL string termination, parent/node relationships, and reservation results. Link against missing `k18_fdt_validate` and record expected link failure.
 - [x] Implement validation of the 40-byte BE header, v17-compatible version fields, aligned/nonoverlapping reserve/structure/strings blocks, bounded reserve terminator, and checked arithmetic before reads.
 - [x] Implement BEGIN_NODE/END_NODE/PROP/NOP/END parsing with max depth 32, 512 nodes, 4096 properties, 8192 tokens, and 256 KiB blob; validate name/padding/property/string ranges and all NUL terminators. Reject unknown tokens, duplicate security-relevant properties, malformed string lists, unbalanced trees, and invalid END placement.
-- [x] Exercise QEMU root compatible, 1/2-cell properties, identity bus ranges, device status, required PL011 candidate count, ≤32 virtio nodes, timer candidate, memory tuples, memreserve, and static reserved-memory syntax. Leave device selection policy to Task 3; parser validates and reports bounded data only.
+- [x] Exercise QEMU root compatible, four-byte address cell counts 0–3 and size cell counts 0–2, identity bus ranges, device status, required PL011 candidate count, ≤32 virtio nodes, timer candidate, memory tuples, memreserve, and static reserved-memory syntax. Task 3 requires 1/2-cell widths before interpreting `reg` or `ranges` on a selected path.
 - [x] Run `python3 -m unittest discover -s test -p 'test_fdt*.py' -v`, `python3 -m unittest discover -s test -p 'test_qemu_fdt.py' -v`, and `python3 tools/build_phase2_variant.py --manifest tools/phase2-build/fdt-test.json --out build/phase2/fdt`, then `python3 tools/qemu_fdt_smoke.py --efi build/phase2/fdt/BOOTAA64.EFI --qemu qemu-system-aarch64 --firmware-code /usr/share/AAVMF/AAVMF_CODE.fd --firmware-vars /usr/share/AAVMF/AAVMF_VARS.fd`. Require every valid/invalid fixture to match the expected result and layout. Record fixture coverage and actual QEMU DTB size/counts.
 - [x] After the independent review passes, append parser coverage and QEMU results to the Task 2 report.
-- [ ] Commit only Task 2 source, test, and tool files after the approved review; this remains pending.
+- [x] Commit only Task 2 source, test, and tool files after the approved review.
 
 ## Task 3: Resolve platform devices and validate FDT against the map
 

@@ -74,6 +74,11 @@ k18_fdt_test:
     mov     x21, x0                  // immutable fixture blob
     mov     x22, x1                  // exact fixture byte count
     bl      k18_fdt_validate
+    ldr     w9, [x20, #36]           // optional exact rejection status
+    cbz     w9, .Lcheck_fixture_validity
+    cmp     w0, w9
+    b.ne    .Lfixture_fail
+.Lcheck_fixture_validity:
     ldr     w10, [x20, #8]
     cmp     w0, #0                   // convert parser status to expected_valid
     cset    w11, eq
@@ -125,6 +130,7 @@ k18_fdt_test:
     add     x0, x19, x9
     b       .Ltest_return
 .Lfail_parser_status:
+    cbz     w0, .Lfixture_fail      // Name the invalid fixture that parsed successfully.
     cmp     w0, #8
     b.eq    .Lfail_property_name
     cmp     w0, #9

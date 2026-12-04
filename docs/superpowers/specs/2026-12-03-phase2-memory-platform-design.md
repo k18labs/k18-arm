@@ -110,12 +110,15 @@ tokens, and 256 KiB total size. The builder may lower these limits if QEMU's gen
 DTB and test corpus still fit. Check every node-name terminator and 4-byte padding span,
 every property payload range, every name offset and NUL terminator in the strings block,
 and every string-list terminator. Unknown properties are skipped only after full bounds
-validation.
+validation. Cell-count properties have a four-byte big-endian value. The bounded
+parser accepts address counts 0–3 and size counts 0–2 so it can retain declarations
+such as those on PCI buses, interrupt controllers, and `/cpus`.
 
-The first profile accepts only the expected QEMU `virt` root compatible, supported
-1- or 2-cell `#address-cells`/`#size-cells` values, and identity `ranges` on the buses
-used for devices. Nonempty address translations not implemented by this profile fail
-closed. Required discovered devices are:
+The first profile accepts only the expected QEMU `virt` root compatible. Discovery
+requires 1- or 2-cell address and size widths at the root and on each bus whose
+`reg` or `ranges` it interprets. Only explicit identity `ranges` is supported for
+device buses. Static `/reserved-memory` widths must match the validated root widths.
+Required discovered devices are:
 
 - Exactly one enabled `arm,pl011` node. Its `reg` tuple gives base and length. Require a
   range at least large enough for the implemented PL011 registers. Compute the

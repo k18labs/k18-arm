@@ -24,6 +24,7 @@ class Fixture:
     reservations: int = 0
     tokens: int = 0
     depth: int = 0
+    reject_status: int = 0
 
 
 def _align4(value: bytes) -> bytes:
@@ -58,20 +59,20 @@ def make_tree(*, root_props=None, children=None, reservations=(), version=17,
             names.extend(name.encode() + b"\0")
         return name_offsets[name]
     def emit_node(name, props, children=(), props_after_children=()):
+        children_raw = [emit_node(*child) for child in children]
         out = bytearray(struct.pack(">I", BEGIN_NODE))
         out += _align4(name.encode() + b"\0")
         for key, value in props:
             out += struct.pack(">III", PROP, len(value), intern(key)) + value
             out += bytes((-len(value)) & 3)
-        for child in children:
+        for child in children_raw:
             out += child
         for key, value in props_after_children:
             out += struct.pack(">III", PROP, len(value), intern(key)) + value
             out += bytes((-len(value)) & 3)
         out += struct.pack(">I", END_NODE)
         return bytes(out)
-    children_raw = [emit_node(*child) for child in children]
-    struct_block = emit_node(root_name, root_props, children_raw, root_props_after_children) + (
+    struct_block = emit_node(root_name, root_props, children, root_props_after_children) + (
         struct.pack(">I", END) if end_token else b"")
     if struct_override is not None:
         struct_block = struct_override
@@ -176,7 +177,29 @@ def fixtures() -> list[Fixture]:
         ("empty_valid_root", make_tree(root_props=[], children=[]), True),
         ("cell_width_one", make_tree(root_props=[("#address-cells", struct.pack(">I", 1)),
                                                    ("#size-cells", struct.pack(">I", 1))], children=[]), True),
-        ("cell_width_unsupported", make_tree(root_props=[("#address-cells", struct.pack(">I", 3))], children=[]), False),
+        ("cell_width_unsupported", make_tree(root_props=[("#address-cells", struct.pack(">I", 4))], children=[]), False),
+    ])
+    cpu = ("cpu@0", [("device_type", b"cpu\0"),
+                     ("compatible", b"arm,cortex-a72\0"),
+                     ("reg", struct.pack(">I", 0))])
+    for name, size_cells, valid in (
+        ("cpus_zero_size_cells", bytes(4), True),
+        ("cpus_size_cells_unsupported", struct.pack(">I", 3), False),
+        ("cpus_size_cells_bad_width", bytes(8), False),
+    ):
+        cpus = ("cpus", [("#address-cells", struct.pack(">I", 1)),
+                         ("#size-cells", size_cells)], [cpu])
+        mutations.append((name, make_tree(children=[cpus]), valid))
+    interrupt_controller = ("interrupt-controller", [
+        ("interrupt-controller", b""), ("#interrupt-cells", struct.pack(">I", 2)),
+        ("#address-cells", bytes(4)),
+    ])
+    pci = ("pcie@10000000", [("compatible", b"pci-host-ecam-generic\0"),
+                             ("#address-cells", struct.pack(">I", 3)),
+                             ("#size-cells", struct.pack(">I", 2))])
+    mutations.extend([
+        ("interrupt_controller_zero_address_cells", make_tree(children=[interrupt_controller]), True),
+        ("pci_three_address_cells", make_tree(children=[pci]), True),
     ])
     cases.extend(Fixture(name, data, valid) for name, data, valid in mutations)
     # Structural limit fixture exercises the parser cap without nondeterminism.
@@ -185,6 +208,21 @@ def fixtures() -> list[Fixture]:
         deep += struct.pack(">I", BEGIN_NODE) + b"\0\0\0\0"
     deep += struct.pack(">I", END_NODE) * 34 + struct.pack(">I", END)
     cases.append(Fixture("depth_over_limit", make_tree(root_props=[], children=[], struct_override=deep), False))
+    # Corrupt only the padding at the end of the root's compatible list.
+    first_property = struct_offset + 8
+    length = struct.unpack_from(">I", base, first_property + 4)[0]
+    padding = first_property + 12 + length
+    cases.append(Fixture("property_padding_nonzero",
+                         base[:padding] + b"\x01" + base[padding + 1:], False))
+    properties = [("flag", b"")]
+    last_byte = bytearray(make_tree(root_props=properties, children=[],
+                                    strings_override=b"flag\0x", padding=1))
+    structure = struct.unpack_from(">I", last_byte, 8)[0]
+    strings_bytes = struct.unpack_from(">I", last_byte, 32)[0]
+    struct.pack_into(">I", last_byte, structure + 16, strings_bytes - 1)
+    cases.append(Fixture("property_name_unterminated", bytes(last_byte), False, reject_status=8))
+    empty_name = make_tree(root_props=properties, children=[], strings_override=b"\0")
+    cases.append(Fixture("property_name_empty", empty_name, False, reject_status=8))
     return [replace(item, nodes=tree_stats(item.data)[0], properties=tree_stats(item.data)[1],
                     reservations=tree_stats(item.data)[2], tokens=tree_stats(item.data)[3],
                     depth=tree_stats(item.data)[4]) if item.valid else item for item in cases]
@@ -197,7 +235,7 @@ def emit_include(path: Path, items: list[Fixture]) -> None:
         lines += [f"    .long .Lfdt_fixture_{index} - k18_fdt_fixture_table", f"    .long {len(item.data)}",
                   f"    .long {int(item.valid)}", f"    .long .Lfdt_name_{index} - k18_fdt_fixture_table",
                   f"    .long {item.nodes}", f"    .long {item.properties}", f"    .long {item.reservations}",
-                  f"    .long {item.tokens}", f"    .long {item.depth}", "    .long 0"]
+                  f"    .long {item.tokens}", f"    .long {item.depth}", f"    .long {item.reject_status}"]
     lines += ["    .zero 40"]
     for index, item in enumerate(items):
         lines += ["    .p2align 3", f".Lfdt_fixture_{index}:"]

@@ -335,24 +335,19 @@ k18_fdt_validate:
     str     w15, [sp, #144]
     sub     x18, x11, x19
     str     w18, [sp, #152]
-    // Property name offset must point to a nonempty, terminated string.
-    cmp     x16, x25
-    b.hs    .Lproperty_name_error
-    add     x16, x24, x16
+    // Scan offsets within the validated strings block before forming a name pointer.
     mov     x17, x16
 .Lprop_name_scan:
-    sub     x18, x24, x16
-    neg     x18, x18
-    cmp     x18, x25
+    cmp     x17, x25
     b.hs    .Lproperty_name_error
-    ldrb    w18, [x17], #1
+    ldrb    w18, [x24, x17]
     cbz     w18, .Lprop_name_done
+    add     x17, x17, #1
     b       .Lprop_name_scan
 .Lprop_name_done:
-    cmp     x17, x16
-    b.eq    .Lproperty_name_error
     sub     x18, x17, x16
-    sub     x18, x18, #1
+    cbz     x18, .Lproperty_name_error
+    add     x16, x24, x16
     str     w18, [sp, #216]
     // Preserve parser values across validation helpers.
     sub     x17, x16, x19
@@ -471,25 +466,24 @@ k18_fdt_validate:
     add     x10, x10, :lo12:.Lfdt_address_cells_name
     mov     x11, #14
     bl      .Lfdt_name_equals
+    // PCI uses three address cells. Interrupt domains may use zero.
+    mov     w15, #3
     cbnz    w0, .Lfdt_check_cell_value
     adrp    x10, .Lfdt_size_cells_name
     add     x10, x10, :lo12:.Lfdt_size_cells_name
     mov     x11, #11
     bl      .Lfdt_name_equals
-    cbnz    w0, .Lfdt_check_cell_value
-    mov     w0, #0
-    ldp     x29, x30, [sp], #16
-    ret
+    cbz     w0, .Lfdt_property_ok
+    // A zero size count omits the size field from child reg entries.
+    mov     w15, #2
 .Lfdt_check_cell_value:
     cmp     x3, #4
     b.ne    .Lfdt_bad_property
     ldr     w12, [x2]
     rev     w12, w12
-    cmp     w12, #1
-    b.eq    .Lfdt_cell_ok
-    cmp     w12, #2
-    b.ne    .Lfdt_bad_property
-.Lfdt_cell_ok:
+    cmp     w12, w15
+    b.hi    .Lfdt_bad_property
+.Lfdt_property_ok:
     mov     w0, #0
     ldp     x29, x30, [sp], #16
     ret

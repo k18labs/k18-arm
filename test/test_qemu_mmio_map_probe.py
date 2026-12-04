@@ -1,6 +1,7 @@
 import unittest
 import socket
 import time
+from unittest.mock import patch
 
 from tools.qemu_mmio_map_probe import parse_guest_report, prove_coverage, qmp_command, qmp_connect
 
@@ -89,6 +90,19 @@ class FakeSocket:
 
 
 class QmpDeadlineTests(unittest.TestCase):
+    def test_qmp_socket_timeouts_decrease_against_one_shared_deadline(self):
+        fake = FakeSocket([
+            b'{"QMP":{}}\r\n',
+            b'{"return":{},"id":0}\r\n',
+            b'{"return":{},"id":7}\r\n',
+        ])
+        # Advance monotonic time by one second at each deadline check. Every
+        # socket timeout must use the original deadline, not a fresh budget.
+        with patch("tools.qemu_mmio_map_probe.time.monotonic", side_effect=range(5)):
+            self.assertEqual(qmp_command(fake, 7, "stop", deadline=10), {})
+
+        self.assertEqual(fake.timeouts, [10, 9, 8, 7, 6])
+
     def test_qmp_greeting_timeout_uses_shared_deadline(self):
         fake = FakeSocket(stall=True)
         with self.assertRaisesRegex(RuntimeError, "QMP read failed or timed out"):

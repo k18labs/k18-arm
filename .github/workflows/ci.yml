@@ -10,7 +10,7 @@ jobs:
       image: ubuntu:26.04
       volumes:
         - /etc/ssl/certs/ca-certificates.crt:/runner-ca.crt:ro
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned LLVM, QEMU and AAVMF
@@ -39,12 +39,7 @@ jobs:
             clang-21=1:21.1.8-6ubuntu1 lld-21=1:21.1.8-6ubuntu1 llvm-21=1:21.1.8-6ubuntu1 \
             qemu-system-arm=1:10.2.1+ds-1ubuntu3.3 qemu-efi-aarch64=2025.11-3ubuntu7.4
           echo '/usr/lib/llvm-21/bin' >> "$GITHUB_PATH"
-      - name: Build and run host and QEMU acceptance
+      - name: Build and run Phase 1 and Phase 2 acceptance
         run: |
           export PATH=/usr/lib/llvm-21/bin:$PATH
-          make clean
-          make check
-      - name: Compare clean product builds
-        run: |
-          export PATH=/usr/lib/llvm-21/bin:$PATH
-          make reproduce-check
+          make clean && make phase2-check && make reproduce-check

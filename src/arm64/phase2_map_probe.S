@@ -9,6 +9,12 @@ kernel_entry:
     cbnz x2, .Lpark
     cbnz x3, .Lpark
     cbz x0, .Lpark
+    ldr w28, [x0, #INITIAL_EL_OFFSET]
+    cmp w28, #1
+    b.eq .Linitial_el_ok
+    cmp w28, #2
+    b.ne .Lpark
+.Linitial_el_ok:
     ldr x19, [x0, #UART_BASE_OFFSET]
     ldr x20, [x0, #MEMORY_MAP_OFFSET]
     ldr x21, [x0, #MEMORY_MAP_BYTES_OFFSET]
@@ -132,6 +138,11 @@ kernel_entry:
     bl .Lwrite
     mov x0, x17
     bl .Lhex
+    adr x1, .Linitial_el
+    mov x2, #(.Linitial_el_end-.Linitial_el)
+    bl .Lwrite
+    mov x0, x28
+    bl .Lhex
     adr x1, .Lnewline
     mov x2, #1
     bl .Lwrite
@@ -226,6 +237,8 @@ kernel_entry:
 .Lversion_end:
 .Lfdt_source: .ascii " fdt_source="
 .Lfdt_source_end:
+.Linitial_el: .ascii " initial_el="
+.Linitial_el_end:
 .Ldesc: .ascii "D "
 .Ldesc_end:
 .Lsep: .byte ' '

@@ -42,6 +42,9 @@ BRK_18_INSTRUCTION = 0xD4200300
 QEMU_RAM_BASE = 0x40000000
 QEMU_RAM_END = 0x50000000
 PAGE_SIZE = 4096
+BOOT_INFO_MAGIC = 0x31544F4F4238314B
+BOOT_INFO_BYTES = 128
+FAULT_RECORD_MAGIC = 0x544C55414638314B
 
 
 def fault_instruction_offset(kernel):
@@ -140,6 +143,84 @@ def verify_fault_record(output, kernel):
     if load_base % PAGE_SIZE or load_base < QEMU_RAM_BASE or load_base + load_span > QEMU_RAM_END:
         raise RuntimeError("terminal fault ELR is outside the loaded executable QEMU RAM range")
     return output
+
+
+def fault_record_address(register_text, boot_info, *, record_symbol, load_min, load_span):
+    """Locate the terminal RAM record from x19 boot-info and the checked ELF symbol."""
+    match = re.search(r"\bX19=([0-9a-fA-F]{16})\b", register_text)
+    if not match:
+        raise RuntimeError("QMP registers do not contain the kernel boot-info pointer")
+    boot_info_address = int(match.group(1), 16)
+    if (boot_info_address < QEMU_RAM_BASE or boot_info_address > QEMU_RAM_END - BOOT_INFO_BYTES
+            or boot_info_address & 7):
+        raise RuntimeError("QMP boot-info pointer is outside aligned guest RAM")
+    if len(boot_info) != BOOT_INFO_BYTES:
+        raise RuntimeError("QMP boot-info read has the wrong size")
+    magic, version, size = struct.unpack_from("<QII", boot_info)
+    if magic != BOOT_INFO_MAGIC or version != 1 or size != BOOT_INFO_BYTES:
+        raise RuntimeError("QMP boot-info header is invalid")
+    kernel_base, kernel_bytes = struct.unpack_from("<QQ", boot_info, 64)
+    if (kernel_base < QEMU_RAM_BASE or kernel_base & (PAGE_SIZE - 1)
+            or kernel_bytes != load_span or load_min < 0 or load_span <= 0
+            or kernel_base > QEMU_RAM_END - kernel_bytes):
+        raise RuntimeError("boot-info kernel range differs from the validated ELF layout")
+    if record_symbol < load_min:
+        raise RuntimeError("fault-record ELF symbol precedes the load base")
+    offset = record_symbol - load_min
+    if offset > load_span - 48:
+        raise RuntimeError("fault-record ELF symbol lies outside the loaded kernel")
+    address = kernel_base + offset
+    if address < kernel_base or address > QEMU_RAM_END - 48:
+        raise RuntimeError("fault-record address is outside guest RAM")
+    return address
+
+
+def verify_qmp_fault_record(record, kernel, *, kernel_base):
+    """Validate all terminal-fault fields read from guest RAM through QMP."""
+    if len(record) != 48:
+        raise RuntimeError("QMP terminal fault record has the wrong size")
+    magic, vector, syndrome, elr, far, saved_pstate = struct.unpack("<6Q", record)
+    if magic != FAULT_RECORD_MAGIC:
+        raise RuntimeError("QMP terminal fault record magic is missing or incomplete")
+    if vector != 4:
+        raise RuntimeError("QMP terminal fault used the wrong EL1h synchronous vector")
+    if syndrome != 0xF2000018:
+        raise RuntimeError("QMP terminal fault ESR differs from BRK #0x18")
+    fault_offset, load_span = fault_instruction_offset(kernel)
+    if elr != kernel_base + fault_offset:
+        raise RuntimeError("QMP terminal fault ELR differs from the test BRK instruction")
+    if elr < QEMU_RAM_BASE or elr + 4 > QEMU_RAM_END or far != 0:
+        raise RuntimeError("QMP terminal fault ELR/FAR are outside the expected BRK state")
+    if saved_pstate != 0x600003C5:
+        raise RuntimeError("QMP terminal fault SPSR differs from the pinned masked EL1h profile")
+    return {"magic": magic, "vector": vector, "esr": syndrome,
+            "elr": elr, "far": far, "spsr": saved_pstate,
+            "kernel_base": kernel_base, "kernel_span": load_span}
+
+
+def verify_qmp_fault_evidence(serial, record, kernel, *, kernel_base):
+    """Require the ordered pre-fault output and a real validated QMP RAM record."""
+    if record is None:
+        raise RuntimeError("timed out before QMP terminal RAM record")
+    clean = harness.TERMINAL_ESCAPE.sub(b"", serial)
+    positions = [clean.find(marker) for marker in MARKERS[:2]]
+    if any(clean.count(marker) != 1 for marker in MARKERS[:2]):
+        raise RuntimeError("QMP fault entry/vector markers must each occur exactly once")
+    if any(position < 0 for position in positions) or positions != sorted(positions):
+        raise RuntimeError("QMP fault run is missing ordered kernel entry/vector markers")
+    after_vectors = clean[positions[-1] + len(MARKERS[1]):]
+    if after_vectors.strip(b"\r\n"):
+        raise RuntimeError("serial output continued after exception vectors were installed")
+    if MARKERS[-1] in clean or any(marker in clean for marker in FORBIDDEN):
+        raise RuntimeError("fault run emitted post-EBS serial or normal continuation output")
+    return verify_qmp_fault_record(record, kernel, kernel_base=kernel_base)
+
+
+def pre_fault_lines_drained(serial):
+    """Require both pre-fault UART lines, including the final CR/LF, to be read."""
+    clean = harness.TERMINAL_ESCAPE.sub(b"", serial)
+    expected = MARKERS[0] + b"\r\n" + MARKERS[1] + b"\r\n"
+    return clean.endswith(expected)
 
 
 def _stage_and_command(efi, kernel, qemu, firmware_code, firmware_vars, directory):
@@ -244,6 +325,174 @@ def boot(efi, kernel, qemu, firmware_code, firmware_vars, startup_timeout,
                             process.wait()
 
 
+def boot_qmp(efi, kernel, qemu, firmware_code, firmware_vars, startup_timeout,
+             output_timeout, halt_observation=3.0):
+    """Read the strict-profile terminal record from RAM without post-EBS UART."""
+    import socket
+    from types import SimpleNamespace
+
+    if __package__:
+        from . import qemu_platform_smoke as platform
+    else:
+        import qemu_platform_smoke as platform
+
+    kernel = Path(kernel).resolve()
+    layout = check_kernel_elf(kernel)
+    record_symbol = platform.elf_symbol(kernel, "k18_fault_record")
+    args = SimpleNamespace(efi=Path(efi).resolve(), kernel=kernel, qemu=qemu,
+                           firmware_code=Path(firmware_code),
+                           firmware_vars=Path(firmware_vars))
+    serial = bytearray()
+    seen = 0
+    qmp = None
+    connection = None
+    record_address = None
+    kernel_base = None
+    record_complete = False
+    pending_fault_fields = None
+    pending_pc = None
+    record_serial_offset = None
+    pc_snapshot = None
+    fault_fields = None
+    overall_deadline = time.monotonic() + startup_timeout
+    output_deadline = None
+    halt_deadline = None
+
+    with platform.qemu_session(args) as (process, directory):
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            try:
+                while True:
+                    now = time.monotonic()
+                    if (pending_fault_fields is not None and not record_complete
+                            and pre_fault_lines_drained(bytes(serial))):
+                        record_complete = True
+                        fault_fields = pending_fault_fields
+                        pc_snapshot = pending_pc
+                        record_serial_offset = len(serial)
+                        halt_deadline = now + halt_observation
+                    if record_complete:
+                        remaining = halt_deadline - now
+                        ready = selector.select(max(0.0, remaining))
+                        if ready:
+                            observed_offset = len(serial)
+                            chunk = os.read(process.stdout.fileno(), 4096)
+                            if chunk:
+                                serial.extend(chunk)
+                                raise RuntimeError(
+                                    f"serial output continued after the QMP fault record "
+                                    f"at byte offset {observed_offset} "
+                                    f"(silence boundary {record_serial_offset}); "
+                                    f"raw={chunk[:128]!r}; prior={bytes(serial[:-len(chunk)])[-200:]!r}")
+                            raise RuntimeError("QEMU closed serial output during the terminal halt")
+                        if process.poll() is not None:
+                            raise RuntimeError(f"QEMU exited ({process.returncode}) after the QMP fault record")
+                        if time.monotonic() >= halt_deadline:
+                            if selector.select(0):
+                                raise RuntimeError(
+                                    f"serial output arrived at halt cutoff after byte offset "
+                                    f"{record_serial_offset}; tail={bytes(serial[-200:])!r}")
+                            if process.poll() is not None:
+                                raise RuntimeError(f"QEMU exited ({process.returncode}) at the halt cutoff")
+                            qmp.deadline = time.monotonic() + 2.0
+                            final_registers = qmp.hmp("info registers")
+                            final_match = re.search(r"\bPC=([0-9a-fA-F]{16})\b", final_registers)
+                            if final_match is None:
+                                raise RuntimeError("QMP final CPU snapshot has no PC")
+                            final_pc = int(final_match.group(1), 16)
+                            if not kernel_base <= final_pc < kernel_base + layout.load_span:
+                                raise RuntimeError("QMP terminal CPU left the loaded kernel during halt")
+                            if final_pc != pc_snapshot:
+                                raise RuntimeError("QMP terminal CPU PC changed during the stable halt window")
+                            return {"serial": bytes(serial), "record": fault_fields,
+                                    "record_address": record_address,
+                                    "initial_pc": pc_snapshot, "final_pc": final_pc,
+                                    "silent_seconds": halt_observation}
+                        continue
+
+                    deadline = output_deadline or overall_deadline
+                    if now >= deadline:
+                        if seen < 2:
+                            missing = ", ".join(marker.decode() for marker in MARKERS[:2][seen:])
+                            raise RuntimeError(f"QEMU timed out before boot-info markers: {missing}")
+                        raise RuntimeError("QEMU timed out before QMP terminal RAM record")
+                    ready = selector.select(min(0.05, deadline - now))
+                    if ready:
+                        chunk = os.read(process.stdout.fileno(), 4096)
+                        if not chunk:
+                            raise RuntimeError("QEMU exited or closed serial output before the QMP fault record")
+                        serial.extend(chunk)
+                        if len(serial) > OUTPUT_LIMIT:
+                            raise RuntimeError(f"QEMU exceeded the {OUTPUT_LIMIT}-byte output limit")
+                        if output_deadline is None:
+                            output_deadline = time.monotonic() + output_timeout
+                        clean = harness.TERMINAL_ESCAPE.sub(b"", bytes(serial))
+                        if any(marker in clean for marker in FORBIDDEN):
+                            raise RuntimeError("QEMU reached the normal serial continuation in a fault test")
+                        lines = clean.splitlines()
+                        while seen < 2 and MARKERS[seen] in lines:
+                            seen += 1
+                        if any(marker in lines for marker in MARKERS[:2][seen:]):
+                            raise RuntimeError("QEMU entry/vector markers arrived out of order")
+                    if seen < 2:
+                        continue
+
+                    # QMP may expose the terminal record before the final UART
+                    # LF from the already-written vectors marker reaches stdout.
+                    # Drain both complete pre-fault lines before beginning the
+                    # post-record silence window.
+                    if pending_fault_fields is not None:
+                        continue
+
+                    if qmp is None:
+                        connection = socket.socket(socket.AF_UNIX)
+                        connection.settimeout(max(0.01, deadline - time.monotonic()))
+                        try:
+                            connection.connect(str(directory / "qmp.sock"))
+                        except OSError:
+                            connection.close()
+                            connection = None
+                            continue
+                        qmp = platform.QMP(connection, deadline)
+
+                    # Refresh the command deadline for every bounded poll.
+                    qmp.deadline = min(time.monotonic() + 2.0, deadline)
+                    registers = qmp.hmp("info registers")
+                    if record_address is None:
+                        match = re.search(r"\bX19=([0-9a-fA-F]{16})\b", registers)
+                        if not match:
+                            continue
+                        boot_info_address = int(match.group(1), 16)
+                        if (boot_info_address < QEMU_RAM_BASE
+                                or boot_info_address > QEMU_RAM_END - BOOT_INFO_BYTES
+                                or boot_info_address & 7):
+                            raise RuntimeError("QMP x19 is not an aligned boot-info pointer in RAM")
+                        boot_info = qmp.read_physical(directory, boot_info_address,
+                                                      BOOT_INFO_BYTES, "fault-boot-info.bin")
+                        record_address = fault_record_address(
+                            registers, boot_info, record_symbol=record_symbol,
+                            load_min=layout.load_min_vaddr, load_span=layout.load_span)
+                        kernel_base, = struct.unpack_from("<Q", boot_info, 64)
+                    qmp.deadline = min(time.monotonic() + 2.0, deadline)
+                    record = qmp.read_physical(directory, record_address, 48,
+                                               "fault-record.bin")
+                    magic, = struct.unpack_from("<Q", record)
+                    if magic != FAULT_RECORD_MAGIC:
+                        continue
+                    pending_fault_fields = verify_qmp_fault_evidence(
+                        serial, record, kernel, kernel_base=kernel_base)
+                    pc_match = re.search(r"\bPC=([0-9a-fA-F]{16})\b", registers)
+                    if pc_match:
+                        pending_pc = int(pc_match.group(1), 16)
+                    if pending_pc is None:
+                        raise RuntimeError("QMP fault CPU snapshot has no PC")
+                    if not kernel_base <= pending_pc < kernel_base + layout.load_span:
+                        raise RuntimeError("QMP terminal CPU is outside the loaded kernel after the fault")
+            finally:
+                if connection is not None:
+                    connection.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", type=Path, required=True)
@@ -259,12 +508,19 @@ def main():
                         help="seconds QEMU must remain alive with no further serial output")
     args = parser.parse_args()
     try:
-        output = boot(args.efi, args.kernel, args.qemu, args.firmware_code,
-                      args.firmware_vars, args.startup_timeout, args.output_timeout,
-                      args.halt_observation)
+        evidence = boot_qmp(args.efi, args.kernel, args.qemu, args.firmware_code,
+                            args.firmware_vars, args.startup_timeout, args.output_timeout,
+                            args.halt_observation)
     except (OSError, RuntimeError) as error:
         parser.exit(1, f"{error}\n")
-    sys.stdout.buffer.write(harness.TERMINAL_ESCAPE.sub(b"", output))
+    sys.stdout.buffer.write(harness.TERMINAL_ESCAPE.sub(b"", evidence["serial"]))
+    record = evidence["record"]
+    print(f"QMP RAM fault record: PASS; pa=0x{evidence['record_address']:016x}; "
+          f"vector={record['vector']} ESR=0x{record['esr']:016x} "
+          f"ELR=0x{record['elr']:016x} FAR=0x{record['far']:016x} "
+          f"SPSR=0x{record['spsr']:016x}; "
+          f"halt=alive/silent {evidence['silent_seconds']:.1f}s; "
+          f"PC 0x{evidence['initial_pc']:016x}->0x{evidence['final_pc']:016x}")
 
 
 if __name__ == "__main__":

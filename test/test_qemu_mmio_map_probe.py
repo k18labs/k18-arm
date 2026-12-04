@@ -3,20 +3,47 @@ import socket
 import time
 from unittest.mock import patch
 
-from tools.qemu_mmio_map_probe import parse_guest_report, prove_coverage, qmp_command, qmp_connect
+from tools.qemu_mmio_map_probe import (
+    parse_guest_report, platform_qemu_args, prove_coverage, qmp_command, qmp_connect,
+    require_source_el,
+)
 
 
-def report(*descriptors, map_bytes=None):
+def report_bytes(*descriptors, map_bytes=None, initial_el=1):
     if map_bytes is None:
         map_bytes = len(descriptors) * 64
     header = (f"K18MAP1 fdt=0x{0x1000:016x} fdt_bytes=0x{0x100:016x} "
               f"map=0x{0x2000:016x} map_bytes=0x{map_bytes:016x} "
-              f"stride=0x{64:016x} version=0x{1:016x} fdt_source=0x{1:016x}\n")
+              f"stride=0x{64:016x} version=0x{1:016x} fdt_source=0x{1:016x} "
+              f"initial_el=0x{initial_el:016x}\n")
     rows = "".join(f"D 0x{a:016x} 0x{b:016x} 0x{t:016x}\n" for a, b, t in descriptors)
-    return parse_guest_report((header + rows).encode())
+    return (header + rows).encode()
+
+
+def report(*descriptors, map_bytes=None, initial_el=1):
+    return parse_guest_report(report_bytes(*descriptors, map_bytes=map_bytes,
+                                           initial_el=initial_el))
 
 
 class ProbeReportTests(unittest.TestCase):
+    def test_platform_arguments_cover_el_profiles_and_optional_net_transport(self):
+        self.assertEqual(platform_qemu_args(source_el=1, virtio_net=True),
+                         ["-machine", "virt", "-cpu", "cortex-a72", "-netdev",
+                          "user,id=net0", "-device", "virtio-net-device,netdev=net0"])
+        self.assertEqual(platform_qemu_args(source_el=2, virtio_net=False),
+                         ["-machine", "virt,virtualization=on", "-cpu", "cortex-a72"])
+        with self.assertRaises(ValueError):
+            platform_qemu_args(source_el=3, virtio_net=False)
+
+    def test_guest_observed_source_el_must_match_requested_profile(self):
+        guest_report = report((0x40000000, 0x40001000, 7), initial_el=2)
+        self.assertEqual(guest_report["initial_el"], 2)
+        self.assertEqual(require_source_el(guest_report, requested=2), 2)
+        with self.assertRaisesRegex(ValueError, "source EL"):
+            require_source_el(guest_report, requested=1)
+        with self.assertRaisesRegex(ValueError, "initial EL"):
+            parse_guest_report(report_bytes(initial_el=0))
+
     def test_valid_full_page_mmio_coverage_and_ram_ranges(self):
         parsed = report((0x9000000, 0x9001000, 11), (0x40000000, 0x50000000, 7), (0xa000000, 0xa0001000, 11))
         result = prove_coverage([("pl011", 0x9000000, 0x1000), ("virtio", 0xa000000, 0x100)], parsed)

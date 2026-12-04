@@ -14,6 +14,9 @@ MARKERS = (
     b"K18 ARM vectors installed",
     b"K18 ARM terminal fault",
 )
+BOOT_INFO = bytearray(128)
+struct.pack_into("<QII", BOOT_INFO, 0, 0x31544F4F4238314B, 1, 128)
+struct.pack_into("<QQ", BOOT_INFO, 64, 0x41000000, 0x1000)
 RECORD = (
     b"record=544c55414638314b",
     b"vector=0000000000000004",
@@ -151,6 +154,72 @@ class FaultRunnerTests(unittest.TestCase):
         output = (b"x" * 70000) + b"\n" + b"\n".join((*MARKERS, *RECORD)) + b"\n"
         with self.assertRaisesRegex(RuntimeError, "output limit"):
             self.invoke(output.decode())
+
+    def test_qmp_fault_locator_uses_validated_x19_boot_info_and_elf_symbol(self):
+        address = fault.fault_record_address(
+            "X19=0000000040002000", bytes(BOOT_INFO),
+            record_symbol=0x4800, load_min=0x4000, load_span=0x1000)
+        self.assertEqual(address, 0x41000800)
+
+    def test_qmp_fault_locator_rejects_bad_register_bootinfo_and_symbol_bounds(self):
+        cases = (
+            ("X19=0000000050000000", bytes(BOOT_INFO), 0x5000, 0x4000, 0x1000),
+            ("X19=0000000040002001", bytes(BOOT_INFO), 0x5000, 0x4000, 0x1000),
+            ("X19=0000000040002000", b"\0" * 128, 0x5000, 0x4000, 0x1000),
+            ("X19=0000000040002000", bytes(BOOT_INFO), 0x5ff0, 0x4000, 0x1000),
+        )
+        for registers, info, symbol, load_min, span in cases:
+            with self.subTest(registers=registers, symbol=symbol), self.assertRaises(RuntimeError):
+                fault.fault_record_address(registers, info, record_symbol=symbol,
+                                           load_min=load_min, load_span=span)
+
+    def test_qmp_record_requires_exact_terminal_fault_fields(self):
+        load_base = 0x41000000
+        offset, span = fault.fault_instruction_offset(self.kernel)
+        valid = struct.pack("<6Q", 0x544c55414638314B, 4, 0xF2000018,
+                            load_base + offset, 0, 0x600003C5)
+        result = fault.verify_qmp_fault_record(valid, self.kernel,
+                                               kernel_base=load_base)
+        self.assertEqual(result["vector"], 4)
+        self.assertEqual(result["esr"], 0xF2000018)
+        self.assertEqual(result["elr"], load_base + offset)
+        self.assertEqual(result["far"], 0)
+        self.assertEqual(result["spsr"], 0x600003C5)
+        for index, value in ((0, 0), (1, 3), (2, 0xF2000019),
+                             (3, load_base + offset + 4), (4, 1), (5, 0)):
+            fields = list(struct.unpack("<6Q", valid))
+            fields[index] = value
+            with self.subTest(field=index), self.assertRaises(RuntimeError):
+                fault.verify_qmp_fault_record(struct.pack("<6Q", *fields), self.kernel,
+                                              kernel_base=load_base)
+
+    def test_uart_marker_without_qmp_record_cannot_pass(self):
+        serial = b"\r\n".join(MARKERS[:2]) + b"\r\n"
+        with self.assertRaisesRegex(RuntimeError, "QMP|RAM|record"):
+            fault.verify_qmp_fault_evidence(serial, None, self.kernel,
+                                            kernel_base=0x41000000)
+
+    def test_qmp_silence_window_requires_both_complete_pre_fault_lines(self):
+        complete = b"\r\n".join(MARKERS[:2]) + b"\r\n"
+        self.assertTrue(fault.pre_fault_lines_drained(complete))
+        self.assertFalse(fault.pre_fault_lines_drained(complete[:-1]))
+        self.assertFalse(fault.pre_fault_lines_drained(complete + b"\n"))
+        self.assertFalse(fault.pre_fault_lines_drained(MARKERS[0] + b"\r\n"))
+
+    def test_qmp_fault_smoke_rejects_duplicate_entry_marker(self):
+        load_base = 0x41000000
+        offset, _span = fault.fault_instruction_offset(self.kernel)
+        record = struct.pack("<6Q", 0x544c55414638314B, 4, 0xF2000018,
+                             load_base + offset, 0, 0x600003C5)
+        serial = b"\r\n".join((MARKERS[0], MARKERS[0], MARKERS[1])) + b"\r\n"
+        with self.assertRaisesRegex(RuntimeError, "exactly once|duplicate"):
+            fault.verify_qmp_fault_evidence(serial, record, self.kernel,
+                                            kernel_base=load_base)
+
+    def test_qmp_record_timeout_is_a_failure(self):
+        with self.assertRaisesRegex(RuntimeError, "timed out|record"):
+            fault.verify_qmp_fault_evidence(b"\r\n".join(MARKERS[:2]), None,
+                                            self.kernel, kernel_base=0x41000000)
 
 
 if __name__ == "__main__":

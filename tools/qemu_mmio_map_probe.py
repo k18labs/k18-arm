@@ -28,7 +28,7 @@ EFI_MEMORY_TYPE_NAMES = {
     12: "MemoryMappedIOPortSpace", 13: "PalCode", 14: "PersistentMemory",
     15: "UnacceptedMemoryType",
 }
-HEADER = re.compile(rb"K18MAP1 fdt=(0x[0-9a-f]{16}) fdt_bytes=(0x[0-9a-f]{16}) map=(0x[0-9a-f]{16}) map_bytes=(0x[0-9a-f]{16}) stride=(0x[0-9a-f]{16}) version=(0x[0-9a-f]{16}) fdt_source=(0x[0-9a-f]{16})")
+HEADER = re.compile(rb"K18MAP1 fdt=(0x[0-9a-f]{16}) fdt_bytes=(0x[0-9a-f]{16}) map=(0x[0-9a-f]{16}) map_bytes=(0x[0-9a-f]{16}) stride=(0x[0-9a-f]{16}) version=(0x[0-9a-f]{16}) fdt_source=(0x[0-9a-f]{16}) initial_el=(0x[0-9a-f]{16})")
 DESC = re.compile(rb"D (0x[0-9a-f]{16}) (0x[0-9a-f]{16}) (0x[0-9a-f]{16})")
 
 
@@ -42,8 +42,11 @@ def parse_guest_report(data):
     match = HEADER.fullmatch(headers[0])
     if not match:
         raise ValueError("missing report fields or malformed header")
-    names = ("fdt", "fdt_bytes", "map", "map_bytes", "stride", "version", "fdt_source")
+    names = ("fdt", "fdt_bytes", "map", "map_bytes", "stride", "version",
+             "fdt_source", "initial_el")
     meta = dict(zip(names, (int(value, 16) for value in match.groups())))
+    if meta["initial_el"] not in (1, 2):
+        raise ValueError(f"invalid guest boot-info initial EL: {meta['initial_el']}")
     if (meta["version"] != 1 or meta["fdt_source"] not in (1, 2)
             or meta["fdt"] == 0 or not 40 <= meta["fdt_bytes"] <= MAX_QEMU_FDT_SLOT
             or meta["map"] == 0 or not 40 <= meta["map_bytes"] <= 1048576
@@ -66,6 +69,15 @@ def parse_guest_report(data):
         raise ValueError("duplicate descriptor ranges")
     ram = [(d["start"], d["end"]) for d in descriptors if d["type"] in EFI_RAM_TYPES]
     return {**meta, "descriptors": descriptors, "ram": ram}
+
+
+def require_source_el(report, *, requested):
+    if requested not in (1, 2):
+        raise ValueError("requested source EL must be 1 or 2")
+    if report.get("initial_el") != requested:
+        raise ValueError(
+            f"guest boot-info source EL {report.get('initial_el')} does not match requested source EL {requested}")
+    return report["initial_el"]
 
 
 def prove_coverage(ranges, report):
@@ -113,6 +125,17 @@ def descriptor_context(report, start, end):
     return [d for d in report["descriptors"] if d["start"] < end and start < d["end"]]
 
 
+def platform_qemu_args(*, source_el, virtio_net):
+    """Return QEMU machine and transport arguments for one map-probe profile."""
+    if source_el not in (1, 2):
+        raise ValueError("source_el must be 1 or 2")
+    machine = "virt" if source_el == 1 else "virt,virtualization=on"
+    result = ["-machine", machine, "-cpu", "cortex-a72"]
+    if virtio_net:
+        result.extend(("-netdev", "user,id=net0", "-device", "virtio-net-device,netdev=net0"))
+    return result
+
+
 def render_report(result):
     lines = ["# Phase 2 Task 1: final UEFI MMIO map probe", "",
              f"- QEMU: `{result['qemu']}`",
@@ -122,7 +145,7 @@ def render_report(result):
              f"- AAVMF vars template SHA-256: `{result['aavmf_vars_template_sha256']}`",
              f"- Firmware serial: `{result['uefi_serial_version']}`",
              "- Build toolchain from the Task 0 builder: Clang, LLD, llvm-readobj, llvm-readelf 21.1.8.",
-             "- QEMU machine: `virt`, 256 MiB, QEMU PL011, virtio-blk boot disk, user netdev plus virtio-net-device",
+             f"- QEMU profile: requested source EL{result['requested_source_el']}, guest boot-info source EL{result['source_el']}, virt, 256 MiB, QEMU PL011, virtio-blk boot disk; virtio-net attached: `{result['virtio_net']}`",
              f"- Guest report: `{result['guest_report_header']}`",
              "- QMP map bytes were decoded using the guest-reported descriptor stride and compared exactly with all guest descriptor rows.",
              f"- Live DTB source: `{result['fdt_source']}` at `{result['fdt_address']}`; totalsize `{result['fdt_totalsize']:#x}` ({result['fdt_bytes']} bytes), {result['fdt_nodes']} nodes, {result['fdt_properties']} properties.",
@@ -130,7 +153,7 @@ def render_report(result):
              f"- Live DTB SHA-256: `{result['fdt_sha256']}`",
              f"- Live DTB exceeds project 256 KiB parser bound: `{not result['fdt_within_project_256k_limit']}`",
              f"- QEMU `dumpdtb` comparison: {result['dumpdtb']['bytes']} bytes, {result['dumpdtb']['nodes']} nodes, {result['dumpdtb']['properties']} properties; SHA-256 `{result['dumpdtb']['sha256']}`; device ranges equal live DTB: `{result['dumpdtb']['device_ranges_equal_live']}`; whole-file hash equal: `{result['dumpdtb']['sha256'] == result['fdt_sha256']}`.",
-             "- Test-first evidence: the initial focused unittest run failed at import with `ModuleNotFoundError` because the runner did not exist; after implementation, all 7 focused tests passed. The manifest builder and QEMU/QMP probe also completed successfully.",
+             "- Test-first evidence: the initial focused unittest run failed because the runner did not exist; after implementation, the focused host suite passed. The manifest builder and QEMU/QMP probe also completed successfully.",
              "", "## FDT device ranges and mapping result", "",
              "| Device | FDT range | Page-rounded interval | Result | Covering EFI descriptors |",
              "|---|---:|---:|---|---|"]
@@ -353,13 +376,13 @@ def boot_probe(args):
         shutil.copyfile(args.efi, boot / "BOOTAA64.EFI")
         shutil.copyfile(args.kernel, disk / "KERNEL.ELF")
         shutil.copyfile(args.firmware_vars, root / "vars.fd")
-        command = [args.qemu, "-machine", "virt", "-cpu", "cortex-a72", "-m", "256M",
+        command = [args.qemu, *platform_qemu_args(source_el=args.source_el, virtio_net=args.virtio_net),
+                   "-m", "256M",
                    "-nodefaults", "-display", "none", "-serial", "stdio", "-monitor", "none",
                    "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={args.firmware_code}",
                    "-drive", "if=pflash,format=raw,unit=1,file=vars.fd",
                    "-drive", "if=none,format=raw,id=boot,readonly=on,file=fat:disk",
-                   "-device", "virtio-blk-device,drive=boot", "-netdev", "user,id=net0",
-                   "-device", "virtio-net-device,netdev=net0", "-qmp", "unix:qmp.sock,server=on,wait=off"]
+                   "-device", "virtio-blk-device,drive=boot", "-qmp", "unix:qmp.sock,server=on,wait=off"]
         with subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT) as process:
             data = bytearray()
@@ -387,6 +410,7 @@ def boot_probe(args):
                 else:
                     raise RuntimeError("QEMU report timed out")
                 report = parse_guest_report(bytes(data))
+                require_source_el(report, requested=args.source_el)
                 qmp_path = root / "qmp.sock"
                 with socket.socket(socket.AF_UNIX) as conn:
                     while time.monotonic() < deadline:
@@ -440,11 +464,16 @@ def boot_probe(args):
                     raise RuntimeError("QMP FDT dump length mismatch")
                 ranges, node_count, property_count = decode_fdt(fdt)
                 dump_path = root / "dumpdtb.bin"
-                dump_command = [args.qemu, "-machine", f"virt,dumpdtb={dump_path}",
+                dump_machine = f"virt,dumpdtb={dump_path}"
+                if args.source_el == 2:
+                    dump_machine += ",virtualization=on"
+                dump_command = [args.qemu, "-machine", dump_machine,
                                 "-cpu", "cortex-a72", "-m", "256M", "-nodefaults", "-display", "none",
                                 "-drive", "if=none,format=raw,id=boot,readonly=on,file=fat:disk",
-                                "-device", "virtio-blk-device,drive=boot", "-netdev", "user,id=net0",
-                                "-device", "virtio-net-device,netdev=net0"]
+                                "-device", "virtio-blk-device,drive=boot"]
+                if args.virtio_net:
+                    dump_command.extend(("-netdev", "user,id=net0", "-device",
+                                         "virtio-net-device,netdev=net0"))
                 dump_result = subprocess.run(dump_command, cwd=root, stdout=subprocess.PIPE,
                                              stderr=subprocess.STDOUT, timeout=15)
                 if dump_result.returncode != 0 or not dump_path.is_file():
@@ -479,6 +508,9 @@ def boot_probe(args):
                 if qemu_executable is None:
                     raise RuntimeError("cannot resolve QEMU executable for hashing")
                 return {"qemu": subprocess.run([args.qemu, "--version"], capture_output=True, text=True).stdout.splitlines()[0],
+                        "source_el": report["initial_el"],
+                        "requested_source_el": args.source_el,
+                        "virtio_net": args.virtio_net,
                         "qemu_binary_sha256": hashlib.sha256(Path(qemu_executable).read_bytes()).hexdigest(),
                         "aavmf_package_version": firmware_version or uefi_line,
                         "aavmf_code_sha256": hashlib.sha256(args.firmware_code.read_bytes()).hexdigest(),
@@ -530,6 +562,8 @@ def main():
     parser.add_argument("--qemu", default="qemu-system-aarch64")
     parser.add_argument("--firmware-code", type=Path, required=True)
     parser.add_argument("--firmware-vars", type=Path, required=True)
+    parser.add_argument("--source-el", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--virtio-net", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--timeout", type=float, default=45)
     parser.add_argument("--report", type=Path,
                         default=Path(".superpowers/sdd/2026-12-03-phase2/task-1-report.md"))

@@ -19,6 +19,33 @@
     strb    w17, [x16]
 .endm
 
+.macro REJECT_CLIENT_OPTION parser, packet, end, code, length, value
+    SET_LABEL_BYTE \end + 0, \code
+    SET_LABEL_BYTE \end + 1, \length
+    ldr     x16, =\end + 2
+    .set option_byte, 0
+    .rept \length
+    mov     w17, #((\value >> (8 * option_byte)) & 255)
+    strb    w17, [x16, #option_byte]
+    .set option_byte, option_byte + 1
+    .endr
+    SET_LABEL_BYTE \end + 2 + \length, 255
+    ldr     x0, =\packet
+    ldr     x1, =(\end - \packet + 3 + \length)
+    ldr     x2, =0x12345678
+    ldr     x3, =client_mac
+    ldr     x4, =dhcp_output
+    CHECK_STATUS \parser, K18_DHCP_ERR_OPTION, fail_client_option
+.endm
+
+.macro REJECT_CLIENT_OPTIONS packet, end
+    .irp parser, k18_net_dhcp4_parse, k18_net_dhcp4_parse_timed
+    REJECT_CLIENT_OPTION \parser, \packet, \end, 50, 4, 0x6401a8c0
+    REJECT_CLIENT_OPTION \parser, \packet, \end, 55, 1, 1
+    REJECT_CLIENT_OPTION \parser, \packet, \end, 57, 2, 0x4002
+    .endr
+.endm
+
 .section .text.boot,"ax"
 .balign 4
 .global _start
@@ -79,6 +106,14 @@ _start:
     mov     w9, #2
     ldr     x10, =xoffer_msg_type
     strb    w9, [x10]
+
+    // Client-only options are forbidden in OFFER, ACK, and NAK.
+    REJECT_CLIENT_OPTIONS offer_packet, xoption_end - 1
+    SET_LABEL_BYTE xoffer_msg_type, K18_DHCP_MSG_ACK
+    REJECT_CLIENT_OPTIONS offer_packet, xoption_end - 1
+    REJECT_CLIENT_OPTIONS nak_packet, nak_end
+    SET_LABEL_BYTE xoffer_msg_type, K18_DHCP_MSG_OFFER
+    SET_LABEL_BYTE xoption_end - 1, 255
 
     // XID, chaddr, and cookie mismatches must reject the reply.
     ldr     x9, =offer_packet
@@ -418,6 +453,7 @@ fail_offer:             ldr x0, =msg_offer; b test_fail
 fail_offer_fields:      ldr x0, =msg_offer_fields; b test_fail
 fail_ack:                ldr x0, =msg_ack; b test_fail
 fail_nak:                ldr x0, =msg_nak; b test_fail
+fail_client_option:      ldr x0, =msg_client_option; b test_fail
 fail_xid:                ldr x0, =msg_xid; b test_fail
 fail_chaddr:             ldr x0, =msg_chaddr; b test_fail
 fail_cookie:             ldr x0, =msg_cookie; b test_fail
@@ -459,6 +495,7 @@ msg_offer:              .asciz "NET_DHCP_FAIL_OFFER\n"
 msg_offer_fields:       .asciz "NET_DHCP_FAIL_OFFER_FIELDS\n"
 msg_ack:                .asciz "NET_DHCP_FAIL_ACK\n"
 msg_nak:                .asciz "NET_DHCP_FAIL_NAK\n"
+msg_client_option:      .asciz "NET_DHCP_FAIL_CLIENT_OPTION\n"
 msg_xid:                .asciz "NET_DHCP_FAIL_XID\n"
 msg_chaddr:             .asciz "NET_DHCP_FAIL_CHADDR\n"
 msg_cookie:             .asciz "NET_DHCP_FAIL_COOKIE\n"
@@ -511,8 +548,19 @@ xoption_lease_length = xoption_lease - 1
 xoption_end:
 offer_packet_end:
 .space 256, 0
+nak_packet:
+    .byte 2,1,6,0, 0x12,0x34,0x56,0x78
+    .zero 20
+    .byte 0x02,0x11,0x22,0x33,0x44,0x55
+    .zero 202
+    .byte 99,130,83,99
+    .byte 53,1,K18_DHCP_MSG_NAK
+    .byte 54,4,192,168,1,1
+nak_end:
+    .byte 255
+    .space 6, 0
 .balign 8
-dhcp_output: .space K18_DHCP_OUT_BYTES
+dhcp_output: .space K18_DHCP_TIMED_OUT_BYTES
 build_buffer: .space K18_DHCP_REQUEST_BYTES + 8
 build_alias: .space K18_DHCP_DISCOVER_BYTES
 

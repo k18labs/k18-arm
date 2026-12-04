@@ -10,6 +10,7 @@
 .equ K18_DHCPC_PACKET,      4
 .equ K18_DHCPC_TIMEOUT,     5
 .equ K18_DHCPC_EMPTY,       6
+.equ K18_DHCPC_RESTART,     7
 
 .equ K18_DHCPC_STOPPED,     0
 .equ K18_DHCPC_SELECTING,   1
@@ -66,7 +67,7 @@
 // A lease starts at the first REQUEST send for its exchange. Pending renewal
 // and rebind keep it usable until expiry. Each phase increments the caller-
 // seeded XID and retries halfway to the next phase or expiry (minimum 60s).
-// Timeout or applicable NAK clears the lease. Restarting with start advances
-// the XID so a delayed response from the previous exchange cannot match.
+// Timeout clears the lease. An accepted NAK clears the lease and makes input
+// return K18_DHCPC_RESTART. Call start to resume acquisition with a new XID.
 
 .endif

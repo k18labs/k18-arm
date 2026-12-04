@@ -144,6 +144,13 @@ k18_net_dhcp4_parse_timed:
     b.hi    .Lparse_option_error
     mov     x24, x12                        // next TLV, after validation
 
+    // These client options are forbidden in every server reply (RFC 2131).
+    cmp     w13, #50                         // requested IP address
+    b.eq    .Lparse_option_error
+    cmp     w13, #55                         // parameter request list
+    b.eq    .Lparse_option_error
+    cmp     w13, #57                         // maximum message size
+    b.eq    .Lparse_option_error
     cmp     w13, #52                         // option overload unsupported
     b.eq    .Lparse_option_error
     cmp     w13, #53
@@ -322,6 +329,14 @@ k18_net_dhcp4_parse_timed:
     cmp     w9, #K18_DHCP_MSG_NAK
     b.ne    .Lparse_publish_begin
     tbnz    w27, #8, .Lparse_option_error
+    // NAK requires zero ciaddr, yiaddr, and siaddr. giaddr may identify a relay.
+    add     x11, x19, #12
+    add     x12, x19, #24
+.Lparse_nak_addresses:
+    ldrb    w9, [x11], #1
+    cbnz    w9, .Lparse_bad_saved
+    cmp     x11, x12
+    b.lo    .Lparse_nak_addresses
 .Lparse_publish_begin:
     mov     x16, #0
 .Lparse_publish:

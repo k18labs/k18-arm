@@ -134,6 +134,14 @@ k18_dhcp_client_init:
     cbz w10,.Ldc_state_bad
     cmp w9,#K18_DHCPC_REQUESTING
     b.ne .Ldc_valid
+    // Attempt one is either pending or sent. Retries require a prior send.
+    ldr w11,[x0,#K18_DHCPC_ST_PENDING]
+    ldr w12,[x0,#K18_DHCPC_ST_REQUEST_SENT]
+    cmp w10,#1
+    csel w11,w11,wzr,eq
+    add w11,w11,w12
+    cmp w11,#1
+    b.ne .Ldc_state_bad
     ldr w11,[x0,#K18_DHCPC_ST_OFFER_IP]
     cbz w11,.Ldc_state_bad
     ldrb w11,[x0,#K18_DHCPC_ST_OFFER_IP]
@@ -712,13 +720,10 @@ k18_dhcp_client_input:
     mov x0,#K18_DHCPC_OK
     b .Ldc_input_ret
 .Ldc_input_nak:
-    ldr w11,[x23,#K18_DHCP_OUT_YIADDR]
-    cbnz w11,.Ldc_input_packet
-    mov w9,#K18_DHCPC_FAILED
-    str w9,[x19,#K18_DHCPC_ST_MODE]
-    stp wzr,wzr,[x19,#K18_DHCPC_ST_ATTEMPTS]
     mov x0,x19
-    bl .Ldc_clear_lease
+    mov x1,#K18_DHCPC_RESTART
+    bl .Ldc_lease_invalidate
+    b .Ldc_input_ret
 .Ldc_input_packet:
     mov x0,#K18_DHCPC_PACKET
 .Ldc_input_ret:

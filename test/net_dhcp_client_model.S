@@ -187,6 +187,39 @@
 .endif
 .endm
 
+.macro REJECT_REPLY_CLIENT_OPTION time, offset, code, length, value, failure
+    ldr x9,=reply
+    mov w10,#\code
+    strb w10,[x9,#\offset]
+    mov w10,#\length
+    strb w10,[x9,#(\offset+1)]
+    .set option_byte, 0
+    .rept \length
+    mov w10,#((\value >> (8 * option_byte)) & 255)
+    strb w10,[x9,#(\offset+2+option_byte)]
+    .set option_byte, option_byte + 1
+    .endr
+    mov w10,#255
+    strb w10,[x9,#(\offset+2+\length)]
+    INPUT_DHCP \time,K18_DHCPC_PACKET,\failure
+.endm
+
+.macro REJECT_REPLY_CLIENT_OPTIONS time, offset, failure
+    REJECT_REPLY_CLIENT_OPTION \time,\offset,50,4,0x0700000a,\failure
+    REJECT_REPLY_CLIENT_OPTION \time,\offset,55,1,1,\failure
+    REJECT_REPLY_CLIENT_OPTION \time,\offset,57,2,0x4002,\failure
+    ldr x9,=reply
+    mov w10,#255
+    strb w10,[x9,#\offset]
+.endm
+
+.macro REJECT_NAK_ADDRESS offset
+    BOUND_REPLY K18_DHCP_MSG_NAK,1
+    mov w10,#10
+    strb w10,[x9,#\offset]
+    INPUT_DHCP 179991,K18_DHCPC_PACKET,fail_nak_address
+.endm
+
 .section .text.boot,"ax"
 .balign 4
 .global _start
@@ -286,6 +319,7 @@ _start:
     mov x0,#K18_DHCP_MSG_OFFER
     mov x1,#1
     bl make_reply
+    REJECT_REPLY_CLIENT_OPTIONS -11,255,fail_offer_option
     ldr x0,=state
     ldr x1,=reply
     mov x2,#264
@@ -296,6 +330,21 @@ _start:
     cmp x0,#K18_DHCPC_PACKET
     b.eq fail_offer_packet
     cbnz x0,fail_offer
+
+    // Attempt one is still pending, so its sent flag cannot be set yet.
+    mov x0,#K18_DHCP_MSG_ACK
+    mov x1,#1
+    bl make_reply
+    ldr x9,=state
+    mov w10,#1
+    str w10,[x9,#K18_DHCPC_ST_REQUEST_SENT]
+    mov x10,#-11
+    str x10,[x9,#K18_DHCPC_ST_REQUEST_AT]
+    INPUT_DHCP -10,K18_DHCPC_STATE,fail_first_request
+    ldr x9,=state
+    str wzr,[x9,#K18_DHCPC_ST_REQUEST_SENT]
+    str xzr,[x9,#K18_DHCPC_ST_REQUEST_AT]
+
     ldr x0,=state
     mov x1,#-10
     ldr x2,=tx
@@ -338,6 +387,7 @@ _start:
     mov x0,#K18_DHCP_MSG_ACK
     mov x1,#1
     bl make_reply
+    REJECT_REPLY_CLIENT_OPTIONS -8,255,fail_ack_option
     ldr x0,=state
     ldr x1,=reply
     mov x2,#264
@@ -438,13 +488,16 @@ _start:
     INPUT_DHCP 179991,K18_DHCPC_PACKET,fail_renew_ack
     BOUND_REPLY K18_DHCP_MSG_ACK,2
     INPUT_DHCP 179991,K18_DHCPC_PACKET,fail_renew_ack
+    ldr x9,=state
+    ldp x23,x24,[x9,#K18_DHCPC_ST_LEASE]
+    ldp x25,x26,[x9,#K18_DHCPC_ST_LEASE+16]
     BOUND_REPLY K18_DHCP_MSG_NAK,2
     INPUT_DHCP 179991,K18_DHCPC_PACKET,fail_renew_nak
+    REJECT_NAK_ADDRESS 12             // ciaddr
+    REJECT_NAK_ADDRESS 16             // yiaddr
+    REJECT_NAK_ADDRESS 20             // siaddr
     BOUND_REPLY K18_DHCP_MSG_NAK,1
-    ldr x9,=reply
-    mov w10,#10
-    strb w10,[x9,#16]
-    INPUT_DHCP 179991,K18_DHCPC_PACKET,fail_renew_nak
+    REJECT_REPLY_CLIENT_OPTIONS 179991,249,fail_nak_option
     BOUND_REPLY K18_DHCP_MSG_NAK,1
     ldr x9,=reply
     mov w10,#51
@@ -464,6 +517,14 @@ _start:
     ldr x2,=lease_out
     bl k18_dhcp_client_lease
     cbnz x0,fail_renew_nak
+    ldr x9,=lease_out
+    ldp x10,x11,[x9]
+    ldp x12,x13,[x9,#16]
+    cmp x10,x23
+    ccmp x11,x24,#0,eq
+    ccmp x12,x25,#0,eq
+    ccmp x13,x26,#0,eq
+    b.ne fail_renew_nak
     // A corrupt retry deadline must fail before emitting any payload.
     ldr x9,=state
     ldr x28,[x9,#K18_DHCPC_ST_RETRY_AT]
@@ -602,7 +663,7 @@ _start:
     BOUND_REPLY K18_DHCP_MSG_NAK,1
     mov x0,#249
     bl append_reply_client_id
-    INPUT_DHCP 193003,K18_DHCPC_PACKET,fail_renew_nak
+    INPUT_DHCP 193003,K18_DHCPC_RESTART,fail_nak_restart
     ldr x1,=193003
     bl check_no_lease
 
@@ -628,7 +689,7 @@ _start:
     cmn w2,#1
     b.ne fail_rebind
     BOUND_REPLY K18_DHCP_MSG_NAK,2
-    INPUT_DHCP 316003,K18_DHCPC_PACKET,fail_rebind
+    INPUT_DHCP 316003,K18_DHCPC_RESTART,fail_nak_restart
     ldr x1,=316003
     bl check_no_lease
 
@@ -764,6 +825,13 @@ check_no_lease:
     orr x10,x10,x11
     ldp x11,x12,[x9,#16]
     orr x10,x10,x11
+    orr x10,x10,x12
+    cbnz x10,fail_lease_cutoff
+    ldr x9,=state
+    ldp x10,x11,[x9,#K18_DHCPC_ST_LEASE]
+    ldp x12,x13,[x9,#K18_DHCPC_ST_LEASE+16]
+    orr x10,x10,x11
+    orr x12,x12,x13
     orr x10,x10,x12
     cbnz x10,fail_lease_cutoff
     ldp x29,x30,[sp],#16
@@ -908,6 +976,7 @@ fail_offer: ldr x0,=m_offer; b fail
 fail_offer_state: ldr x0,=m_offer_state; b fail
 fail_offer_packet: ldr x0,=m_offer_packet; b fail
 fail_offer_lease: ldr x0,=m_offer_lease; b fail
+fail_offer_option: ldr x0,=m_offer_option; b fail
 fail_parse_offer: ldr x0,=m_parse_offer; b fail
 fail_request_emit: ldr x0,=m_request_emit; b fail
 fail_request_type: ldr x0,=m_request_type; b fail
@@ -915,6 +984,8 @@ fail_request_fields: ldr x0,=m_request_fields; b fail
 fail_request_len: ldr x0,=m_request_len; b fail
 fail_wrong_server: ldr x0,=m_wrong_server; b fail
 fail_ack: ldr x0,=m_ack; b fail
+fail_ack_option: ldr x0,=m_ack_option; b fail
+fail_first_request: ldr x0,=m_first_request; b fail
 fail_lease: ldr x0,=m_lease; b fail
 fail_lease_pre: ldr x0,=m_lease_pre; b fail
 fail_lease_fields: ldr x0,=m_lease_fields; b fail
@@ -923,6 +994,9 @@ fail_default_t1: ldr x0,=m_default_t1; b fail
 fail_renew_wire: ldr x0,=m_renew_wire; b fail
 fail_renew_ack: ldr x0,=m_renew_ack; b fail
 fail_renew_nak: ldr x0,=m_renew_nak; b fail
+fail_nak_address: ldr x0,=m_nak_address; b fail
+fail_nak_option: ldr x0,=m_nak_option; b fail
+fail_nak_restart: ldr x0,=m_nak_restart; b fail
 fail_renew_retry: ldr x0,=m_renew_retry; b fail
 fail_renew_success: ldr x0,=m_renew_success; b fail
 fail_lease_cutoff: ldr x0,=m_lease_cutoff; b fail
@@ -967,6 +1041,7 @@ m_offer: .asciz "NET_DHCPC_FAIL_OFFER\n"
 m_offer_state: .asciz "NET_DHCPC_FAIL_OFFER_STATE\n"
 m_offer_packet: .asciz "NET_DHCPC_FAIL_OFFER_PACKET\n"
 m_offer_lease: .asciz "NET_DHCPC_FAIL_OFFER_LEASE\n"
+m_offer_option: .asciz "NET_DHCPC_FAIL_OFFER_OPTION\n"
 m_parse_offer: .asciz "NET_DHCPC_FAIL_PARSE_OFFER\n"
 m_request_emit: .asciz "NET_DHCPC_FAIL_REQUEST_EMIT\n"
 m_request_type: .asciz "NET_DHCPC_FAIL_REQUEST_TYPE\n"
@@ -974,6 +1049,8 @@ m_request_fields: .asciz "NET_DHCPC_FAIL_REQUEST_FIELDS\n"
 m_request_len: .asciz "NET_DHCPC_FAIL_REQUEST_LEN\n"
 m_wrong_server: .asciz "NET_DHCPC_FAIL_WRONG_SERVER\n"
 m_ack: .asciz "NET_DHCPC_FAIL_ACK\n"
+m_ack_option: .asciz "NET_DHCPC_FAIL_ACK_OPTION\n"
+m_first_request: .asciz "NET_DHCPC_FAIL_FIRST_REQUEST\n"
 m_lease: .asciz "NET_DHCPC_FAIL_LEASE\n"
 m_lease_pre: .asciz "NET_DHCPC_FAIL_LEASE_PRE\n"
 m_lease_fields: .asciz "NET_DHCPC_FAIL_LEASE_FIELDS\n"
@@ -982,6 +1059,9 @@ m_default_t1: .asciz "NET_DHCPC_FAIL_DEFAULT_T1\n"
 m_renew_wire: .asciz "NET_DHCPC_FAIL_RENEW_WIRE\n"
 m_renew_ack: .asciz "NET_DHCPC_FAIL_RENEW_ACK\n"
 m_renew_nak: .asciz "NET_DHCPC_FAIL_RENEW_NAK\n"
+m_nak_address: .asciz "NET_DHCPC_FAIL_NAK_ADDRESS\n"
+m_nak_option: .asciz "NET_DHCPC_FAIL_NAK_OPTION\n"
+m_nak_restart: .asciz "NET_DHCPC_FAIL_NAK_RESTART\n"
 m_renew_retry: .asciz "NET_DHCPC_FAIL_RENEW_RETRY\n"
 m_renew_success: .asciz "NET_DHCPC_FAIL_RENEW_SUCCESS\n"
 m_lease_cutoff: .asciz "NET_DHCPC_FAIL_LEASE_CUTOFF\n"

@@ -39,8 +39,10 @@
 
 // k18_net_dhcp4_parse(x0=message, x1=actual bytes, x2=host xid,
 //                     x3=expected six-byte MAC, x4=aligned 32-byte output).
-// k18_net_dhcp4_parse_timed takes the same arguments with a 40-byte output;
-// it also checks the echoed Ethernet client ID and the DHCPNAK option set.
+// Both parsers reject client-only options 50, 55, and 57 in server replies.
+// k18_net_dhcp4_parse_timed takes the same arguments with a 40-byte output.
+// It checks DHCPNAK address fields and options. If an Ethernet client ID is
+// echoed, it must match the client MAC. Replies with no client ID are allowed.
 // k18_net_dhcp4_build(x0=buffer, x1=capacity, x2=DISCOVER|REQUEST,
 //                     x3=host xid, x4=MAC, x5=requested IP, x6=server ID).
 // Request-only address arguments may be null for DISCOVER. The builder

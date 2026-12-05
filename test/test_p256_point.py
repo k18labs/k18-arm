@@ -77,6 +77,8 @@ def base_vectors_include():
         rows += [".xword 2"]
         rows += [".byte " + qwords(["0x5a"] * 64)]
         rows += [".balign 8"]
+    rows += [".balign 8", ".byte 0xa5", ".global p256_unaligned_scalar", "p256_unaligned_scalar:"]
+    rows.append(".byte " + qwords([f"0x{x:02x}" for x in (1).to_bytes(32, "big")]))
     rows += [".balign 8", ".global p256_direct_export_vector", "p256_direct_export_vector:"]
     for value in (G[0] * R % P, G[1] * R % P, R % P):
         rows.append(".xword " + qwords(to_limbs(value)))

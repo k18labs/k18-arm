@@ -36,6 +36,26 @@ _start:
     b.ne .Lbase_test_loop
 
 .Lmixed_test_begin:
+    // Scalar is deliberately at an odd address; byte-string inputs have no
+    // alignment requirement. It must produce the generator point.
+    ldr x9, =base_output
+    mov w10, #0x5a
+    mov x11, #0
+.Lunaligned_output_fill:
+    strb w10, [x9, x11]
+    add x11, x11, #1
+    cmp x11, #64
+    b.lo .Lunaligned_output_fill
+    ldr x0, =p256_unaligned_scalar
+    ldr x1, =base_output
+    bl k18_p256_base_mul
+    cbnz x0, .Lfail_unaligned_scalar
+    ldr x0, =base_output
+    ldr x1, =p256_direct_export_vector
+    add x1, x1, #97
+    mov x2, #64
+    bl .Lcompare
+    cbnz x0, .Lfail_unaligned_scalar
     ldr x0, =field_out
     ldr x1, =p256_direct_export_vector
     add x1, x1, #32
@@ -131,6 +151,7 @@ _start:
     ldr x0, =msg_base_output
     b .Lfail
 .Lfail_mixed_status: ldr x0, =msg_mixed_status; b .Lfail
+.Lfail_unaligned_scalar: ldr x0, =msg_unaligned_scalar; b .Lfail
 .Lfail_mixed_export: ldr x0, =msg_mixed_export; b .Lfail
 .Lfail_mixed_output:
     ldr x0, =mixed_point_out
@@ -216,6 +237,7 @@ msg_direct_export: .asciz "P256_POINT_FAIL_DIRECT_EXPORT\n"
 msg_direct_double: .asciz "P256_POINT_FAIL_DIRECT_DOUBLE\n"
 msg_direct_add: .asciz "P256_POINT_FAIL_DIRECT_ADD\n"
 msg_mixed_output: .asciz "P256_POINT_FAIL_MIXED_OUTPUT\n"
+msg_unaligned_scalar: .asciz "P256_POINT_FAIL_UNALIGNED_SCALAR\n"
 msg_actual: .asciz "ACTUAL="
 msg_expected: .asciz "EXPECTED="
 hex_digits: .ascii "0123456789abcdef"

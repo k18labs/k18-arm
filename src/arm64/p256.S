@@ -923,6 +923,33 @@ k18_p256_point_add_mixed:
     ldp x19, x20, [sp], #16
     ret
 
+// Load one big-endian 64-bit scalar limb using byte accesses so the public
+// byte-string API accepts any scalar address alignment.
+.macro P256_LOAD_BE64 reg, tmp, offset
+    ldrb w\reg, [x0, #\offset]
+    lsl x\reg, x\reg, #8
+    ldrb w\tmp, [x0, #(\offset + 1)]
+    orr x\reg, x\reg, x\tmp
+    lsl x\reg, x\reg, #8
+    ldrb w\tmp, [x0, #(\offset + 2)]
+    orr x\reg, x\reg, x\tmp
+    lsl x\reg, x\reg, #8
+    ldrb w\tmp, [x0, #(\offset + 3)]
+    orr x\reg, x\reg, x\tmp
+    lsl x\reg, x\reg, #8
+    ldrb w\tmp, [x0, #(\offset + 4)]
+    orr x\reg, x\reg, x\tmp
+    lsl x\reg, x\reg, #8
+    ldrb w\tmp, [x0, #(\offset + 5)]
+    orr x\reg, x\reg, x\tmp
+    lsl x\reg, x\reg, #8
+    ldrb w\tmp, [x0, #(\offset + 6)]
+    orr x\reg, x\reg, x\tmp
+    lsl x\reg, x\reg, #8
+    ldrb w\tmp, [x0, #(\offset + 7)]
+    orr x\reg, x\reg, x\tmp
+.endm
+
 // k18_p256_base_mul(x0=scalar32 big-endian, x1=point64 big-endian) -> status.
 // Scalar validation is before output writes. The 64 scalar nibbles are consumed
 // at a fixed cadence; every table row reads all 16 entries with masks.
@@ -941,14 +968,10 @@ k18_p256_base_mul:
     b.lo .Lp256_base_argument
 .Lp256_base_disjoint:
     // Decode to four little-endian limbs and reject zero or >= n before writes.
-    ldr x9, [x0, #24]
-    rev x9, x9
-    ldr x10, [x0, #16]
-    rev x10, x10
-    ldr x11, [x0, #8]
-    rev x11, x11
-    ldr x12, [x0]
-    rev x12, x12
+    P256_LOAD_BE64 9, 14, 24
+    P256_LOAD_BE64 10, 14, 16
+    P256_LOAD_BE64 11, 14, 8
+    P256_LOAD_BE64 12, 14, 0
     orr x13, x9, x10
     orr x13, x13, x11
     orr x13, x13, x12

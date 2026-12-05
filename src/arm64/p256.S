@@ -436,6 +436,13 @@ P256_INV k18_p256_fn_inv, .Lp256_n, 0xccd1c8aaee00bc4f, .Lp256_exp_n, .Lp256_inv
     bl .Lp256_mul
 .endm
 
+.macro P256_LOAD_NPRIME reg
+    movz \reg, #0xbc4f
+    movk \reg, #0xee00, lsl #16
+    movk \reg, #0xc8aa, lsl #32
+    movk \reg, #0xccd1, lsl #48
+.endm
+
 .macro P256_COPY32 from, to
     ldp x14, x15, [\from]
     stp x14, x15, [\to]
@@ -1114,6 +1121,499 @@ k18_p256_base_mul:
     ret
 .size k18_p256_base_mul, .-k18_p256_base_mul
 
+// Parse a public 32-byte big-endian string into four little-endian limbs.
+// x0=input bytes (any alignment), x1=aligned 32-byte output.
+.Lp256_load_be32:
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    stp xzr, xzr, [x20]
+    stp xzr, xzr, [x20, #16]
+    mov x21, #0
+.Lp256_load_be_loop:
+    ldrb w9, [x19, x21]
+    mov x10, #31
+    sub x10, x10, x21
+    lsr x11, x10, #3
+    and x10, x10, #7
+    lsl x10, x10, #3
+    lsl x9, x9, x10
+    ldr x12, [x20, x11, lsl #3]
+    orr x12, x12, x9
+    str x12, [x20, x11, lsl #3]
+    add x21, x21, #1
+    cmp x21, #32
+    b.lo .Lp256_load_be_loop
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ret
+
+// x0=aligned canonical little-endian limbs -> x0=1 iff 1 <= value < n.
+.Lp256_scalar_valid_limbs:
+    ldp x9, x10, [x0]
+    ldp x11, x12, [x0, #16]
+    orr x13, x9, x10
+    orr x13, x13, x11
+    orr x13, x13, x12
+    cmp x13, #0
+    cset x14, ne
+    adrp x15, .Lp256_n
+    add x15, x15, :lo12:.Lp256_n
+    ldp x16, x17, [x15]
+    ldp x18, x13, [x15, #16]
+    subs xzr, x9, x16
+    sbcs xzr, x10, x17
+    sbcs xzr, x11, x18
+    sbcs xzr, x12, x13
+    cset x15, lo
+    and x0, x14, x15
+    ret
+
+// x0=unaligned big-endian 32-byte scalar -> x0=1 iff 1 <= value < n.
+.Lp256_scalar_valid_be:
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    str x30, [sp, #-16]!
+    sub sp, sp, #32
+    mov x19, x0
+    mov x20, sp
+    mov x0, x19
+    mov x1, x20
+    bl .Lp256_load_be32
+    mov x0, x20
+    bl .Lp256_scalar_valid_limbs
+    P256_WIPE 32
+    add sp, sp, #32
+    ldr x30, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ret
+
+// x0=out, x1=in canonical < 2^256; subtract n once if needed (R < 2n).
+.Lp256_reduce_n:
+    ldp x9, x10, [x1]
+    ldp x11, x12, [x1, #16]
+    adrp x13, .Lp256_n
+    add x13, x13, :lo12:.Lp256_n
+    ldp x14, x15, [x13]
+    ldp x16, x17, [x13, #16]
+    subs x14, x9, x14
+    sbcs x15, x10, x15
+    sbcs x16, x11, x16
+    sbcs x17, x12, x17
+    cset x18, cs
+    cmp x18, #0
+    csel x9, x14, x9, ne
+    csel x10, x15, x10, ne
+    csel x11, x16, x11, ne
+    csel x12, x17, x12, ne
+    stp x9, x10, [x0]
+    stp x11, x12, [x0, #16]
+    ret
+
+// x0=canonical limbs, x1=unaligned 32-byte output.
+.Lp256_store_be32:
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    mov x21, #0
+.Lp256_store_be_loop:
+    mov x9, #31
+    sub x9, x9, x21
+    lsr x10, x9, #3
+    and x9, x9, #7
+    lsl x9, x9, #3
+    ldr x11, [x19, x10, lsl #3]
+    lsr x11, x11, x9
+    strb w11, [x20, x21]
+    add x21, x21, #1
+    cmp x21, #32
+    b.lo .Lp256_store_be_loop
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ret
+
+// x0=limbs -> x0=1 iff any limb is nonzero.
+.Lp256_limbs_nonzero:
+    ldp x9, x10, [x0]
+    ldp x11, x12, [x0, #16]
+    orr x9, x9, x10
+    orr x9, x9, x11
+    orr x9, x9, x12
+    cmp x9, #0
+    cset x0, ne
+    ret
+
+// Shared fixed-work signer core.
+// x0=hash32, x1=d32, x2=nonce32, x3=signature64,
+// x4=nonce-source-found bit, x5=clear-output-if-no-nonce mode.
+.Lp256_sign_core:
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    stp x27, x28, [sp, #-16]!
+    stp x29, x30, [sp, #-16]!
+    sub sp, sp, #832
+    mov x19, x0
+    mov x20, x1
+    mov x21, sp
+    mov x22, x3
+    mov x23, x4
+    mov x24, x5
+    mov x25, x2               // original nonce byte pointer
+
+    // Parse the original private scalar, nonce, and hash without aligned loads.
+    mov x0, x20
+    add x1, x21, #0
+    bl .Lp256_load_be32
+    mov x0, x20
+    bl .Lp256_scalar_valid_be
+    str x0, [x21, #672]          // private scalar valid
+    mov x0, x25
+    bl .Lp256_scalar_valid_be
+    and x27, x0, x23
+    str x27, [x21, #680]         // nonce valid and source found
+    mov x0, x19
+    add x1, x21, #96
+    bl .Lp256_load_be32
+
+    // Use k if valid; otherwise use dummy 1 so the point walk is always finite.
+    mov x9, #0
+    ldr x10, [x21, #680]
+    neg x10, x10
+    mvn x11, x10
+.Lp256_sign_nonce_copy:
+    ldrb w12, [x25, x9]
+    and w12, w12, w10
+    mov x13, #31
+    sub x13, x13, x9
+    cmp x13, #0
+    cset w14, eq
+    and w14, w14, w11
+    orr w12, w12, w14
+    add x15, x21, #64
+    strb w12, [x15, x9]
+    add x9, x9, #1
+    cmp x9, #32
+    b.lo .Lp256_sign_nonce_copy
+
+    // Decode the dummy-or-valid nonce bytes into little-endian limbs at +32.
+    add x0, x21, #64
+    add x1, x21, #32
+    bl .Lp256_load_be32
+
+    // Encode scalar operands using R^2 mod n. Hash and point x are reduced once.
+    add x0, x21, #128
+    add x1, x21, #96
+    bl .Lp256_reduce_n
+    // Base multiplication always sees a valid nonce (the dummy is 1).
+    add x0, x21, #64
+    add x1, x21, #160
+    bl k18_p256_base_mul
+    cbnz x0, .Lp256_sign_internal_error
+
+    add x0, x21, #160
+    add x1, x21, #224
+    bl .Lp256_load_be32
+    add x0, x21, #256
+    add x1, x21, #224
+    bl .Lp256_reduce_n
+    add x0, x21, #256
+    bl .Lp256_limbs_nonzero
+    str x0, [x21, #688]
+
+    // rM = r*R, dM = d*R, zM = z*R, kM = k*R.
+    add x0, x21, #288
+    add x1, x21, #256
+    bl .Lp256_sign_to_mont_n
+    add x0, x21, #320
+    add x1, x21, #0
+    bl .Lp256_sign_to_mont_n
+    add x0, x21, #352
+    add x1, x21, #128
+    bl .Lp256_sign_to_mont_n
+    // k limbs were parsed from the selected nonce work bytes at +32.
+    add x0, x21, #384
+    add x1, x21, #32
+    bl .Lp256_sign_to_mont_n
+
+    // rd = r*d; t = z+rd; kinv = k^-1; s = kinv*t.
+    add x0, x21, #416
+    add x1, x21, #288
+    add x2, x21, #320
+    bl .Lp256_sign_mul_n
+    add x0, x21, #448
+    add x1, x21, #352
+    add x2, x21, #416
+    bl .Lp256_sign_add_n
+    add x0, x21, #480
+    add x1, x21, #384
+    bl .Lp256_sign_inv_n
+    add x0, x21, #512
+    add x1, x21, #480
+    add x2, x21, #448
+    bl .Lp256_sign_mul_n
+    add x0, x21, #544
+    add x1, x21, #512
+    bl .Lp256_sign_decode_n
+    add x0, x21, #576
+    add x1, x21, #544
+    bl .Lp256_reduce_n
+    add x0, x21, #576
+    bl .Lp256_limbs_nonzero
+    str x0, [x21, #712]
+
+    // Stage big-endian r||s before applying the validity masks.
+    add x0, x21, #256
+    add x1, x21, #608
+    bl .Lp256_store_be32
+    add x0, x21, #576
+    add x1, x21, #640
+    bl .Lp256_store_be32
+
+    // valid = dValid & nonceValid & rNonzero & sNonzero.
+    ldr x9, [x21, #672]
+    ldr x10, [x21, #680]
+    ldr x11, [x21, #688]
+    ldr x12, [x21, #712]
+    and x9, x9, x10
+    and x9, x9, x11
+    and x9, x9, x12
+    str x9, [x21, #720]
+    neg x10, x9                 // signature mask
+    eor x11, x9, #1             // invalid signature
+    eor x12, x23, #1            // no candidate found
+    and x12, x12, x24           // clear output if no candidate
+    eor x12, x12, #1
+    and x11, x11, x12           // preserve old output mask
+    neg x11, x11
+    mov x13, #0
+.Lp256_sign_publish:
+    add x16, x21, #608
+    ldrb w14, [x16, x13]
+    ldrb w15, [x22, x13]
+    and w14, w14, w10
+    and w15, w15, w11
+    orr w14, w14, w15
+    strb w14, [x22, x13]
+    add x13, x13, #1
+    cmp x13, #64
+    b.lo .Lp256_sign_publish
+
+    // Status selection is mask-based; private scalar/nonce validity never branches.
+    mov x0, #K18_P256_ARITHMETIC
+    ldr x9, [x21, #672]
+    ldr x10, [x21, #680]
+    and x9, x9, x10
+    cmp x9, #0
+    mov x11, #K18_P256_RANGE
+    csel x0, x11, x0, eq
+    ldr x9, [x21, #720]
+    cmp x9, #0
+    mov x11, #K18_P256_OK
+    csel x0, x11, x0, ne
+    P256_WIPE 832
+    add sp, sp, #832
+    ldp x29, x30, [sp], #16
+    ldp x27, x28, [sp], #16
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ret
+
+.Lp256_sign_internal_error:
+    mov x0, #K18_P256_ARITHMETIC
+    // Invalid internal point arithmetic discards staged signature bytes.
+    mov x9, #0
+.Lp256_sign_error_wipe:
+    strb wzr, [x22, x9]
+    add x9, x9, #1
+    cmp x9, #64
+    b.lo .Lp256_sign_error_wipe
+    P256_WIPE 832
+    add sp, sp, #832
+    ldp x29, x30, [sp], #16
+    ldp x27, x28, [sp], #16
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ret
+
+.Lp256_sign_to_mont_n:
+    adrp x2, .Lp256_r2_n
+    add x2, x2, :lo12:.Lp256_r2_n
+    adrp x3, .Lp256_n
+    add x3, x3, :lo12:.Lp256_n
+    P256_LOAD_NPRIME x4
+    b .Lp256_mul
+
+.Lp256_sign_mul_n:
+    adrp x3, .Lp256_n
+    add x3, x3, :lo12:.Lp256_n
+    P256_LOAD_NPRIME x4
+    b .Lp256_mul
+
+.Lp256_sign_add_n:
+    adrp x3, .Lp256_n
+    add x3, x3, :lo12:.Lp256_n
+    b .Lp256_add
+
+.Lp256_sign_inv_n:
+    adrp x2, .Lp256_n
+    add x2, x2, :lo12:.Lp256_n
+    P256_LOAD_NPRIME x3
+    adrp x4, .Lp256_exp_n
+    add x4, x4, :lo12:.Lp256_exp_n
+    adrp x5, .Lp256_one_.Lp256_n
+    add x5, x5, :lo12:.Lp256_one_.Lp256_n
+    b .Lp256_inv
+
+.Lp256_sign_decode_n:
+    adrp x2, .Lp256_raw_one
+    add x2, x2, :lo12:.Lp256_raw_one
+    adrp x3, .Lp256_n
+    add x3, x3, :lo12:.Lp256_n
+    P256_LOAD_NPRIME x4
+    b .Lp256_mul
+
+.global k18_p256_sign_hash
+.type k18_p256_sign_hash, %function
+k18_p256_sign_hash:
+    cbz x0, .Lp256_sign_arg
+    cbz x1, .Lp256_sign_arg
+    cbz x2, .Lp256_sign_arg
+    adds x9, x0, #32
+    b.cs .Lp256_sign_arg
+    adds x10, x1, #32
+    b.cs .Lp256_sign_arg
+    adds x11, x2, #64
+    b.cs .Lp256_sign_arg
+    cmp x2, x9
+    b.hs 1f
+    cmp x0, x11
+    b.lo .Lp256_sign_arg
+1:  cmp x2, x10
+    b.hs 2f
+    cmp x1, x11
+    b.lo .Lp256_sign_arg
+2:  stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    stp x27, x30, [sp, #-16]!
+    sub sp, sp, #320
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    mov x22, sp
+    mov x23, #0
+.Lp256_sign_rng_fill:
+    mov x0, x22
+    add x0, x0, x23
+    mov x1, #64
+    bl k18_random_bytes
+    cbnz x0, .Lp256_sign_rng_fail
+    add x23, x23, #64
+    cmp x23, #256
+    b.lo .Lp256_sign_rng_fill
+    add x25, x22, #256           // selected nonce bytes
+    mov x26, #0                  // found a valid candidate
+    mov x23, #0                  // candidate index
+.Lp256_sign_candidate_loop:
+    add x27, x22, x23, lsl #5
+    mov x0, x27
+    bl .Lp256_scalar_valid_be
+    eor x9, x26, #1
+    and x9, x9, x0               // choose first valid candidate only
+    neg x10, x9
+    mvn x11, x10
+    mov x12, #0
+.Lp256_sign_candidate_select:
+    ldrb w13, [x27, x12]
+    ldrb w14, [x25, x12]
+    and w13, w13, w10
+    and w14, w14, w11
+    orr w13, w13, w14
+    strb w13, [x25, x12]
+    add x12, x12, #1
+    cmp x12, #32
+    b.lo .Lp256_sign_candidate_select
+    orr x26, x26, x0
+    add x23, x23, #1
+    cmp x23, #8
+    b.lo .Lp256_sign_candidate_loop
+    mov x0, x19
+    mov x1, x20
+    mov x2, x25
+    mov x3, x21
+    mov x4, x26
+    mov x5, #1                  // zero output if all 8 candidates invalid
+    bl .Lp256_sign_core
+    b .Lp256_sign_rng_done
+.Lp256_sign_rng_fail:
+    mov x9, #0
+.Lp256_sign_rng_wipe_output:
+    strb wzr, [x21, x9]
+    add x9, x9, #1
+    cmp x9, #64
+    b.lo .Lp256_sign_rng_wipe_output
+    mov x0, #K18_P256_RNG
+.Lp256_sign_rng_done:
+    P256_WIPE 320
+    add sp, sp, #320
+    ldp x27, x30, [sp], #16
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ret
+.Lp256_sign_arg:
+    mov x0, #K18_P256_ARGUMENT
+    ret
+.size k18_p256_sign_hash, .-k18_p256_sign_hash
+
+#ifdef K18_P256_TEST
+.global k18_p256_sign_with_nonce
+.type k18_p256_sign_with_nonce, %function
+k18_p256_sign_with_nonce:
+    cbz x0, .Lp256_sign_test_arg
+    cbz x1, .Lp256_sign_test_arg
+    cbz x2, .Lp256_sign_test_arg
+    cbz x3, .Lp256_sign_test_arg
+    adds x9, x0, #32
+    b.cs .Lp256_sign_test_arg
+    adds x10, x1, #32
+    b.cs .Lp256_sign_test_arg
+    adds x11, x2, #32
+    b.cs .Lp256_sign_test_arg
+    adds x12, x3, #64
+    b.cs .Lp256_sign_test_arg
+    cmp x3, x9
+    b.hs 1f
+    cmp x0, x12
+    b.lo .Lp256_sign_test_arg
+1:  cmp x3, x10
+    b.hs 2f
+    cmp x1, x12
+    b.lo .Lp256_sign_test_arg
+2:  cmp x3, x11
+    b.hs 3f
+    cmp x2, x12
+    b.lo .Lp256_sign_test_arg
+3:  mov x4, #1
+    mov x5, #0
+    b .Lp256_sign_core
+.Lp256_sign_test_arg:
+    mov x0, #K18_P256_ARGUMENT
+    ret
+.size k18_p256_sign_with_nonce, .-k18_p256_sign_with_nonce
+#endif
+
 #ifdef K18_P256_TEST
 .section .text.p256,"ax"
 .global k18_p256_test_mixed_add
@@ -1151,5 +1651,8 @@ k18_p256_test_point_export:
     .xword 0x0000000000000000, 0x00000000ffffffff
 .Lp256_raw_one:
     .xword 1, 0, 0, 0
+.Lp256_r2_n:
+    .xword 0x83244c95be79eea2, 0x4699799c49bd6fa6
+    .xword 0x2845b2392b6bec59, 0x66e12d94f3d95620
 
 #include "p256_table.inc"

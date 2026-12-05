@@ -3,8 +3,14 @@
 
 .equ K18_P256_OK,       0
 .equ K18_P256_ARGUMENT, 1
+.equ K18_P256_RANGE,    2
+.equ K18_P256_ARITHMETIC,3
 .equ K18_P256_BYTES,    32
 .equ K18_P256_LIMBS,     4
+.equ K18_P256_POINT_BYTES, 96
+.equ K18_P256_AFFINE_BYTES, 72
+.equ K18_P256_TABLE_ENTRY_BYTES, 72
+.equ K18_P256_TABLE_WINDOWS, 64
 
 // Internal arithmetic ABI: x0=out32, x1=a32, x2=b32 for add/sub/mul;
 // x0=out32, x1=a32 for inv. All buffers are 8-byte aligned. Output must be

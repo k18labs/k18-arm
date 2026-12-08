@@ -1,4 +1,15 @@
 #include "p256_abi.inc"
+#include "rng_abi.inc"
+
+// The field-only model never invokes signing. Provide a fail-closed RNG symbol
+// so the linked production signer has no unresolved external dependency.
+.section .text.p256_field_rng_stub,"ax"
+.global k18_random_bytes
+.type k18_random_bytes, %function
+k18_random_bytes:
+    mov x0, #K18_RNG_UNSUPPORTED
+    ret
+.size k18_random_bytes, .-k18_random_bytes
 
 .section .text.boot,"ax"
 .balign 4

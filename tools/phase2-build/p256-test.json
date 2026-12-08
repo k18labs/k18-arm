@@ -1,0 +1,13 @@
+{
+  "kind": "kernel-only",
+  "efi_sources": [],
+  "kernel_sources": [
+    "src/arm64/p256.S",
+    "test/p256_manifest_stub.S"
+  ],
+  "efi_entry": null,
+  "kernel_entry": "_start",
+  "defines": ["K18_P256_TEST"],
+  "include_paths": ["src/arm64", "test"],
+  "kernel_linker_script": "src/arm64/kernel.ld"
+}

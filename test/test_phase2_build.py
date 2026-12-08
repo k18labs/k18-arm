@@ -16,6 +16,82 @@ BUILDER = ROOT / "tools/build_phase2_variant.py"
 
 
 class Phase2BuildTests(unittest.TestCase):
+    def test_phase2_product_build_links_platform_discovery_assembly(self):
+        manifest_path = ROOT / "tools/phase2-build/arm-product.json"
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["kind"], "efi-kernel")
+        self.assertIn("K18_PHASE2=1", data["defines"])
+        for source in ("src/arm64/fdt_validate.S", "src/arm64/platform_discover.S",
+                       "src/arm64/memory_init.S", "src/arm64/mmu_tables.S",
+                       "src/arm64/mmu_enable.S", "src/arm64/clock.S"):
+            self.assertIn(source, data["kernel_sources"])
+
+        result = self.run_builder(manifest_path, self.outroot / "phase2-product")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = self.outroot / "phase2-product"
+        kernel_rsp = (output / "KERNEL.rsp").read_text(encoding="utf-8")
+        symbols = (output / "kernel.symbols.txt").read_text(encoding="utf-8")
+        self.assertIn("platform_discover.o", kernel_rsp)
+        self.assertIn("fdt_validate.o", kernel_rsp)
+        self.assertIn("k18_platform_discover", symbols)
+        self.assertIn("k18_fdt_validate", symbols)
+        self.assertIn("k18_mmu_build", symbols)
+        self.assertTrue((output / "BOOTAA64.EFI").is_file())
+        self.assertTrue((output / "KERNEL.ELF").is_file())
+        self.assertTrue((output / "BOOTAA64.map").is_file())
+
+    def test_p256_model_manifest_isolated_from_product_and_assembly_only(self):
+        test_path = ROOT / "tools/phase2-build/p256-test.json"
+        test_data = json.loads(test_path.read_text(encoding="utf-8"))
+        self.assertEqual(test_data["kind"], "kernel-only")
+        self.assertEqual(test_data["kernel_sources"], [
+            "src/arm64/p256.S", "test/p256_manifest_stub.S",
+        ])
+        self.assertEqual(test_data["defines"], ["K18_P256_TEST"])
+        self.assertEqual(test_data["kernel_entry"], "_start")
+        self.assertEqual(test_data["kernel_linker_script"], "src/arm64/kernel.ld")
+        self.assertTrue(all(source.endswith(".S") for source in test_data["kernel_sources"]))
+
+        product_path = ROOT / "tools/phase2-build/arm-product.json"
+        product_data = json.loads(product_path.read_text(encoding="utf-8"))
+        product_sources = product_data["efi_sources"] + product_data["kernel_sources"]
+        forbidden = ("p256", "ecdsa", "test/")
+        self.assertFalse(any(any(token in source.lower() for token in forbidden)
+                             for source in product_sources))
+        self.assertNotIn("K18_P256_TEST", product_data["defines"])
+
+    def test_p256_test_hook_is_only_enabled_by_p256_test_manifest(self):
+        test_path = ROOT / "tools/phase2-build/p256-test.json"
+        test_data = json.loads(test_path.read_text(encoding="utf-8"))
+        self.assertIn("K18_P256_TEST", test_data["defines"])
+        product_data = json.loads(
+            (ROOT / "tools/phase2-build/arm-product.json").read_text(encoding="utf-8"))
+        self.assertNotIn("K18_P256_TEST", product_data["defines"])
+        for manifest_path in (ROOT / "tools/phase2-build").glob("*.json"):
+            if manifest_path == test_path:
+                continue
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertNotIn("K18_P256_TEST", manifest.get("defines", []), str(manifest_path))
+
+    def test_p256_manifest_build_has_no_product_or_test_hook_contamination(self):
+        manifest_path = ROOT / "tools/phase2-build/p256-test.json"
+        result = self.run_builder(manifest_path, self.outroot / "p256-test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = self.outroot / "p256-test"
+        response = (output / "KERNEL.rsp").read_text(encoding="utf-8")
+        symbols = (output / "kernel.symbols.txt").read_text(encoding="utf-8")
+        self.assertIn("p256.o", response)
+        self.assertIn("p256_manifest_stub.o", response)
+        self.assertIn("k18_p256_sign_with_nonce", symbols)
+        self.assertTrue((output / "KERNEL.ELF").is_file())
+
+
+    def test_el2_wrappers_resolve_qemu_before_changing_directory(self):
+        source = (ROOT / "tools/build_phase1.sh").read_text()
+        self.assertIn("shutil.which(candidate) or candidate", source)
+        self.assertIn("os.path.realpath", source)
+        self.assertIn("os.execv(executable", source)
+
     @classmethod
     def setUpClass(cls):
         required = ("clang", "lld-link", "ld.lld", "llvm-readobj")
@@ -57,10 +133,29 @@ class Phase2BuildTests(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
         return path
 
-    def run_builder(self, manifest, out=None):
+    def run_builder(self, manifest, out=None, env=None):
+        process_env = dict(os.environ)
+        if env:
+            process_env.update(env)
         return subprocess.run([sys.executable, str(BUILDER), "--manifest", str(manifest),
                                "--out", str(out or self.outroot)], capture_output=True,
-                              text=True, timeout=60, cwd=ROOT)
+                              text=True, timeout=60, cwd=ROOT, env=process_env)
+
+    def test_live_profile_override_is_explicit_and_limited_to_supported_statuses(self):
+        profile_manifest = self.manifest(
+            "live-profile", defines=["K18_MMU_EXPECT_LIVE_STATUS=3"])
+        result = self.run_builder(profile_manifest, env={"LIVE_PROFILE_STATUS": "0"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = self.outroot
+        compile_log = (output / "compile-kernel-kernel.log").read_text(encoding="utf-8")
+        effective = (output / "effective-defines.txt").read_text(encoding="utf-8")
+        self.assertIn("-DK18_MMU_EXPECT_LIVE_STATUS=0", compile_log)
+        self.assertIn("K18_MMU_EXPECT_LIVE_STATUS=0", effective)
+        result = self.run_builder(profile_manifest,
+                                  out=self.outroot / "invalid-profile",
+                                  env={"LIVE_PROFILE_STATUS": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("LIVE_PROFILE_STATUS must be 0 or 3", result.stderr)
 
     def test_supports_all_three_manifest_kinds(self):
         cases = (

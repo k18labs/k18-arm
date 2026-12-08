@@ -8,6 +8,9 @@ QEMU ?= qemu-system-aarch64
 FIRMWARE_CODE ?= /usr/share/AAVMF/AAVMF_CODE.fd
 FIRMWARE_VARS ?= /usr/share/AAVMF/AAVMF_VARS.fd
 BUILD ?= build
+LIVE_PROFILE_STATUS ?= 3
+STRICT_QEMU ?= tools/qemu-profile/qemu-virt-no-acpi
+STRICT_FIRMWARE_CODE ?= build/qemu-strict-firmware/STRICT_ARMVIRT_CODE.fd
 
 PHASE1_BUILD := $(BUILD)/phase1
 PRODUCT_DIR := $(PHASE1_BUILD)/product
@@ -18,6 +21,7 @@ ELF_TEST_EFI := $(PHASE1_BUILD)/elf_validate/BOOTAA64.EFI
 FAULT_EFI := $(PHASE1_BUILD)/fault/BOOTAA64.EFI
 FAULT_KERNEL := $(PHASE1_BUILD)/fault/KERNEL.ELF
 PHASE2_BUILD := build/phase2
+PHASE2_PRODUCT_DIR := $(PHASE2_BUILD)/product-image
 PHASE2_MANIFESTS := mmio-probe fdt-test platform-test memory-test mmu-tables-test mmu-test clock-test
 
 .DEFAULT_GOAL := all
@@ -30,7 +34,8 @@ PHASE2_MANIFESTS := mmio-probe fdt-test platform-test memory-test mmu-tables-tes
 	phase2-memory-check phase2-mmu-tables-check phase2-mmu-check phase2-clock-check \
 	phase2-build-mmio-probe phase2-build-fdt-test phase2-build-platform-test \
 	phase2-build-memory-test phase2-build-mmu-tables-test phase2-build-mmu-test \
-	phase2-build-clock-test \
+	phase2-build-clock-test phase2-build-arm-product phase2-product-check \
+	phase2-build-p256-test p256-test \
 	clean
 
 all: product
@@ -83,7 +88,7 @@ qemu-handoff-reject-check: test-artifacts
 		--efi "$(PHASE1_BUILD)/invalid-elf/BOOTAA64.EFI" \
 		--kernel "$(PHASE1_BUILD)/invalid-elf/KERNEL.ELF" --qemu "$(QEMU)" \
 		--firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
-	@set -e; for n in 2 3 4 5 6 8 9 10 11 12 13 19; do \
+	@set -e; for n in 2 3 4 5 6 7 8 9 10 11 12 13 20; do \
 		$(PYTHON) tools/qemu_handoff_reject.py --case invalid-fdt \
 			--efi "$(PHASE1_BUILD)/fdt-$$n/BOOTAA64.EFI" --kernel "$(KERNEL_ELF)" \
 			--qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" \
@@ -95,7 +100,7 @@ qemu-handoff-reject-check: test-artifacts
 			--qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" \
 			--firmware-vars "$(FIRMWARE_VARS)"; \
 	done
-	@set -e; for n in 1 7 14 17 18; do \
+	@set -e; for n in 1 14 17 18 19 21; do \
 		$(PYTHON) tools/qemu_asm_smoke.py --efi "$(PHASE1_BUILD)/fdt-$$n/BOOTAA64.EFI" \
 			--kernel "$(KERNEL_ELF)" --qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" \
 			--firmware-vars "$(FIRMWARE_VARS)"; \
@@ -127,9 +132,33 @@ check: check-assembly-only kernel-elf-check host-check sha256-check elf-validato
 	qemu-check qemu-kernel-tamper-check qemu-handoff-reject-check qemu-stale-map-check \
 	qemu-fault-check qemu-el2-check qemu-vhe-check
 
-# The shipped product remains the deterministic Phase 1 EFI/kernel pair until
-# Phase 2 live platform activation passes its separate acceptance gate.
-phase2-product: product check-assembly-only kernel-elf-check
+# Build a separate Phase 2 product pair. The ordinary `product` target and its
+# Phase 1 artifact paths remain unchanged until the strict and stock QEMU gates
+# have both passed.
+phase2-build-arm-product:
+	$(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/arm-product.json --out $(PHASE2_PRODUCT_DIR)
+
+phase2-product: phase2-build-arm-product
+	$(PYTHON) tools/check_kernel_elf.py "$(PHASE2_PRODUCT_DIR)/KERNEL.ELF"
+	$(LLVM_READELF) -h -l -r "$(PHASE2_PRODUCT_DIR)/KERNEL.ELF"
+	@if $(LLVM_READELF) --symbols "$(PHASE2_PRODUCT_DIR)/KERNEL.ELF" | grep -Eq 'UND[[:space:]]+[^[:space:]]'; then \
+		echo 'Phase 2 product kernel has undefined symbols' >&2; exit 1; fi
+	@if $(LLVM_READELF) -l "$(PHASE2_PRODUCT_DIR)/KERNEL.ELF" | grep -E 'LOAD.*RWE'; then \
+		echo 'Phase 2 product kernel contains a writable and executable segment' >&2; exit 1; fi
+
+phase2-product-check: phase2-product
+	$(PYTHON) tools/qemu_phase2_product_smoke.py --efi "$(PHASE2_PRODUCT_DIR)/BOOTAA64.EFI" \
+		--kernel "$(PHASE2_PRODUCT_DIR)/KERNEL.ELF" --strict-qemu "$(STRICT_QEMU)" \
+		--strict-firmware-code "$(STRICT_FIRMWARE_CODE)" --stock-qemu "$(QEMU)" \
+		--stock-firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+# The P-256 signer model is built separately with test-only explicit-nonce hooks.
+phase2-build-p256-test:
+	$(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/p256-test.json --out $(PHASE2_BUILD)/p256-test
+
+p256-test: phase2-build-p256-test
+	$(PYTHON) -m unittest discover -s test -p 'test_p256_*.py' -v
+	$(PYTHON) -m unittest discover -s test -p 'test_ecdsa_der.py' -v
 
 phase2-builds: $(addprefix phase2-build-,$(PHASE2_MANIFESTS))
 
@@ -146,13 +175,13 @@ phase2-build-memory-test:
 	$(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/memory-test.json --out $(PHASE2_BUILD)/memory-test
 
 phase2-build-mmu-tables-test:
-	$(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/mmu-tables-test.json --out $(PHASE2_BUILD)/mmu-tables-test
+	LIVE_PROFILE_STATUS="$(LIVE_PROFILE_STATUS)" $(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/mmu-tables-test.json --out $(PHASE2_BUILD)/mmu-tables-test
 
 phase2-build-mmu-test:
-	$(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/mmu-test.json --out $(PHASE2_BUILD)/mmu-test
+	LIVE_PROFILE_STATUS="$(LIVE_PROFILE_STATUS)" $(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/mmu-test.json --out $(PHASE2_BUILD)/mmu-test
 
 phase2-build-clock-test:
-	$(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/clock-test.json --out $(PHASE2_BUILD)/clock-test
+	LIVE_PROFILE_STATUS="$(LIVE_PROFILE_STATUS)" $(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/clock-test.json --out $(PHASE2_BUILD)/clock-test
 
 phase2-mmio-check: phase2-build-mmio-probe
 	@set -e; mkdir -p $(PHASE2_BUILD)/integration; \
@@ -162,7 +191,7 @@ phase2-mmio-check: phase2-build-mmio-probe
 			$(PYTHON) tools/qemu_mmio_map_probe.py --efi $(PHASE2_BUILD)/mmio-probe/BOOTAA64.EFI \
 				--kernel $(PHASE2_BUILD)/mmio-probe/KERNEL.ELF --qemu "$(QEMU)" \
 				--firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" \
-				--source-el "$$source_el" "$$net_flag" \
+				--source-el "$$source_el" "$$net_flag" --expect-live-status $(LIVE_PROFILE_STATUS) \
 				--report $(PHASE2_BUILD)/integration/mmio-el"$$source_el"-"$$transport".md; \
 		done; \
 	done
@@ -171,34 +200,35 @@ phase2-fdt-check: phase2-build-fdt-test
 	$(PYTHON) tools/qemu_fdt_smoke.py --efi $(PHASE2_BUILD)/fdt-test/BOOTAA64.EFI --qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
 
 phase2-platform-check: phase2-build-platform-test
-	$(PYTHON) tools/qemu_platform_smoke.py --efi $(PHASE2_BUILD)/platform-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/platform-test/KERNEL.ELF --qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" --expect-live-status 3
+	$(PYTHON) tools/qemu_platform_smoke.py --efi $(PHASE2_BUILD)/platform-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/platform-test/KERNEL.ELF --qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" --expect-live-status $(LIVE_PROFILE_STATUS)
 
 phase2-memory-check: phase2-build-memory-test
-	$(PYTHON) tools/qemu_memory_smoke.py --efi $(PHASE2_BUILD)/memory-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/memory-test/KERNEL.ELF --qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+	$(PYTHON) tools/qemu_memory_smoke.py --efi $(PHASE2_BUILD)/memory-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/memory-test/KERNEL.ELF --qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" --expect-live-status $(LIVE_PROFILE_STATUS)
 
 phase2-mmu-tables-check: phase2-build-mmu-tables-test
-	$(PYTHON) tools/qemu_mmu_table_audit.py --efi $(PHASE2_BUILD)/mmu-tables-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/mmu-tables-test/KERNEL.ELF --qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+	$(PYTHON) tools/qemu_mmu_table_audit.py --efi $(PHASE2_BUILD)/mmu-tables-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/mmu-tables-test/KERNEL.ELF --qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" --expect-live-status $(LIVE_PROFILE_STATUS)
 
 phase2-mmu-check: phase2-build-mmu-test test-artifacts
 	@set -e; for source_el in 1 2; do \
 		for case_id in 0 1 2 3 4 5 6 7; do \
 			if [ "$$source_el" = 1 ]; then qemu="$(QEMU)"; else qemu="$(PHASE1_BUILD)/qemu-el2"; fi; \
-			$(PYTHON) tools/qemu_mmu_smoke.py --efi $(PHASE2_BUILD)/mmu-test/BOOTAA64.EFI \
+			K18_QEMU="$(QEMU)" $(PYTHON) tools/qemu_mmu_smoke.py --efi $(PHASE2_BUILD)/mmu-test/BOOTAA64.EFI \
 				--kernel $(PHASE2_BUILD)/mmu-test/KERNEL.ELF --qemu "$$qemu" \
 				--firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" \
-				--case "$$case_id" --source-el "$$source_el"; \
+				--case "$$case_id" --source-el "$$source_el" \
+				--expect-live-status "$(LIVE_PROFILE_STATUS)"; \
 		done; \
 	done
 
 phase2-clock-check: phase2-build-clock-test test-artifacts
-	$(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(QEMU)" --profile el1 --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
-	$(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(PHASE1_BUILD)/qemu-el2" --profile el2 --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
-	$(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(PHASE1_BUILD)/qemu-vhe" --profile vhe --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
-	$(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(QEMU)" --profile el1 --case bad-frequency-zero --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
-	$(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(QEMU)" --profile el1 --case bad-frequency-low --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
-	$(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(QEMU)" --profile el1 --case bad-frequency-high --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
-	$(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(PHASE1_BUILD)/qemu-el2" --profile el2 --case trap-counter --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
-	$(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(PHASE1_BUILD)/qemu-vhe" --profile vhe --case trap-counter --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+	$(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(QEMU)" --profile el1 --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" --expect-live-status $(LIVE_PROFILE_STATUS)
+	K18_QEMU="$(QEMU)" $(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(PHASE1_BUILD)/qemu-el2" --profile el2 --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" --expect-live-status $(LIVE_PROFILE_STATUS)
+	K18_QEMU="$(QEMU)" $(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(PHASE1_BUILD)/qemu-vhe" --profile vhe --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" --expect-live-status $(LIVE_PROFILE_STATUS)
+	$(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(QEMU)" --profile el1 --case bad-frequency-zero --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" --expect-live-status $(LIVE_PROFILE_STATUS)
+	$(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(QEMU)" --profile el1 --case bad-frequency-low --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" --expect-live-status $(LIVE_PROFILE_STATUS)
+	$(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(QEMU)" --profile el1 --case bad-frequency-high --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" --expect-live-status $(LIVE_PROFILE_STATUS)
+	K18_QEMU="$(QEMU)" $(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(PHASE1_BUILD)/qemu-el2" --profile el2 --case trap-counter --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" --expect-live-status $(LIVE_PROFILE_STATUS)
+	K18_QEMU="$(QEMU)" $(PYTHON) tools/qemu_clock_smoke.py --efi $(PHASE2_BUILD)/clock-test/BOOTAA64.EFI --kernel $(PHASE2_BUILD)/clock-test/KERNEL.ELF --qemu "$(PHASE1_BUILD)/qemu-vhe" --profile vhe --case trap-counter --firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)" --expect-live-status $(LIVE_PROFILE_STATUS)
 
 phase2-qemu-check: phase2-mmio-check phase2-fdt-check phase2-platform-check \
 	phase2-memory-check phase2-mmu-tables-check phase2-mmu-check phase2-clock-check

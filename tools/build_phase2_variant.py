@@ -17,6 +17,7 @@ KINDS = {"efi-only", "kernel-only", "efi-kernel"}
 ENTRY = re.compile(r"^[A-Za-z_.$][A-Za-z0-9_.$]*$")
 DEFINE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z0-9_./:+-]*)?$")
 OBJECT_STEM = re.compile(r"^[A-Za-z0-9_.-]+$")
+PRODUCT_FORBIDDEN_SOURCE_NAMES = frozenset({"p256.S", "ecdsa_der.S"})
 
 
 class BuildError(ValueError):
@@ -103,6 +104,28 @@ def parse_manifest(manifest_path):
     return normalized, manifest_path
 
 
+def enforce_product_policy(spec, manifest_path):
+    """Reject model, test-only, and not-yet-integrated crypto inputs."""
+    try:
+        supplied = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise BuildError(f"cannot read manifest for product policy: {error}") from error
+
+    for key in ("efi_sources", "kernel_sources"):
+        for original, resolved in zip(supplied[key], spec[key]):
+            original_parts = {part.casefold() for part in Path(original).parts}
+            resolved_parts = {part.casefold() for part in resolved.parts}
+            if "test" in original_parts or "test" in resolved_parts:
+                raise BuildError(f"product policy rejects test source: {original}")
+            if resolved.name.casefold() in {name.casefold() for name in PRODUCT_FORBIDDEN_SOURCE_NAMES}:
+                raise BuildError(f"product policy rejects unintegrated crypto source: {original}")
+
+    test_defines = [item for item in spec["defines"]
+                    if item.split("=", 1)[0].upper().endswith("_TEST")]
+    if test_defines:
+        raise BuildError("product policy rejects test-only defines: " + ", ".join(test_defines))
+
+
 def output_path(value):
     out = Path(value)
     if not out.is_absolute():
@@ -143,8 +166,19 @@ def write_response(path, objects):
     path.write_text("".join(f'"{obj.name}"\n' for obj in objects), encoding="utf-8", newline="\n")
 
 
-def build(manifest_arg, out_arg):
+def build(manifest_arg, out_arg, *, product_policy=False):
     spec, manifest_path = parse_manifest(manifest_arg)
+    if product_policy:
+        enforce_product_policy(spec, manifest_path)
+    live_profile_status = os.environ.get("LIVE_PROFILE_STATUS")
+    if live_profile_status is not None:
+        if live_profile_status not in ("0", "3"):
+            raise BuildError("LIVE_PROFILE_STATUS must be 0 or 3")
+        spec["defines"] = [
+            ("K18_MMU_EXPECT_LIVE_STATUS=" + live_profile_status
+             if define.startswith("K18_MMU_EXPECT_LIVE_STATUS=") else define)
+            for define in spec["defines"]
+        ]
     out = output_path(out_arg)
     runner = Runner(out)
     clang = os.environ.get("CLANG", "clang")
@@ -164,6 +198,8 @@ def build(manifest_arg, out_arg):
         tool_versions.append(name + ": " + version.splitlines()[0])
     (out / "tool-versions.txt").write_text("\n".join(tool_versions) + "\n", encoding="utf-8")
     (out / "manifest.json").write_text(manifest_path.read_text(encoding="utf-8"), encoding="utf-8")
+    (out / "effective-defines.txt").write_text(
+        "".join(define + "\n" for define in spec["defines"]), encoding="utf-8")
     common_flags = ["-fintegrated-as", *[f"-D{item}" for item in spec["defines"]]]
     include_flags = [f"-I{path}" for path in spec["include_paths"]]
 
@@ -236,9 +272,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--product-policy", action="store_true",
+                        help="reject test-only and not-yet-integrated product inputs")
     args = parser.parse_args()
     try:
-        out = build(args.manifest, args.out)
+        out = build(args.manifest, args.out, product_policy=args.product_policy)
     except (BuildError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f"build_phase2_variant: {error}\n")
     print(f"built {out}")

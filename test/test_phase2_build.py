@@ -85,6 +85,39 @@ class Phase2BuildTests(unittest.TestCase):
         self.assertIn("k18_p256_sign_with_nonce", symbols)
         self.assertTrue((output / "KERNEL.ELF").is_file())
 
+    def test_product_policy_rejects_test_paths_aliases_test_defines_and_p256_sources(self):
+        product = json.loads(
+            (ROOT / "tools/phase2-build/arm-product.json").read_text(encoding="utf-8"))
+        mutations = [
+            ("test-source", {"kernel_sources": ["test/p256_manifest_stub.S"]},
+             "product policy rejects test source"),
+            ("p256-source", {"kernel_sources": ["src/arm64/p256.S"]},
+             "product policy rejects unintegrated crypto source"),
+            ("test-define", {"defines": ["K18_PHASE2=1", "K18_P256_TEST"]},
+             "product policy rejects test-only defines"),
+        ]
+
+        alias = self.fixture / "source-alias.S"
+        try:
+            alias.symlink_to(ROOT / "test/p256_manifest_stub.S")
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"symlinks unavailable for product path alias test: {error}")
+        mutations.append(("test-source-alias", {
+            "kernel_sources": [alias.relative_to(ROOT).as_posix()],
+        }, "product policy rejects test source"))
+
+        for index, (name, updates, expected) in enumerate(mutations):
+            with self.subTest(name=name):
+                data = dict(product)
+                data.update(updates)
+                manifest_path = self.fixture / (name + ".json")
+                manifest_path.write_text(json.dumps(data), encoding="utf-8")
+                output = self.outroot / ("policy-" + str(index))
+                result = self.run_builder(manifest_path, output, product_policy=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertFalse(output.exists(), "policy must reject before creating build output")
+
 
     def test_el2_wrappers_resolve_qemu_before_changing_directory(self):
         source = (ROOT / "tools/build_phase1.sh").read_text()
@@ -133,12 +166,15 @@ class Phase2BuildTests(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
         return path
 
-    def run_builder(self, manifest, out=None, env=None):
+    def run_builder(self, manifest, out=None, env=None, product_policy=False):
         process_env = dict(os.environ)
         if env:
             process_env.update(env)
-        return subprocess.run([sys.executable, str(BUILDER), "--manifest", str(manifest),
-                               "--out", str(out or self.outroot)], capture_output=True,
+        command = [sys.executable, str(BUILDER)]
+        if product_policy:
+            command.append("--product-policy")
+        command.extend(("--manifest", str(manifest), "--out", str(out or self.outroot)))
+        return subprocess.run(command, capture_output=True,
                               text=True, timeout=60, cwd=ROOT, env=process_env)
 
     def test_live_profile_override_is_explicit_and_limited_to_supported_statuses(self):

@@ -136,7 +136,7 @@ check: check-assembly-only kernel-elf-check host-check sha256-check elf-validato
 # Phase 1 artifact paths remain unchanged until the strict and stock QEMU gates
 # have both passed.
 phase2-build-arm-product:
-	$(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/arm-product.json --out $(PHASE2_PRODUCT_DIR)
+	$(PYTHON) tools/build_phase2_variant.py --product-policy --manifest tools/phase2-build/arm-product.json --out $(PHASE2_PRODUCT_DIR)
 
 phase2-product: phase2-build-arm-product
 	$(PYTHON) tools/check_kernel_elf.py "$(PHASE2_PRODUCT_DIR)/KERNEL.ELF"

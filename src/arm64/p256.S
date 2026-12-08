@@ -1071,15 +1071,24 @@ k18_p256_base_mul:
     add x23, x23, #1
     cmp x23, #64
     b.lo .Lp256_base_window
+    // Keep a safe zeroed export staging area even if export reports an error.
+    stp xzr, xzr, [x21, #288]
+    stp xzr, xzr, [x21, #304]
+    stp xzr, xzr, [x21, #320]
+    stp xzr, xzr, [x21, #336]
+    strb wzr, [x21, #352]
     mov x0, x24
     add x1, x21, #288
     bl .Lp256_export_point
-    cbnz x0, .Lp256_base_internal_error
-    ldrb w9, [x21, #288]
-    eor w9, w9, #1
+    cmp x0, #K18_P256_OK
+    cset x9, eq                 // export status depends on the computed point
+    ldrb w10, [x21, #288]
+    eor x10, x10, #1            // finite point flag
+    and x9, x9, x10
     ldr x10, [x21, #440]
-    and x26, x9, x10           // valid iff scalar is in range and result is finite
-    cmp x26, #0
+    and x9, x9, x10
+    str x9, [x21, #448]         // base_ok = scalar valid, finite point, export OK
+    cmp x9, #0
     csetm x12, ne
     mvn x14, x12
     // Preserve the caller's bytes on an invalid scalar using a data mask.
@@ -1100,12 +1109,11 @@ k18_p256_base_mul:
     cmp x13, #0
     mov x14, #K18_P256_RANGE
     csel x0, x14, x0, eq
-    cmp x26, #0
+    ldr x13, [x21, #448]
+    cmp x13, #0
     mov x14, #K18_P256_OK
     csel x0, x14, x0, ne
     b .Lp256_base_done
-.Lp256_base_internal_error:
-    mov x0, #K18_P256_ARITHMETIC
 .Lp256_base_done:
     P256_WIPE 512
     add sp, sp, #512
@@ -1312,8 +1320,14 @@ k18_p256_base_mul:
     // Base multiplication always sees a valid nonce (the dummy is 1).
     add x0, x21, #64
     add x1, x21, #160
+    stp xzr, xzr, [x21, #160]   // zero fallback if base multiplication fails
+    stp xzr, xzr, [x21, #176]
+    stp xzr, xzr, [x21, #192]
+    stp xzr, xzr, [x21, #208]
     bl k18_p256_base_mul
-    cbnz x0, .Lp256_sign_internal_error
+    cmp x0, #K18_P256_OK
+    cset x9, eq
+    str x9, [x21, #728]         // base_ok; do not branch on point status
 
     add x0, x21, #160
     add x1, x21, #224
@@ -1374,14 +1388,16 @@ k18_p256_base_mul:
     add x1, x21, #640
     bl .Lp256_store_be32
 
-    // valid = dValid & nonceValid & rNonzero & sNonzero.
+    // valid = dValid & nonceValid & base_ok & rNonzero & sNonzero.
     ldr x9, [x21, #672]
     ldr x10, [x21, #680]
     ldr x11, [x21, #688]
     ldr x12, [x21, #712]
+    ldr x13, [x21, #728]
     and x9, x9, x10
     and x9, x9, x11
     and x9, x9, x12
+    and x9, x9, x13
     str x9, [x21, #720]
     neg x10, x9                 // signature mask
     eor x11, x9, #1             // invalid signature
@@ -1415,25 +1431,6 @@ k18_p256_base_mul:
     cmp x9, #0
     mov x11, #K18_P256_OK
     csel x0, x11, x0, ne
-    P256_WIPE 832
-    add sp, sp, #832
-    ldp x29, x30, [sp], #16
-    ldp x27, x28, [sp], #16
-    ldp x25, x26, [sp], #16
-    ldp x23, x24, [sp], #16
-    ldp x21, x22, [sp], #16
-    ldp x19, x20, [sp], #16
-    ret
-
-.Lp256_sign_internal_error:
-    mov x0, #K18_P256_ARITHMETIC
-    // Invalid internal point arithmetic discards staged signature bytes.
-    mov x9, #0
-.Lp256_sign_error_wipe:
-    strb wzr, [x22, x9]
-    add x9, x9, #1
-    cmp x9, #64
-    b.lo .Lp256_sign_error_wipe
     P256_WIPE 832
     add sp, sp, #832
     ldp x29, x30, [sp], #16

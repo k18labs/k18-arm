@@ -227,6 +227,14 @@ _start:
     b .Lwrite0
 
 
+// Point-only model links p256.S but never invokes the RNG-backed signer.
+.global k18_random_bytes
+.type k18_random_bytes, %function
+k18_random_bytes:
+    mov x0, #1
+    ret
+.size k18_random_bytes, .-k18_random_bytes
+
 .section .rodata.p256_test_msg,"a"
 pass_message: .asciz "P256_POINT_MODEL_PASS\n"
 msg_base_status: .asciz "P256_POINT_FAIL_BASE_STATUS\n"

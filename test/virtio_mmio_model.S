@@ -84,18 +84,11 @@ _start:
     ldr     x0, =msg_fail_timeout
     b       test_fail
 6:
-    mov     w0, #K18_DMA_OWNER_DEVICE_WRITE
     bl      test_queue_activation_success
     cbz     x0, 11f
     ldr     x0, =msg_fail_queue_activate
     b       test_fail
 11:
-    mov     w0, #K18_DMA_OWNER_DEVICE_WRITE_SHARED_READ
-    bl      test_queue_activation_success
-    cbz     x0, 16f
-    ldr     x0, =msg_fail_queue_activate_shared
-    b       test_fail
-16:
     bl      test_queue_notify
     cbz     x0, 13f
     ldr     x0, =msg_fail_notify
@@ -689,23 +682,16 @@ test_features_status_refusal:
     ldp     x29, x30, [sp], #16
     ret
 
-// w0 is the owner for both used rings. Descriptor and available rings stay
-// device-read-owned as set by queue_test_prepare.
 test_queue_activation_success:
     stp     x29, x30, [sp, #-32]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
-    mov     w19, w0
     bl      queue_test_prepare
     cbnz    x0, .Lqsuccess_prepare_fail
     adrp    x0, transport_state
     add     x0, x0, :lo12:transport_state
     adrp    x1, queue_cfg
     add     x1, x1, :lo12:queue_cfg
-    ldr     x9, [x1, #K18_VMIO_QCFG_USED_REC]
-    str     w19, [x9, #K18_DMA_REC_OWNER]
-    ldr     x9, [x1, #(K18_VMIO_QCFG_BYTES + K18_VMIO_QCFG_USED_REC)]
-    str     w19, [x9, #K18_DMA_REC_OWNER]
     mov     x2, #2
     bl      k18_virtio_queue_activate
     cbz     x0, .Lqsuccess_check
@@ -1109,9 +1095,10 @@ test_init_authorization_required:
 // Cases: 1 bad index, 2 max too small, 3 bad alignment, 4 cross-queue
 // overlap, 5 forged record pointer, 6 PA overflow, 7 ready readback failure,
 // 8 ready write failure, 9 early DRIVER_OK state, 10 DRIVER_OK write failure,
-// 11 initially ready queue, 12 wrong DMA owner, 13 non-coherent DMA,
-// 14 shared descriptor ring, 15 shared available ring, 16 non-coherent
-// DMA with a shared used ring.
+// 11 initially ready queue, 12 CPU-owned used ring, 13 noncoherent DMA,
+// 14 device-writer descriptor, 15 device-writer available ring,
+// 16 CPU-writer used ring, 17 exclusive descriptor, 18 exclusive
+// available ring, 19 exclusive used ring.
 test_queue_activation_rejects_bad_inputs:
     stp     x29, x30, [sp, #-32]!
     mov     x29, sp
@@ -1122,7 +1109,7 @@ test_queue_activation_rejects_bad_inputs:
     bl      run_queue_reject_case
     cbnz    x0, .Lqreject_fail
     add     x19, x19, #1
-    cmp     x19, #17
+    cmp     x19, #20
     b.lo    .Lqreject_loop
     mov     x0, xzr
     b       .Lqreject_done
@@ -1227,18 +1214,25 @@ run_queue_reject_case:
     b       9f
 13: cmp     x19, #13
     b.eq    .Lqcase_noncoherent
+    // Cases 14..19 mutate desc/avail/used in that order, first with
+    // the inverse sharing direction and then with exclusive ownership.
+    sub     w14, w19, #14
+    cmp     w14, #3
+    b.hs    .Lqcase_exclusive
     mov     w13, #K18_DMA_OWNER_DEVICE_WRITE_SHARED_READ
-    cmp     x19, #16
-    b.eq    .Lqcase_noncoherent_shared
-    add     x14, x12, #K18_DMA_RECORD_BYTES
-    cmp     x19, #14
-    csel    x14, x12, x14, eq
+    mov     w15, #K18_DMA_OWNER_DEVICE_READ_SHARED_WRITE
+    b       .Lqcase_role
+.Lqcase_exclusive:
+    sub     w14, w14, #3
+    mov     w13, #K18_DMA_OWNER_DEVICE_READ
+    mov     w15, #K18_DMA_OWNER_DEVICE_WRITE
+.Lqcase_role:
+    cmp     w14, #2
+    csel    w13, w15, w13, eq
+    add     x14, x12, x14, lsl #6
     str     w13, [x14, #K18_DMA_REC_OWNER]
     mov     w20, #K18_VMIO_ERR_OWNER
     b       9f
-.Lqcase_noncoherent_shared:
-    add     x14, x12, #(2 * K18_DMA_RECORD_BYTES)
-    str     w13, [x14, #K18_DMA_REC_OWNER]
 .Lqcase_noncoherent:
     mov     w13, #K18_DMA_NONCOHERENT
     str     w13, [x11, #K18_DMA_STATE_COHERENCY]
@@ -1313,12 +1307,12 @@ queue_test_prepare:
     mov     w14, #1
     str     w14, [x13, #K18_DMA_REC_PAGES]
     str     w14, [x13, #K18_DMA_REC_ALIGN_PAGES]
-    mov     w14, #K18_DMA_OWNER_DEVICE_READ
+    mov     w14, #K18_DMA_OWNER_DEVICE_READ_SHARED_WRITE
     mov     w15, #3
     udiv    w16, w12, w15
     msub    w16, w16, w15, w12
     cmp     w16, #2
-    mov     w15, #K18_DMA_OWNER_DEVICE_WRITE
+    mov     w15, #K18_DMA_OWNER_DEVICE_WRITE_SHARED_READ
     csel    w14, w15, w14, eq
     str     w14, [x13, #K18_DMA_REC_OWNER]
     mov     w14, #64
@@ -1580,7 +1574,6 @@ msg_fail_unexpected_status: .asciz "VNET_FAIL_UNEXPECTED_STATUS\n"
 msg_fail_timeout: .asciz "VNET_FAIL_TIMEOUT\n"
 msg_fail_argument: .asciz "VNET_FAIL_ARGUMENT\n"
 msg_fail_queue_activate: .asciz "VNET_FAIL_QUEUE_ACTIVATE\n"
-msg_fail_queue_activate_shared: .asciz "VNET_FAIL_QUEUE_ACTIVATE_SHARED\n"
 msg_fail_queue_reject: .asciz "VNET_FAIL_QUEUE_REJECT\n"
 msg_fail_notify: .asciz "VNET_FAIL_NOTIFY\n"
 msg_fail_auth_gate: .asciz "VNET_FAIL_AUTH_GATE\n"

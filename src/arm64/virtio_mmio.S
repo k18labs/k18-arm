@@ -485,10 +485,10 @@ k18_virtio_queue_activate:
     add     x9, x25, #K18_VMIO_QCFG_DESC_REC
     ldr     x0, [x9, x27, lsl #3]
     cbz     x0, .Lqact_owner
-    mov     w1, #K18_DMA_OWNER_DEVICE_READ
+    mov     w1, #K18_DMA_OWNER_DEVICE_READ_SHARED_WRITE
     cmp     x27, #2
     b.ne    .Lqact_owner_ready
-    mov     w1, #K18_DMA_OWNER_DEVICE_WRITE
+    mov     w1, #K18_DMA_OWNER_DEVICE_WRITE_SHARED_READ
 .Lqact_owner_ready:
     bl      .Lqact_validate_record
     cbnz    x0, .Lqact_owner
@@ -713,9 +713,8 @@ k18_virtio_queue_activate:
     mov     x0, #K18_VMIO_ERR_ARGUMENT
     ret
 
-// x0=record pointer, x1=required device owner. The used-ring role also
-// accepts device-write/CPU-read sharing on the validated coherent registry.
-// Returns x1=PA and x2=bytes after exact slot and geometry checks.
+// x0=record pointer, x1=required coherent sharing direction.
+// Validates the exact registry slot and geometry, returns x1=PA, x2=bytes.
 .Lqact_validate_record:
     cbz     x0, .Lqrecord_bad
     mov     x9, x0
@@ -762,12 +761,7 @@ k18_virtio_queue_activate:
     b.ne    .Lqrecord_bad
     ldr     w12, [x9, #K18_DMA_REC_OWNER]
     cmp     w12, w10
-    b.eq    .Lqrecord_owner_ok
-    cmp     w10, #K18_DMA_OWNER_DEVICE_WRITE
     b.ne    .Lqrecord_bad
-    cmp     w12, #K18_DMA_OWNER_DEVICE_WRITE_SHARED_READ
-    b.ne    .Lqrecord_bad
-.Lqrecord_owner_ok:
     ldr     w12, [x9, #K18_DMA_REC_PAGES]
     cbz     w12, .Lqrecord_bad
     cmp     w12, #K18_DMA_MAX_PAGES

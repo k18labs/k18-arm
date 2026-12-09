@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Build a manifest-selected AArch64 EFI image, kernel image, or pair."""
 
 import argparse
@@ -18,6 +19,7 @@ ENTRY = re.compile(r"^[A-Za-z_.$][A-Za-z0-9_.$]*$")
 DEFINE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z0-9_./:+-]*)?$")
 OBJECT_STEM = re.compile(r"^[A-Za-z0-9_.-]+$")
 PRODUCT_FORBIDDEN_SOURCE_NAMES = frozenset({"p256.S", "ecdsa_der.S"})
+HTTPS_PRODUCT_MANIFEST = ROOT / "build" / "phase2" / "https-local" / "https-product.json"
 
 
 class BuildError(ValueError):
@@ -104,12 +106,30 @@ def parse_manifest(manifest_path):
     return normalized, manifest_path
 
 
-def enforce_product_policy(spec, manifest_path):
+def enforce_product_policy(spec, manifest_path, *, https_ipv6: bool | None = None):
     """Reject model, test-only, and not-yet-integrated crypto inputs."""
     try:
         supplied = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise BuildError(f"cannot read manifest for product policy: {error}") from error
+
+    https_product = manifest_path.resolve() == HTTPS_PRODUCT_MANIFEST.resolve()
+    if https_ipv6 is not None and not https_product:
+        raise BuildError("address family selection applies only to the canonical HTTPS product")
+    if not https_product and any(item.split("=", 1)[0] == "K18_IPV6_SERVICE"
+                                 for item in spec["defines"]):
+        raise BuildError("IPv6 service requires the canonical HTTPS product")
+    if https_product:
+        if __package__:
+            from . import arm_https_manifest
+        else:
+            import arm_https_manifest
+        try:
+            expected = arm_https_manifest.manifest_spec(ipv6=https_ipv6 is not False)
+        except (OSError, ValueError) as error:
+            raise BuildError(f"canonical HTTPS product source set is unavailable: {error}") from error
+        if supplied != expected:
+            raise BuildError("HTTPS product manifest differs from the fixed local product source set")
 
     for key in ("efi_sources", "kernel_sources"):
         for original, resolved in zip(supplied[key], spec[key]):
@@ -117,7 +137,8 @@ def enforce_product_policy(spec, manifest_path):
             resolved_parts = {part.casefold() for part in resolved.parts}
             if "test" in original_parts or "test" in resolved_parts:
                 raise BuildError(f"product policy rejects test source: {original}")
-            if resolved.name.casefold() in {name.casefold() for name in PRODUCT_FORBIDDEN_SOURCE_NAMES}:
+            if (not https_product and
+                    resolved.name.casefold() in {name.casefold() for name in PRODUCT_FORBIDDEN_SOURCE_NAMES}):
                 raise BuildError(f"product policy rejects unintegrated crypto source: {original}")
 
     test_defines = [item for item in spec["defines"]
@@ -166,10 +187,10 @@ def write_response(path, objects):
     path.write_text("".join(f'"{obj.name}"\n' for obj in objects), encoding="utf-8", newline="\n")
 
 
-def build(manifest_arg, out_arg, *, product_policy=False):
+def build(manifest_arg, out_arg, *, product_policy=False, https_ipv6: bool | None = None):
     spec, manifest_path = parse_manifest(manifest_arg)
     if product_policy:
-        enforce_product_policy(spec, manifest_path)
+        enforce_product_policy(spec, manifest_path, https_ipv6=https_ipv6)
     live_profile_status = os.environ.get("LIVE_PROFILE_STATUS")
     if live_profile_status is not None:
         if live_profile_status not in ("0", "3"):

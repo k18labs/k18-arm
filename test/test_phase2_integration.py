@@ -10,6 +10,7 @@ class Phase2IntegrationTests(unittest.TestCase):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         required = (
             "phase2-product", "phase2-builds", "phase2-check", "phase2-qemu-check",
+            "phase2-https-product-check",
             "tools/phase2-build/mmio-probe.json", "tools/phase2-build/fdt-test.json",
             "tools/phase2-build/platform-test.json", "tools/phase2-build/memory-test.json",
             "tools/phase2-build/mmu-tables-test.json", "tools/phase2-build/mmu-test.json",
@@ -43,6 +44,7 @@ class Phase2IntegrationTests(unittest.TestCase):
 
     def test_ci_runs_the_same_clean_phase2_and_reproducibility_gates(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("bash tools/qemu-profile/build-strict-firmware.sh", workflow)
         self.assertIn("make clean && make phase2-check && make reproduce-check", workflow)
 
 

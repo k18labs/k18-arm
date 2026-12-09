@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Generate the compact ELF-side FDT fixture for platform assembly tests."""
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ def make_tree(*, root_props=None, **kwargs):
     return make_fdt_tree(root_props=root_props, **kwargs)
 
 
-def make_nested_tree(*, children, reservations=()):
+def make_nested_tree(*, children, reservations=(), root_props=None):
     """Serialize the small nested reserved-memory cases used by Task 3 tests."""
     names = bytearray()
     offsets = {}
@@ -44,11 +45,12 @@ def make_nested_tree(*, children, reservations=()):
             raw += emit_node(*child)
         return raw + struct.pack(">I", 2)
 
-    root_props = [
-        ("compatible", b"linux,dummy-virt\0"),
-        ("#address-cells", struct.pack(">I", 2)),
-        ("#size-cells", struct.pack(">I", 2)),
-    ]
+    if root_props is None:
+        root_props = [
+            ("compatible", b"linux,dummy-virt\0"),
+            ("#address-cells", struct.pack(">I", 2)),
+            ("#size-cells", struct.pack(">I", 2)),
+        ]
     structure = emit_node("", root_props, children) + struct.pack(">I", 9)
     reserve = b"".join(struct.pack(">QQ", address, size)
                        for address, size in reservations) + struct.pack(">QQ", 0, 0)
@@ -74,6 +76,32 @@ def fixture_cases():
         ("memory@40000000", [("device_type", b"memory\0"),
                               ("reg", struct.pack(">QQ", 0x40000000, 0x10000000))]),
     ]
+    dma_coherent_direct = list(children)
+    dma_coherent_direct[2] = (dma_coherent_direct[2][0],
+                              dma_coherent_direct[2][1] + [("dma-coherent", b"")])
+    dma_noncoherent = list(children)
+    dma_noncoherent[2] = (dma_noncoherent[2][0],
+                          dma_noncoherent[2][1] + [("dma-noncoherent", b"")])
+    dma_coherent_malformed = list(children)
+    dma_coherent_malformed[2] = (
+        dma_coherent_malformed[2][0],
+        dma_coherent_malformed[2][1] + [("dma-coherent", b"\x01")])
+    dma_coherent_duplicate = list(children)
+    dma_coherent_duplicate[2] = (
+        dma_coherent_duplicate[2][0],
+        dma_coherent_duplicate[2][1] + [("dma-coherent", b""),
+                                        ("dma-coherent", b"")])
+    dma_coherency_conflict = list(children)
+    dma_coherency_conflict[2] = (
+        dma_coherency_conflict[2][0],
+        dma_coherency_conflict[2][1] + [("dma-coherent", b""),
+                                        ("dma-noncoherent", b"")])
+    alternate_virtio = list(children)
+    alternate_virtio[2] = ("virtio_mmio@b000000", [
+        ("compatible", b"virtio,mmio\0"),
+        ("reg", struct.pack(">QQ", 0x0B000000, 0x200)),
+        ("interrupts", struct.pack(">III", 0, 1, 4)),
+    ])
     no_virtio = [children[0], children[1], children[3]]
     disabled = list(children)
     disabled[1] = (disabled[1][0], disabled[1][1] + [("status", b"disabled\0")])
@@ -97,7 +125,7 @@ def fixture_cases():
     out_of_range_virtio = list(children)
     out_of_range_virtio[2] = (out_of_range_virtio[2][0], [
         ("compatible", b"virtio,mmio\0"),
-        ("reg", struct.pack(">QQ", 0x0C000000, 0x200)),
+        ("reg", struct.pack(">QQ", 0x8000000000, 0x200)),
         ("interrupts", struct.pack(">III", 0, 1, 4))])
     multiple_virtio = list(children)
     multiple_virtio.insert(3, ("virtio_mmio@a000200", [
@@ -132,7 +160,7 @@ def fixture_cases():
     beyond_virtio_aperture = list(children)
     beyond_virtio_aperture[2] = (beyond_virtio_aperture[2][0], [
         ("compatible", b"virtio,mmio\0"),
-        ("reg", struct.pack(">QQ", 0x0A003E01, 0x200)),
+        ("reg", struct.pack(">QQ", 0x7FFFFFFFFF, 0x200)),
         ("interrupts", struct.pack(">III", 0, 1, 4))])
     unrounded_uart = list(children)
     unrounded_uart[1] = (unrounded_uart[1][0], [
@@ -276,6 +304,7 @@ def fixture_cases():
     disabled_identity_bus[-1] = (bus[0], bus[1] + [("status", b"disabled\0")], bus[2])
     cases = [
         ("valid", make_tree(children=children), 0, 1),
+        ("alternate_virtio_base", make_tree(children=alternate_virtio), 0, 1),
         ("no_virtio", make_tree(children=no_virtio), 0, 0),
         ("unaligned_64bit_cells", make_tree(root_props=unaligned_root_props,
                                              children=children), 0, 1),
@@ -348,6 +377,50 @@ def fixture_cases():
                                           *address, *size))]
         bus = (bus_name, bus_props, [(children[1][0], uart_props)])
         cases.append((name, make_nested_tree(children=identity_bus[:-1] + [bus]), 8, 0))
+    root_coherent_props = [
+        ("compatible", b"linux,dummy-virt\0"),
+        ("#address-cells", struct.pack(">I", 2)),
+        ("#size-cells", struct.pack(">I", 2)),
+        ("dma-coherent", b""),
+    ]
+    dma_interconnect_override = list(children)
+    dma_interconnect_override[2] = (
+        dma_interconnect_override[2][0],
+        dma_interconnect_override[2][1] + [
+            ("interconnects", struct.pack(">I", 2)),
+            ("interconnect-names", b"dma-mem\0"),
+        ])
+    dma_interconnect_ancestor_children = list(children)
+    dma_interconnect_ancestor_children[2] = (
+        "bus@0",
+        [("#address-cells", struct.pack(">I", 2)),
+         ("#size-cells", struct.pack(">I", 2)),
+         ("ranges", b""),
+         ("interconnects", struct.pack(">I", 2)),
+         ("interconnect-names", b"dma-mem\0")],
+        [children[2]])
+    dma_coherent_repeated = list(dma_coherent_direct)
+    cases.extend([
+        ("dma_coherent_direct", make_tree(children=dma_coherent_direct), 0, 1),
+        ("dma_coherent_ancestor", make_tree(root_props=root_coherent_props,
+                                              children=children), 0, 1),
+        ("dma_coherent_repeated_ancestor",
+         make_tree(root_props=root_coherent_props, children=dma_coherent_repeated), 0, 1),
+        ("dma_interconnect_override",
+         make_tree(root_props=root_coherent_props,
+                   children=dma_interconnect_override), 0, 1),
+        ("dma_interconnect_ancestor_override",
+         make_nested_tree(root_props=root_coherent_props,
+                          children=dma_interconnect_ancestor_children), 0, 1),
+        ("dma_coherency_unknown", make_tree(children=children), 0, 1),
+        ("dma_noncoherent", make_tree(children=dma_noncoherent), 0, 1),
+        ("dma_coherent_malformed_value",
+         make_tree(children=dma_coherent_malformed), 5, 0),
+        ("dma_coherent_duplicate", make_tree(children=dma_coherent_duplicate), 5, 0),
+        ("dma_coherency_conflict", make_tree(children=dma_coherency_conflict), 5, 0),
+        ("dma_parent_out_of_range", make_tree(children=children), 5, 0),
+        ("dma_parent_cycle", make_tree(children=children), 5, 0),
+    ])
     reservation_counts = {"memreserve_entry": 1, "static_reserved_memory": 1}
     timer_nodes = {"single_timer": 6}
     map_cases = {"uart_adjacent_mmio": 1,
@@ -358,8 +431,12 @@ def fixture_cases():
                  "memory_contains_acpi_nvs_fdt_pages": 10,
                  "memory_contains_mmio_fdt_pages": 11,
                  "memory_contains_unknown_fdt_pages": 0xFFFFFFFF}
+    coherent_masks = {"dma_coherent_direct": 1, "dma_coherent_ancestor": 1,
+                      "dma_coherent_repeated_ancestor": 1}
+    parent_corruptions = {"dma_parent_out_of_range": 1, "dma_parent_cycle": 2}
     return [(name, blob, status, virtio, reservation_counts.get(name, 0),
-             timer_nodes.get(name, 0), map_cases.get(name, 0))
+             timer_nodes.get(name, 0), map_cases.get(name, 0),
+             coherent_masks.get(name, 0), parent_corruptions.get(name, 0))
             for name, blob, status, virtio in cases]
 
 
@@ -372,13 +449,19 @@ def render() -> str:
         ".global k18_platform_fixture_table",
         "k18_platform_fixture_table:",
     ]
-    for name, data, expected, virtio_count, reservation_count, timer_node, map_case in cases:
+    for (name, data, expected, virtio_count, reservation_count, timer_node,
+         map_case, coherent_mask, parent_corruption) in cases:
+        if name == "alternate_virtio_base":
+            lines += [".global k18_platform_fixture_alternate_virtio_entry",
+                      "k18_platform_fixture_alternate_virtio_entry:"]
         lines += [f"    .long .Lplatform_fdt_{name} - k18_platform_fixture_table",
                   f"    .long {len(data)}", f"    .long {expected}", f"    .long {virtio_count}",
                   f"    .long {reservation_count}", f"    .long {timer_node}",
-                  f"    .long {map_case}"]
-    lines += ["    .zero 28"]
-    for name, data, _expected, _virtio_count, _reservation_count, _timer_node, _map_case in cases:
+                  f"    .long {map_case}", f"    .long {coherent_mask}",
+                  f"    .long {parent_corruption}"]
+    lines += ["    .zero 36"]
+    for (name, data, _expected, _virtio_count, _reservation_count, _timer_node,
+         _map_case, _coherent_mask, _parent_corruption) in cases:
         lines += ["    .balign 8", f".Lplatform_fdt_{name}:"]
         for start in range(0, len(data), 16):
             lines.append("    .byte " + ",".join(f"0x{byte:02x}" for byte in data[start:start + 16]))

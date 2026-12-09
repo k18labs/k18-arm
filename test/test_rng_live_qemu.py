@@ -45,6 +45,9 @@ class RngLiveQemuTests(unittest.TestCase):
 
             for cpu, status, marker in (
                 ("cortex-a57", 2, "RNG_LIVE_FEAT_RNG_UNAVAILABLE"),
+                ("neoverse-n2", 0, "RNG_LIVE_SEED_OK"),
+                # RNDR capability succeeds under QEMU max, but the strict
+                # firmware image separately stalls during UEFI startup there.
                 ("max", 0, "RNG_LIVE_SEED_OK"),
             ):
                 with self.subTest(cpu=cpu):

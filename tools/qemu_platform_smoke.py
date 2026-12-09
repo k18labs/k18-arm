@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Run the platform guest contract and read its RAM result through QMP."""
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ FORBIDDEN = (
     b"K18 ARM platform timer node assertion FAIL",
     b"K18 ARM platform UART base assertion FAIL",
     b"K18 ARM platform UART size assertion FAIL",
+    b"K18 ARM platform DMA coherency assertion FAIL",
     b"K18 ARM platform ready",
     b"K18 ARM virtio mapped",
 )
@@ -261,6 +263,58 @@ def _decode_platform_devices(nodes: list[dict]) -> list[tuple[str, int, int]]:
     return found
 
 
+def _decode_dma_coherent_mask(nodes: list[dict]) -> int:
+    """Independently derive per-virtio coherent bits from each parent chain."""
+    def enabled(index: int) -> bool:
+        current: int | None = index
+        steps = 0
+        while current is not None:
+            if not 0 <= current < len(nodes) or steps >= len(nodes):
+                raise ValueError("FDT parent chain is out of range or cyclic")
+            status = nodes[current]["props"].get("status")
+            if status is not None and status not in (b"okay\0", b"ok\0"):
+                return False
+            current = nodes[current]["parent"]
+            steps += 1
+        return True
+
+    coherent_mask = 0
+    candidate_index = 0
+    for index, node in enumerate(nodes):
+        compatible = node["props"].get("compatible", b"").split(b"\0")
+        if index == 0 or b"virtio,mmio" not in compatible or not enabled(index):
+            continue
+        coherent = False
+        noncoherent = False
+        dma_parent_override = False
+        current: int | None = index
+        steps = 0
+        while current is not None:
+            if not 0 <= current < len(nodes) or steps >= len(nodes):
+                raise ValueError("FDT DMA coherency ancestry is out of range or cyclic")
+            props = nodes[current]["props"]
+            if "interconnects" in props or "interconnect-names" in props:
+                dma_parent_override = True
+            coherent_value = props.get("dma-coherent")
+            noncoherent_value = props.get("dma-noncoherent")
+            if coherent_value is not None:
+                if coherent_value:
+                    raise ValueError("dma-coherent must be a zero-length marker")
+                coherent = True
+            if noncoherent_value is not None:
+                if noncoherent_value:
+                    raise ValueError("dma-noncoherent must be a zero-length marker")
+                noncoherent = True
+            if coherent and noncoherent:
+                raise ValueError("conflicting DMA coherency markers on ancestry")
+            current = nodes[current]["parent"]
+            steps += 1
+        if coherent and not dma_parent_override:
+            coherent_mask |= 1 << candidate_index
+        candidate_index += 1
+    return coherent_mask
+
+
 def decode_platform_fdt(blob: bytes) -> list[tuple[str, int, int]]:
     """Decode only enabled Task 3 candidates and supported identity buses."""
     return _decode_platform_devices(_decode_fdt_nodes(blob))
@@ -326,8 +380,12 @@ def compare_live_discovery(fdt_blob: bytes, map_blob: bytes, descriptor_bytes: i
         raise ValueError("invalid EFI memory map length")
     if len(output_blob) != PLATFORM_OUT_BYTES:
         raise ValueError("platform output record has the wrong length")
+    output_version, = struct.unpack_from("<I", output_blob, 8)
+    if output_version != 2:
+        raise ValueError("unsupported platform output ABI version")
     nodes = _decode_fdt_nodes(fdt_blob)
     devices = _decode_platform_devices(nodes)
+    expected_coherent_mask = _decode_dma_coherent_mask(nodes)
     memory = _decode_memory_range(nodes)
     uart = [(base, size) for name, base, size in devices if name == "pl011"]
     virtio = sorted((base, size) for name, base, size in devices if name == "virtio-mmio")
@@ -346,6 +404,9 @@ def compare_live_discovery(fdt_blob: bytes, map_blob: bytes, descriptor_bytes: i
         raise ValueError("platform output virtio count exceeds capacity")
     output_virtio = sorted(struct.unpack_from("<QQ", output_blob, 64 + i * 16)
                            for i in range(output_virtio_count))
+    output_coherent_mask, = struct.unpack_from("<Q", output_blob, 56)
+    if output_coherent_mask != expected_coherent_mask:
+        raise ValueError("live virtio DMA-coherency proof differs from independent FDT decoding")
     if (output_uart != uart[0] or output_uart !=
             (result["live_uart_base"], result["live_uart_bytes"])):
         raise ValueError("live UART interval differs from independent FDT decoding")
@@ -380,6 +441,7 @@ def compare_live_discovery(fdt_blob: bytes, map_blob: bytes, descriptor_bytes: i
     prove_task3_uart_coverage(uart[0], report)
     _prove_memory_coverage(memory, descriptors)
     return {"uart": uart[0], "virtio": virtio, "memory": memory,
+            "virtio_coherent_mask": output_coherent_mask,
             "descriptors": len(descriptors)}
 
 
@@ -517,6 +579,7 @@ def qemu_session(args):
         executable = shutil.which(args.qemu)
         if executable is None:
             raise FileNotFoundError(f"QEMU executable not found: {args.qemu}")
+        environment = wrapper_environment()
         command = [str(Path(executable).resolve()), "-machine", "virt", "-cpu", "cortex-a72",
                    "-m", "256M", "-nodefaults", "-display", "none", "-serial", "stdio",
                    "-monitor", "none",
@@ -525,7 +588,7 @@ def qemu_session(args):
                    "-drive", "if=none,format=raw,id=boot,readonly=on,file=fat:disk",
                    "-device", "virtio-blk-device,drive=boot",
                    "-qmp", "unix:qmp.sock,server=on,wait=off"]
-        with subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL,
+        with subprocess.Popen(command, cwd=directory, env=environment, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
             try:
                 yield process, directory
@@ -537,6 +600,21 @@ def qemu_session(args):
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+
+
+def wrapper_environment():
+    """Resolve K18_QEMU in the caller's cwd before launch changes to a temp cwd."""
+    environment = os.environ.copy()
+    configured = environment.get("K18_QEMU")
+    if not configured:
+        return environment
+    executable = shutil.which(configured)
+    if executable is None and Path(configured).is_file():
+        executable = configured
+    if executable is None:
+        raise FileNotFoundError(f"configured QEMU executable not found: {configured}")
+    environment["K18_QEMU"] = str(Path(executable).resolve())
+    return environment
 
 
 def boot(args):
@@ -591,7 +669,7 @@ def boot(args):
                         f"stage={result['failure_stage']} fixtures={result['fixtures']} "
                         f"expected={result['expected']} actual={result['actual']}"
                     )
-                if result["fixtures"] != 50:
+                if result["fixtures"] != 63:
                     raise RuntimeError(f"guest fixture count mismatch: {result['fixtures']}")
                 if result["live_status"] != args.expect_live_status:
                     raise RuntimeError(
@@ -611,6 +689,7 @@ def boot(args):
                     print("Independent live FDT/map comparison: PASS; "
                           f"uart={live_comparison['uart']} "
                           f"virtio={len(live_comparison['virtio'])} "
+                          f"coherent_mask=0x{live_comparison['virtio_coherent_mask']:08x} "
                           f"descriptors={live_comparison['descriptors']}")
                 return result
         if connection:

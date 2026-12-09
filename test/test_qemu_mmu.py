@@ -1,7 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
 import json
 import struct
 import sys
+from unittest.mock import patch
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +19,38 @@ def fault_record(*, vector=4, ec=0x25, dfsc=0x0F, write=True,
 
 
 class MmuEnableTests(unittest.TestCase):
+    def test_live_profile_requires_exact_stock_or_validated_dtb_shape(self):
+        self.assertEqual(smoke.validate_live_fdt_expectation(3, 0, 0, 3),
+                         "FDT_MISSING (strict rejection)")
+        self.assertEqual(smoke.validate_live_fdt_expectation(
+            0, 0x4ECF9000, 0x1DFD, 0), "validated live DTB")
+
+    def test_live_profile_rejects_status_pointer_and_size_mismatches(self):
+        rejected = (
+            (0, 0, 0, 3),
+            (3, 0x40000000, 0x1000, 3),
+            (0, 0, 0x1000, 0),
+            (0, 0x40000001, 0x1000, 0),
+            (0, 0x40000000, 39, 0),
+            (0, 0x40000000, 256 * 1024 + 1, 0),
+            (0, (1 << 64) - 4096, 4097, 0),
+            (0, (1 << 64) - 4096, 4096, 0),
+        )
+        for fields in rejected:
+            with self.subTest(fields=fields), self.assertRaises(RuntimeError):
+                smoke.validate_live_fdt_expectation(*fields)
+        with self.assertRaisesRegex(ValueError, "expected live status"):
+            smoke.validate_live_fdt_expectation(3, 0, 0, 1)
+        with self.assertRaisesRegex(RuntimeError, "status"):
+            smoke.validate_live_fdt_expectation(None, 0, 0, 3)
+
+    def test_mmu_variant_build_overrides_ambient_profile_status(self):
+        completed = type("Completed", (), {"returncode": 0, "stdout": ""})()
+        with patch.dict(smoke.os.environ, {"LIVE_PROFILE_STATUS": "3"}), \
+             patch.object(smoke.subprocess, "run", return_value=completed) as run:
+            smoke.build_test_variant(1, 2, 0)
+        self.assertEqual(run.call_args.kwargs["env"]["LIVE_PROFILE_STATUS"], "0")
+
     def test_task6_manifest_keeps_fault_triggers_in_test_only_kernel(self):
         manifest = json.loads((ROOT / "tools/phase2-build/mmu-test.json").read_text())
         sources = manifest["efi_sources"] + manifest["kernel_sources"]

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -192,7 +193,7 @@ PY
     done
 
     local fixture
-    for fixture in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19; do
+    for fixture in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21; do
         local directory="$OUT/fdt-$fixture"
         mkdir -p "$directory"
         "$PYTHON" tools/mk_kernel_pin.py --kernel "$product/KERNEL.ELF" \
@@ -234,12 +235,14 @@ PY
         cat > "$OUT/qemu-$profile" <<PY
 #!/usr/bin/env python3
 import os
+import shutil
 import sys
 args = sys.argv[1:]
 args[args.index("-machine") + 1] = "virt,virtualization=on"
 args[args.index("-cpu") + 1] = "$cpu"
-os.execvp(os.environ.get("K18_QEMU", "qemu-system-aarch64"),
-          [os.environ.get("K18_QEMU", "qemu-system-aarch64"), *args])
+candidate = os.environ.get("K18_QEMU", "qemu-system-aarch64")
+executable = os.path.realpath(shutil.which(candidate) or candidate)
+os.execv(executable, [executable, *args])
 PY
         chmod 755 "$OUT/qemu-$profile"
     done

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "boot_abi.inc"
 #include "phase2_fdt_abi.inc"
 #include "phase2_platform_abi.inc"
@@ -337,7 +338,11 @@ kernel_entry:
     str     w9, [x29, #K18_PLATFORM_TEST_TIMER_EXPECTED]
     ldr     w9, [x20, #24]
     str     w9, [x29, #K18_PLATFORM_TEST_MAP_CASE]
-    add     x20, x20, #28
+    ldr     w9, [x20, #28]
+    str     w9, [x29, #K18_PLATFORM_TEST_EXPECTED]
+    ldr     w9, [x20, #32]
+    str     w9, [x29, #K18_PLATFORM_TEST_ACTUAL]
+    add     x20, x20, #36
     mov     x0, x21
     mov     x1, x22
     adrp    x2, .Lworkspace
@@ -350,6 +355,25 @@ kernel_entry:
     str     x22, [x24, #FDT_BYTES_OFFSET]
     ldr     w0, [x29, #K18_PLATFORM_TEST_MAP_CASE]
     bl      .Lsetup_fixture_map
+    // Corrupt only the parsed workspace parent field for adversarial cases;
+    // the original fixture DTB remains read-only and parser-validated.
+    ldr     w9, [x29, #K18_PLATFORM_TEST_ACTUAL]
+    cbz     w9, .Lfixture_parent_ready
+    adrp    x10, .Lworkspace
+    add     x10, x10, :lo12:.Lworkspace
+    add     x10, x10, #K18_FDT_WS_NODES_OFFSET_VALUE
+    add     x10, x10, #96              // virtio-mmio node index 3
+    cmp     w9, #1
+    b.ne    .Lfixture_parent_cycle
+    adrp    x13, .Lworkspace
+    add     x13, x13, :lo12:.Lworkspace
+    ldr     w12, [x13, #K18_FDT_WS_NODE_COUNT]
+    str     w12, [x10, #K18_FDT_NODE_PARENT]
+    b       .Lfixture_parent_ready
+.Lfixture_parent_cycle:
+    mov     w12, #3
+    str     w12, [x10, #K18_FDT_NODE_PARENT]
+.Lfixture_parent_ready:
     adrp    x0, .Lworkspace
     add     x0, x0, :lo12:.Lworkspace
     mov     x1, x24
@@ -371,6 +395,10 @@ kernel_entry:
     ldr     w10, [x9, #K18_PLATFORM_OUT_VIRTIO_COUNT]
     cmp     w10, w28
     b.ne    .Lvirtio_count_failed
+    ldr     x10, [x9, #K18_PLATFORM_OUT_VIRTIO_COHERENT_MASK]
+    ldr     w11, [x29, #K18_PLATFORM_TEST_EXPECTED]
+    cmp     x10, x11
+    b.ne    .Lcoherency_failed
     ldr     w10, [x9, #K18_PLATFORM_OUT_RESERVATIONS]
     cmp     w10, w25
     b.ne    .Lreservation_count_failed
@@ -418,7 +446,7 @@ kernel_entry:
     str     w26, [x29, #K18_PLATFORM_TEST_FIXTURES]
     b       .Lfixture_next
 .Lfixture_matrix_done:
-    cmp     x26, #50
+    cmp     x26, #63
     b.ne    .Lunexpected
     mov     w9, #1
     str     w9, [x29, #K18_PLATFORM_TEST_STATUS_OFFSET]
@@ -447,6 +475,9 @@ kernel_entry:
     b       .Lrecord_failure
 .Lu_size_failed:
     mov     w9, #9
+    b       .Lrecord_failure
+.Lcoherency_failed:
+    mov     w9, #10
     b       .Lrecord_failure
 .Lunexpected:
     mov     w9, #10

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "boot_abi.inc"
 #include "phase2_fdt_abi.inc"
 #include "phase2_platform_abi.inc"
@@ -31,6 +32,9 @@ k18_mmu_build:
     mov     x19, x0                         // boot_info
     mov     x20, x1                         // validated Task 3 record
     mov     x21, x2                         // Task 4 state
+    adrp    x9, k18_mmu_stage
+    add     x9, x9, :lo12:k18_mmu_stage
+    str     wzr, [x9]
     adrp    x9, k18_mmu_output
     add     x9, x9, :lo12:k18_mmu_output
     mov     x10, #(K18_MMU_OUT_BYTES/16)
@@ -375,8 +379,23 @@ k18_mmu_build:
     cbnz    x0, .Lmmu_return
 
     // Only a fully page-rounded and type-11-covered UART aperture is mapped.
+    adrp    x9, k18_mmu_stage
+    add     x9, x9, :lo12:k18_mmu_stage
+    mov     w10, #2
+    str     w10, [x9]
     bl      .Lmmu_authorize_uart
     cbnz    x0, .Lmmu_return
+
+    // Convert recorded FDT candidates into a versioned authorization list
+    // only after independent final-map proof and Device/XN mapping succeed.
+    adrp    x9, k18_mmu_stage
+    add     x9, x9, :lo12:k18_mmu_stage
+    mov     w10, #3
+    str     w10, [x9]
+    bl      .Lmmu_authorize_virtio
+    cbnz    x0, .Lmmu_return
+    mov     w10, #4
+    str     w10, [x9]
 
     // Publish the completed table root, attributes, and bounded audit counts.
     adrp    x9, k18_mmu_output
@@ -440,6 +459,10 @@ k18_mmu_build:
     mov     x0, #K18_MMU_STATUS_BOOT_INFO
     b       .Lmmu_fail
 .Lmmu_platform_bad:
+    adrp    x9, k18_mmu_stage
+    add     x9, x9, :lo12:k18_mmu_stage
+    mov     w10, #1
+    str     w10, [x9]
     mov     x0, #K18_MMU_STATUS_PLATFORM
     b       .Lmmu_fail
 .Lmmu_memory_bad:
@@ -802,6 +825,192 @@ k18_mmu_build:
     ldp     x29, x30, [sp], #80
     ret
 
+// Validate and map every FDT-recorded virtio candidate. This routine only
+// constructs page tables; it performs no device register access. Each range
+// needs complete page-rounded EFI type-11 coverage and may not alias the UART,
+// another candidate, RAM, or a retained object already mapped Normal.
+.Lmmu_authorize_virtio:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x20                         // platform candidate record
+    ldr     w20, [x19, #K18_PLATFORM_OUT_VIRTIO_COUNT]
+    cmp     w20, #K18_MMU_OUT_MAX_VIRTIO
+    b.hi    .Lvirtio_bad
+    ldr     w9, [x19, #K18_PLATFORM_OUT_FLAGS]
+    cbz     w20, .Lvirtio_require_unrecorded
+    tbz     w9, #2, .Lvirtio_bad
+    b       .Lvirtio_flags_ok
+.Lvirtio_require_unrecorded:
+    tbnz    w9, #2, .Lvirtio_bad
+.Lvirtio_flags_ok:
+    adrp    x9, k18_mmu_output
+    add     x9, x9, :lo12:k18_mmu_output
+    str     wzr, [x9, #K18_MMU_OUT_VIRTIO_COUNT]
+    mov     w10, #K18_MMU_AUTH_RECORD_VERSION
+    str     w10, [x9, #K18_MMU_OUT_AUTH_RECORD_VERSION]
+    adrp    x27, k18_mmu_memory_state_work
+    add     x27, x27, :lo12:k18_mmu_memory_state_work
+    ldr     x27, [x27]
+    ldr     w26, [x27, #K18_MEMORY_DESCRIPTOR_COUNT]
+    mov     x21, #0                           // candidate index
+.Lvirtio_candidate_loop:
+    cmp     w21, w20
+    b.hs    .Lvirtio_done
+    add     x9, x19, #K18_PLATFORM_OUT_VIRTIO_OFFSET
+    add     x9, x9, x21, lsl #4
+    ldp     x22, x23, [x9]                    // physical base, candidate bytes
+    cmp     x23, #0x200                       // supported MMIO-v2 window only
+    b.ne    .Lvirtio_bad
+    adds    x11, x22, x23
+    b.cs    .Lvirtio_bad
+    and     x24, x22, #0xfffffffffffff000
+    adds    x25, x11, #(K18_MMU_PAGE_BYTES-1)
+    b.cs    .Lvirtio_bad
+    and     x25, x25, #0xfffffffffffff000
+    cmp     x24, x25
+    b.hs    .Lvirtio_bad
+    lsr     x10, x24, #K18_MMU_VA_BITS
+    cbnz    x10, .Lvirtio_bad
+    lsr     x10, x25, #K18_MMU_VA_BITS
+    cbnz    x10, .Lvirtio_bad
+    adrp    x10, k18_mmu_pa_limit
+    add     x10, x10, :lo12:k18_mmu_pa_limit
+    ldr     x10, [x10]
+    cmp     x25, x10
+    b.hi    .Lvirtio_bad
+
+    // Reject page aliasing against the already-authorized UART.
+    adrp    x10, k18_mmu_uart_rounded_start
+    add     x10, x10, :lo12:k18_mmu_uart_rounded_start
+    ldp     x11, x12, [x10]
+    cmp     x24, x12
+    b.hs    .Lvirtio_uart_disjoint
+    cmp     x11, x25
+    b.lo    .Lvirtio_bad
+.Lvirtio_uart_disjoint:
+    // Reject exact interval overlap. Distinct windows may share a page; the
+    // identical Device/XN leaf mapping below is idempotent for that page.
+    // The UART alias check above uses x11 for the UART start, so restore the
+    // already-validated exact candidate end before comparing prior intervals.
+    adds    x11, x22, x23
+    b.cs    .Lvirtio_bad
+    adrp    x10, k18_mmu_output
+    add     x10, x10, :lo12:k18_mmu_output
+    ldr     w13, [x10, #K18_MMU_OUT_VIRTIO_COUNT]
+    add     x14, x10, #K18_MMU_OUT_VIRTIO_OFFSET
+    mov     x15, #0
+.Lvirtio_overlap_loop:
+    cmp     w15, w13
+    b.hs    .Lvirtio_overlap_done
+    add     x16, x14, x15, lsl #4
+    ldp     x17, x18, [x16]
+    adds    x9, x17, x18
+    b.cs    .Lvirtio_bad
+    cmp     x22, x9
+    b.hs    .Lvirtio_overlap_next
+    cmp     x17, x11
+    b.lo    .Lvirtio_exact_overlap_bad
+.Lvirtio_overlap_next:
+    add     x15, x15, #1
+    b       .Lvirtio_overlap_loop
+.Lvirtio_overlap_done:
+
+    // Any descriptor intersecting the rounded range must be type 11.
+    mov     x28, #0
+.Lvirtio_conflict_scan:
+    cmp     w28, w26
+    b.hs    .Lvirtio_coverage_begin
+    mov     x9, #K18_MEMORY_DESCRIPTOR_OFFSET
+    add     x9, x27, x9
+    add     x9, x9, x28, lsl #4
+    add     x9, x9, x28, lsl #3
+    ldr     x10, [x9, #K18_MEMORY_DESC_START]
+    ldr     x11, [x9, #K18_MEMORY_DESC_END]
+    cmp     x10, x25
+    b.hs    .Lvirtio_conflict_next
+    cmp     x11, x24
+    b.ls    .Lvirtio_conflict_next
+    ldr     w12, [x9, #K18_MEMORY_DESC_TYPE]
+    cmp     w12, #11
+    b.ne    .Lvirtio_bad
+.Lvirtio_conflict_next:
+    add     x28, x28, #1
+    b       .Lvirtio_conflict_scan
+
+    // Walk contiguous type-11 rows to prove every rounded page is covered.
+.Lvirtio_coverage_begin:
+    mov     x28, x24
+.Lvirtio_coverage:
+    cmp     x28, x25
+    b.hs    .Lvirtio_covered
+    mov     x18, x28                       // furthest end covering progress
+    mov     x17, #0
+.Lvirtio_coverage_find:
+    cmp     w17, w26
+    b.hs    .Lvirtio_coverage_found
+    mov     x9, #K18_MEMORY_DESCRIPTOR_OFFSET
+    add     x9, x27, x9
+    add     x9, x9, x17, lsl #4
+    add     x9, x9, x17, lsl #3
+    ldr     w10, [x9, #K18_MEMORY_DESC_TYPE]
+    cmp     w10, #11
+    b.ne    .Lvirtio_coverage_next
+    ldr     x10, [x9, #K18_MEMORY_DESC_START]
+    cmp     x10, x28
+    b.hi    .Lvirtio_coverage_next
+    ldr     x11, [x9, #K18_MEMORY_DESC_END]
+    cmp     x11, x28
+    b.ls    .Lvirtio_coverage_next
+    cmp     x11, x18
+    csel    x18, x11, x18, hi
+.Lvirtio_coverage_next:
+    add     x17, x17, #1
+    b       .Lvirtio_coverage_find
+.Lvirtio_coverage_found:
+    cmp     x18, x28
+    b.ls    .Lvirtio_bad
+    cmp     x18, x25
+    csel    x28, x18, x25, lo
+    b       .Lvirtio_coverage
+.Lvirtio_covered:
+    mov     x0, x24
+    mov     x1, x25
+    mov     x2, #K18_MMU_DEVICE_RW_XN
+    bl      .Lmmu_map_range
+    cbnz    x0, .Lvirtio_return
+    adrp    x9, k18_mmu_output
+    add     x9, x9, :lo12:k18_mmu_output
+    ldr     w10, [x9, #K18_MMU_OUT_VIRTIO_COUNT]
+    cmp     w10, #K18_MMU_OUT_MAX_VIRTIO
+    b.hs    .Lvirtio_bad
+    add     x11, x9, #K18_MMU_OUT_VIRTIO_OFFSET
+    add     x11, x11, x10, lsl #4
+    stp     x22, x23, [x11]
+    add     w10, w10, #1
+    str     w10, [x9, #K18_MMU_OUT_VIRTIO_COUNT]
+    add     x21, x21, #1
+    b       .Lvirtio_candidate_loop
+.Lvirtio_exact_overlap_bad:
+    b       .Lvirtio_bad
+.Lvirtio_done:
+    mov     x0, xzr
+    b       .Lvirtio_return
+.Lvirtio_bad:
+    mov     x0, #K18_MMU_STATUS_PLATFORM
+.Lvirtio_return:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+
     .section .rodata,"a"
     .balign 4
 .Lparange_bits:
@@ -812,6 +1021,12 @@ k18_mmu_build:
     .global k18_mmu_output
 k18_mmu_output:
     .zero K18_MMU_OUT_BYTES
+    .balign 8
+    // MMU progress: 1=platform record, 2=UART coverage, 3=virtio coverage,
+    // 4=all authorizations complete. Failure leaves the rejecting stage here.
+    .global k18_mmu_stage
+k18_mmu_stage:
+    .zero 4
     .balign 16
 k18_mmu_work:
     .zero K18_MMU_WORK_BYTES

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "aes_gcm_abi.inc"
 
 .equ AESGCM_FRAME,    512
@@ -8,6 +9,7 @@
 .equ AESGCM_BLOCK,    400
 .equ AESGCM_MASK,     416
 .equ AESGCM_WORK,     432
+.equ AESGCM_CTR_LEN,  448
 
 .section .text.aes_gcm,"ax"
 .balign 4
@@ -680,9 +682,9 @@ arm_aes128_encrypt_block:
 .Linc32_loop:
     ldrb    w10, [x0, x9]
     add     w10, w10, #1
+    and     w10, w10, #0xff
     strb    w10, [x0, x9]
-    cmp     w10, #0
-    b.ne    .Linc32_done
+    cbnz    w10, .Linc32_done
     subs    x9, x9, #1
     cmp     x9, #12
     b.hs    .Linc32_loop
@@ -754,9 +756,10 @@ arm_aes_gcm:
     cbz     x22, .Laes_gcm_arg
     cbz     x28, .Laes_gcm_arg
     ldr     x9, [x19, #K18_AES_GCM_AAD_LEN]
-    cmp     x9, #K18_AES_GCM_MAX_BYTES
+    cmp     x9, #K18_AES_GCM_MAX_AAD
     b.hi    .Laes_gcm_length
-    cmp     x27, #K18_AES_GCM_MAX_BYTES
+    mov     x11, #K18_AES_GCM_MAX_BYTES
+    cmp     x27, x11
     b.hi    .Laes_gcm_length
     cbz     x24, .Laes_gcm_aad_ptr_ok
     cbz     x23, .Laes_gcm_arg
@@ -783,7 +786,7 @@ arm_aes_gcm:
     ldr     x10, [sp, #104]
     cmp     x10, x27
     b.lo    .Laes_gcm_length
-    cmp     x10, #K18_AES_GCM_MAX_BYTES
+    cmp     x10, x11
     b.hi    .Laes_gcm_length
     cbz     x10, .Laes_gcm_open_empty_scratch
     cbz     x29, .Laes_gcm_arg
@@ -986,11 +989,11 @@ arm_aes_gcm:
     cmp     x24, #16
     mov     x9, #16
     csel    x9, x9, x24, hs
-    str     x9, [sp, #88]
+    str     x9, [sp, #AESGCM_CTR_LEN]
     add     x9, sp, #AESGCM_MASK
     mov     x10, #0
 .Laes_ctr_byte:
-    ldr     x11, [sp, #88]
+    ldr     x11, [sp, #AESGCM_CTR_LEN]
     cmp     x10, x11
     b.hs    .Laes_ctr_next
     ldr     w13, [sp, #100]
@@ -1016,7 +1019,7 @@ arm_aes_gcm:
     add     x10, x10, #1
     b       .Laes_ctr_byte
 .Laes_ctr_next:
-    ldr     x9, [sp, #88]
+    ldr     x9, [sp, #AESGCM_CTR_LEN]
     add     x23, x23, x9
     sub     x24, x24, x9
     cbnz    x24, .Laes_ctr_block

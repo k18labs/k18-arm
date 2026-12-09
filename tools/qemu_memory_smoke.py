@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Host-side reference checks for the bounded K18 page allocator."""
 
 from __future__ import annotations
@@ -17,6 +18,21 @@ PAGE = 4096
 MAX_DESCRIPTORS = 512
 MAX_EXTENTS = 512
 EFI_CONVENTIONAL_MEMORY = 7
+MAX_FDT = 256 * 1024
+
+
+def validate_live_fdt_profile(address: int, size: int, expected_status: int) -> str:
+    """Require stock FDT_MISSING or a bounded loader-owned FDT copy."""
+    if expected_status not in (0, 3):
+        raise ValueError("expected live status must be 0 or 3")
+    if expected_status == 3:
+        if address or size:
+            raise RuntimeError("FDT_MISSING profile unexpectedly supplied a DTB")
+        return "FDT_MISSING (strict rejection)"
+    if (address == 0 or address % PAGE or size < 40 or size > MAX_FDT
+            or address >= (1 << 64) - size):
+        raise RuntimeError("live DTB profile has an invalid bounded address or size")
+    return "bounded loader-owned DTB copy"
 
 
 def checked_map(blob: bytes, stride: int, version: int = 1) -> list[tuple[int, int, int]]:
@@ -277,13 +293,13 @@ def boot(args) -> dict:
                 state_blob = read_physical(qmp, directory, result["state_address"],
                                            state_bytes, "memory-state.bin")
                 extents = compare_guest(result, map_blob, state_blob)
-                if result["live_fdt"] or result["live_fdt_bytes"]:
-                    raise RuntimeError("pinned AAVMF live FDT profile changed; strict review required")
+                live_profile = validate_live_fdt_profile(
+                    result["live_fdt"], result["live_fdt_bytes"], args.expect_live_status)
                 if connection:
                     connection.close()
                 print(f"QMP allocator result: PASS; fixtures={result['fixtures']}; "
                       f"zeroed_bytes={result['allocation_bytes']}; extents={extents}; "
-                      "live_AAVMF=FDT_MISSING (strict checks retained)")
+                      f"live_firmware={live_profile}")
                 return result
     if connection:
         connection.close()
@@ -304,6 +320,8 @@ def main() -> None:
     parser.add_argument("--firmware-code", type=Path, required=True)
     parser.add_argument("--firmware-vars", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=24)
+    parser.add_argument("--expect-live-status", type=int, choices=(0, 3), default=3,
+                        help="require validated DTB status 0 or strict FDT_MISSING status 3")
     args = parser.parse_args()
     try:
         boot(args)

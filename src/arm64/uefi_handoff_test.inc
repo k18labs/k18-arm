@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Included exclusively in fixture EFI images. No firmware-owned tables are written.
 #ifdef K18_TEST_EL2
     .text
@@ -136,7 +137,7 @@ test_end_hex:
 #endif
 
 #ifdef K18_TEST_FDT
-#if K18_TEST_FDT < 1 || K18_TEST_FDT > 19
+#if K18_TEST_FDT < 1 || K18_TEST_FDT > 21
 #error "unknown K18_TEST_FDT fixture"
 #endif
     .text
@@ -172,7 +173,7 @@ test_fdt_configuration:
 #elif K18_TEST_FDT == 13              // Header exclusive end wraps
     mov     x9, #-16
     str     x9, [x23, #16]
-#elif K18_TEST_FDT == 6 || K18_TEST_FDT == 14 || K18_TEST_FDT >= 17
+#elif K18_TEST_FDT == 6 || K18_TEST_FDT == 14 || K18_TEST_FDT == 15 || K18_TEST_FDT == 16 || K18_TEST_FDT >= 17
     // Work only on the covering descriptor in the private preliminary map.
 #if K18_TEST_FDT == 18
     mov     x12, x23                  // Configuration array straddles a page.
@@ -198,9 +199,18 @@ test_fdt_configuration:
     b       .Lfixture_error
 .Lsplit_blob:
 #if K18_TEST_FDT == 17
+    mov     w14, #9                  // Preserve this case as a valid DTB source.
+    str     w14, [x9]
     ldr     x14, [x9, #32]
     orr     x14, x14, #0x2000        // Capability only. Actual page remains readable.
     str     x14, [x9, #32]
+#elif K18_TEST_FDT == 20 || K18_TEST_FDT == 21
+#if K18_TEST_FDT == 20
+    mov     w14, #7                  // Conventional memory is not a UEFI DTB table allocation.
+#else
+    mov     w14, #9                  // Positive control: UEFI ACPI reclaim type.
+#endif
+    str     w14, [x9]
 #else
     and     x16, x12, #-4096
     add     x16, x16, #4096
@@ -211,8 +221,14 @@ test_fdt_configuration:
     cmp     x14, x17
     b.hi    .Lfixture_error
     str     x14, [x19, #map_len]
+#if K18_TEST_FDT == 14 || K18_TEST_FDT == 15 || K18_TEST_FDT == 16 || K18_TEST_FDT == 18 || K18_TEST_FDT == 19
+    mov     w14, #9                  // Adjacent DTB-source descriptors remain ACPI reclaim.
+    str     w14, [x9]
+    str     w14, [x10]
+#else
     ldr     w14, [x9]
     str     w14, [x10]
+#endif
     str     x16, [x10, #8]
     sub     x14, x15, x16
     lsr     x14, x14, #12
@@ -226,7 +242,7 @@ test_fdt_configuration:
 #endif
 #endif
     ret
-#if K18_TEST_FDT == 6 || K18_TEST_FDT == 14 || K18_TEST_FDT >= 17
+#if K18_TEST_FDT == 6 || K18_TEST_FDT == 14 || K18_TEST_FDT == 15 || K18_TEST_FDT == 16 || K18_TEST_FDT >= 17
 .Lfixture_error:
     addr    x9, msg_error              // A fixture setup failure is never an FDT rejection.
     str     x9, [x19, #diag]

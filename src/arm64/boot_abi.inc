@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
     .ifndef BOOT_INFO_SIZE
 
     // Version 1 boot_info. Addresses are physical, fields are little-endian.
@@ -35,7 +36,7 @@
 
     // Terminal fault record. Each field is a little-endian 64-bit value.
     .equ FAULT_RECORD_MAGIC, 0x544c55414638314b // K18FAULT
-    .equ FAULT_RECORD_SIZE, 48
+    .equ FAULT_RECORD_SIZE, 104
     .equ FAULT_RECORD_ALIGN, 8
 
     .equ FAULT_MAGIC_OFFSET, 0
@@ -44,5 +45,12 @@
     .equ FAULT_ELR_OFFSET, 24
     .equ FAULT_FAR_OFFSET, 32
     .equ FAULT_SPSR_OFFSET, 40
+    .equ FAULT_X0_OFFSET, 48
+    .equ FAULT_X1_OFFSET, 56
+    .equ FAULT_X9_OFFSET, 64
+    .equ FAULT_X10_OFFSET, 72
+    .equ FAULT_SP_OFFSET, 80
+    .equ FAULT_X19_OFFSET, 88
+    .equ FAULT_X20_OFFSET, 96
 
     .endif

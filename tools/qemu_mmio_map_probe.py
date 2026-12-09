@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Compare the final guest UEFI memory map with QMP memory and live FDT data."""
 
 import argparse
@@ -136,7 +137,77 @@ def platform_qemu_args(*, source_el, virtio_net):
     return result
 
 
+def range_has_type_coverage(descriptors, start, end, memory_type):
+    """Return whether descriptors of one EFI type cover an entire interval."""
+    if start < 0 or end <= start:
+        return False
+    cursor = start
+    for item in sorted((d for d in descriptors if d["type"] == memory_type),
+                       key=lambda d: (d["start"], d["end"])):
+        if item["end"] <= cursor:
+            continue
+        if item["start"] > cursor:
+            return False
+        cursor = min(end, item["end"])
+        if cursor == end:
+            return True
+    return False
+
+
+def strict_profile_decision(result):
+    """Classify the K18 strict platform gate from the observed FDT and map."""
+    if result["fdt_source"] != "boot_info":
+        return 3, "FDT_MISSING: UEFI supplied no DTB configuration-table pointer."
+    if not result["fdt_within_project_256k_limit"]:
+        return 4, "FDT_LIMIT: the UEFI-provided DTB exceeds the parser size bound."
+    expected = {(item["name"], item["base"], item["size"])
+                for item in result.get("ranges", [])}
+    observed = {(item["name"], item["base"], item["size"])
+                for item in result["proofs"]}
+    if not expected or observed != expected:
+        return 7, "MMIO_UNPROVEN: mapping proofs do not cover every discovered device range."
+    blocked = [proof["name"] for proof in result["proofs"]
+               if proof["status"] != "approved"]
+    if blocked:
+        return 7, "MMIO_UNPROVEN: full type-11 coverage is missing for " + ", ".join(blocked) + "."
+    return 0, "Strict platform inputs are valid: UEFI DTB provenance and type-9 ownership are proven, and every reported device range has full type-11 coverage."
+
+
+def require_expected_live_status(result, expected_status):
+    """Require the observed strict-profile decision to match the requested run."""
+    if expected_status not in (0, 3):
+        raise ValueError("expected live status must be 0 or 3")
+    actual, reason = strict_profile_decision(result)
+    if actual != expected_status:
+        raise RuntimeError(f"derived live status {actual} differs from expected "
+                           f"{expected_status}: {reason}")
+    return actual
+
+
+def qemu_version(executable):
+    """Read a nonempty QEMU version line, failing clearly on wrapper errors."""
+    result = subprocess.run([executable, "--version"], capture_output=True, text=True)
+    output = result.stdout.strip()
+    if result.returncode != 0:
+        raise RuntimeError(f"QEMU --version failed with exit code {result.returncode}")
+    if not output:
+        raise RuntimeError("QEMU --version returned no version text")
+    return output.splitlines()[0]
+
+
 def render_report(result):
+    platform_status, platform_reason = strict_profile_decision(result)
+    if platform_status == 0:
+        decision = ("The report derives status 0 because the strict loader supplied its bounded `boot_info` DTB copy "
+                    "and every discovered device range has complete type-11 coverage. Before making that copy, the "
+                    "loader validates the original UEFI configuration-table source as ACPI Reclaim Memory (type 9). "
+                    "QMP validates the copy's bytes; it cannot independently recover the original table pointer.")
+    elif platform_status == 3:
+        decision = ("For stock AAVMF, the missing standard UEFI DTB pointer corresponds to status 3 (`FDT_MISSING`). "
+                    "The host may inspect QEMU's RAM-base DTB through QMP, but that fallback is evidence about "
+                    "the QEMU profile only and does not authorize device access.")
+    else:
+        decision = f"Status {platform_status} is not strict-profile success; keep device access disabled."
     lines = ["# Phase 2 Task 1: final UEFI MMIO map probe", "",
              f"- QEMU: `{result['qemu']}`",
              f"- QEMU executable SHA-256: `{result['qemu_binary_sha256']}`",
@@ -165,10 +236,9 @@ def render_report(result):
         desc = ", ".join(f"type {d['type']} `{d['start']}..{d['end']}`" for d in descs) or "none"
         lines.append(f"| {dev} | {fdt_range} | {rounded} | **{proof['status']}**{(': ' + proof['reason']) if proof.get('reason') else ''} | {desc} |")
     lines += ["", "## Address map findings", "",
-              "- The live 1 MiB DTB interval `[0x40000000,0x40100000)` is contained in EFI type 7 `ConventionalMemory` `[0x40000000,0x44000000)`. AAVMF does not separately reserve the DTB pages; the consumer must preserve them explicitly.",
-              "- The PL011 page `[0x09000000,0x09001000)` has no EFI descriptor. The closest type 11 descriptor is `[0x09010000,0x09011000)`, which does not overlap it.",
-              "- The 32 virtio slots occupy 4 rounded pages: `[0x0a000000,0x0a001000)`, `[0x0a001000,0x0a002000)`, `[0x0a002000,0x0a003000)`, and `[0x0a003000,0x0a004000)`. None has an EFI descriptor; no descriptor intersects `[0x0a000000,0x0c000000)`.",
-              "- The only type 11 descriptors near these device windows are `[0x04000000,0x08000000)` and `[0x09010000,0x09011000)`. Gaps are unclassified because the UEFI map contains no descriptor rows for them; they are not treated as MMIO.",
+              f"- Derived K18 platform status: **{platform_status}** — {platform_reason}",
+              f"- DTB interval: `{result['fdt_address']}..{hex(int(result['fdt_address'], 16) + result['fdt_totalsize'])}`; covered in full by EFI Loader Data (type 2): `{result.get('fdt_copy_type2_covered', False)}`.",
+              "- Device mapping decisions are listed per FDT range above and derive from the observed EFI descriptor rows below; unclassified gaps are never treated as MMIO.",
               "", "## UEFI descriptor classification", "",
               "EFI types 1–7 are RAM-backed types. Type 11 is `MemoryMappedIO`. Every descriptor row and every RAM range is listed below.",
               "", "| Type | EFI memory type | Start | End |",
@@ -179,8 +249,9 @@ def render_report(result):
     for start, end in result["ram"]:
         lines.append(f"| `{start}` | `{end}` |")
     lines += ["", "## Probe limitations and decision", "",
-              "AAVMF does not publish the DTB configuration-table GUID to this EFI loader: the final guest `boot_info` reports FDT address and length as zero. The host therefore read QEMU's documented bare-metal DTB location at RAM base through QMP and validated its FDT header. `dumpdtb` has the same discovered PL011/virtio ranges, while its whole blob hash differs from the post-firmware live DTB.",
-              "", "No PL011 or virtio-MMIO page-rounded interval has full EFI `MemoryMappedIO` descriptor coverage. The only nearby MMIO descriptors and the DTB reservation region are listed in the machine-readable JSON report produced alongside this document by the runner. Do not authorize these device mappings from this run.", ""]
+              f"Derived strict-profile classification: **status {platform_status}**. {platform_reason}",
+              decision,
+              "This map probe does not establish DMA coherency or activate virtio queues. Live networking remains disabled until those separate gates pass.", ""]
     return "\n".join(lines)
 
 
@@ -368,6 +439,14 @@ def qmp_command(sock, sequence, command, arguments=None, *, deadline=None):
 
 
 def boot_probe(args):
+    qemu_executable = shutil.which(args.qemu)
+    if qemu_executable is None:
+        candidate = Path(args.qemu)
+        if candidate.is_file():
+            qemu_executable = str(candidate.resolve())
+        else:
+            raise RuntimeError("cannot resolve QEMU executable")
+    qemu_executable = str(Path(qemu_executable).resolve())
     with tempfile.TemporaryDirectory(prefix="k18-mmio-") as tmp:
         root = Path(tmp)
         disk = root / "disk"
@@ -376,7 +455,7 @@ def boot_probe(args):
         shutil.copyfile(args.efi, boot / "BOOTAA64.EFI")
         shutil.copyfile(args.kernel, disk / "KERNEL.ELF")
         shutil.copyfile(args.firmware_vars, root / "vars.fd")
-        command = [args.qemu, *platform_qemu_args(source_el=args.source_el, virtio_net=args.virtio_net),
+        command = [qemu_executable, *platform_qemu_args(source_el=args.source_el, virtio_net=args.virtio_net),
                    "-m", "256M",
                    "-nodefaults", "-display", "none", "-serial", "stdio", "-monitor", "none",
                    "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={args.firmware_code}",
@@ -406,7 +485,10 @@ def boot_probe(args):
                                 if len([line for line in lines if line.startswith(b"D ")]) == count:
                                     break
                     if process.poll() is not None:
-                        raise RuntimeError(f"QEMU exited ({process.returncode}) before a complete report")
+                        tail = bytes(data[-2048:]).decode("utf-8", errors="replace").strip()
+                        detail = f": {tail}" if tail else ""
+                        raise RuntimeError(
+                            f"QEMU exited ({process.returncode}) before a complete report{detail}")
                 else:
                     raise RuntimeError("QEMU report timed out")
                 report = parse_guest_report(bytes(data))
@@ -467,7 +549,7 @@ def boot_probe(args):
                 dump_machine = f"virt,dumpdtb={dump_path}"
                 if args.source_el == 2:
                     dump_machine += ",virtualization=on"
-                dump_command = [args.qemu, "-machine", dump_machine,
+                dump_command = [qemu_executable, "-machine", dump_machine,
                                 "-cpu", "cortex-a72", "-m", "256M", "-nodefaults", "-display", "none",
                                 "-drive", "if=none,format=raw,id=boot,readonly=on,file=fat:disk",
                                 "-device", "virtio-blk-device,drive=boot"]
@@ -504,10 +586,7 @@ def boot_probe(args):
                 uefi_line = next((line for line in serial_text.splitlines() if line.startswith("UEFI firmware ")), "not reported")
                 firmware_version = subprocess.run(["dpkg-query", "-W", "-f=${Version}", "qemu-efi-aarch64"],
                                                    capture_output=True, text=True).stdout.strip()
-                qemu_executable = shutil.which(args.qemu)
-                if qemu_executable is None:
-                    raise RuntimeError("cannot resolve QEMU executable for hashing")
-                return {"qemu": subprocess.run([args.qemu, "--version"], capture_output=True, text=True).stdout.splitlines()[0],
+                return {"qemu": qemu_version(qemu_executable),
                         "source_el": report["initial_el"],
                         "requested_source_el": args.source_el,
                         "virtio_net": args.virtio_net,
@@ -518,6 +597,8 @@ def boot_probe(args):
                         "uefi_serial_version": uefi_line,
                         "fdt_source": "boot_info" if report["fdt_source"] == 1 else "QEMU RAM base (guest validated; boot_info FDT unavailable)",
                         "fdt_address": hex(fdt_address), "fdt_totalsize": fdt_total,
+                        "fdt_copy_type2_covered": range_has_type_coverage(
+                            report["descriptors"], fdt_address, fdt_address + fdt_total, 2),
                         "fdt_within_project_256k_limit": fdt_total <= MAX_FDT,
                         "fdt_nodes": node_count, "fdt_properties": property_count,
                         "fdt_header_hex": fdt_header.hex(),
@@ -540,9 +621,9 @@ def boot_probe(args):
                             "virtio_aperture_0x0a000000_0x0c000000": [
                                 {**d, "start": hex(d["start"]), "end": hex(d["end"])}
                                 for d in descriptor_context(report, 0x0a000000, 0x0c000000)],
-                            "fdt_0x40000000_0x40100000": [
+                            "fdt_live_interval": [
                                 {**d, "start": hex(d["start"]), "end": hex(d["end"])}
-                                for d in descriptor_context(report, 0x40000000, 0x40100000)],
+                                for d in descriptor_context(report, fdt_address, fdt_address + fdt_total)],
                         },
                         "guest_report_header": next(line.decode("ascii") for line in bytes(data).splitlines()
                                                      if line.startswith(b"K18MAP1 "))}
@@ -565,11 +646,17 @@ def main():
     parser.add_argument("--source-el", type=int, choices=(1, 2), default=1)
     parser.add_argument("--virtio-net", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--timeout", type=float, default=45)
+    parser.add_argument("--expect-live-status", type=int, choices=(0, 3), default=3,
+                        help="require derived strict status 0 or stock status 3")
     parser.add_argument("--report", type=Path,
                         default=Path(".superpowers/sdd/2026-12-03-phase2/task-1-report.md"))
     args = parser.parse_args()
+    # QEMU runs with a temporary working directory, so resolve caller paths
+    # before constructing its command line.
+    args.firmware_code = args.firmware_code.resolve()
     try:
         result = boot_probe(args)
+        require_expected_live_status(result, args.expect_live_status)
     except (RuntimeError, OSError, ValueError, struct.error) as error:
         parser.exit(1, f"{error}\n")
     rendered = json.dumps(result, indent=2)

@@ -1,8 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "boot_abi.inc"
 #include "phase2_fdt_abi.inc"
 #include "phase2_platform_abi.inc"
 #include "phase2_memory_abi.inc"
 #include "phase2_mmu_abi.inc"
+
+#ifndef K18_MMU_EXPECT_LIVE_STATUS
+#define K18_MMU_EXPECT_LIVE_STATUS 3
+#endif
+#if K18_MMU_EXPECT_LIVE_STATUS != 0 && K18_MMU_EXPECT_LIVE_STATUS != 3
+#error "K18_MMU_EXPECT_LIVE_STATUS must be 0 (validated DTB) or 3 (FDT_MISSING)"
+#endif
 
 // Task 5 guest test. The copied boot record points at a bounded independent
 // map/FDT pair; the live AAVMF handoff remains available in the original record.
@@ -31,6 +39,36 @@ kernel_entry:
     str     x9, [x20, #168]
     ldr     x9, [x19, #FDT_BYTES_OFFSET]
     str     x9, [x20, #176]
+
+    // Validate the actual firmware handoff before replacing it with synthetic
+    // inputs. The EFI loader already proved the configuration-table source is
+    // ACPI Reclaim; this copied FDT is EFI_LOADER_DATA.
+#if K18_MMU_EXPECT_LIVE_STATUS == 0
+    ldr     x0, [x19, #FDT_OFFSET]
+    ldr     x1, [x19, #FDT_BYTES_OFFSET]
+    cbz     x0, .Lfail_live_profile
+    cmp     x1, #40
+    b.lo    .Lfail_live_profile
+    cmp     x1, #262144
+    b.hi    .Lfail_live_profile
+    adds    x9, x0, x1
+    b.cs    .Lfail_live_profile
+    adrp    x2, k18_fdt_test_workspace
+    add     x2, x2, :lo12:k18_fdt_test_workspace
+    bl      k18_fdt_validate
+    cbnz    x0, .Lfail_live_profile
+    adrp    x0, k18_fdt_test_workspace
+    add     x0, x0, :lo12:k18_fdt_test_workspace
+#else
+    mov     x0, #0
+#endif
+    mov     x1, x19
+    adrp    x2, k18_platform_test_output
+    add     x2, x2, :lo12:k18_platform_test_output
+    bl      k18_platform_discover
+    cmp     x0, #K18_MMU_EXPECT_LIVE_STATUS
+    b.ne    .Lfail_live_profile
+    str     w0, [x20, #20]                 // Success record carries live status.
 
     // Copy the validated real loader fields, then replace only map and FDT
     // pointers with the deterministic fixture inputs used by this test.
@@ -62,10 +100,12 @@ kernel_entry:
     str     x10, [x21, #DESCRIPTOR_BYTES_OFFSET]
     mov     w10, #1
     str     w10, [x21, #DESCRIPTOR_VERSION_OFFSET]
-    adrp    x9, k18_platform_fixture_table
-    add     x9, x9, :lo12:k18_platform_fixture_table
+    adrp    x9, k18_platform_fixture_alternate_virtio_entry
+    add     x9, x9, :lo12:k18_platform_fixture_alternate_virtio_entry
     ldrsw   x10, [x9]
-    add     x10, x9, x10
+    adrp    x11, k18_platform_fixture_table
+    add     x11, x11, :lo12:k18_platform_fixture_table
+    add     x10, x11, x10
     ldr     w11, [x9, #4]
     str     x10, [x21, #FDT_OFFSET]
     str     x11, [x21, #FDT_BYTES_OFFSET]
@@ -192,6 +232,45 @@ kernel_entry:
     cmp     x0, #K18_MMU_STATUS_PLATFORM
     b.ne    .Lfail_uart_coverage
     str     x25, [x23, #K18_PLATFORM_OUT_UART_BASE]
+    bl      .Lcount_fixture
+
+    // A candidate crossing the last type-11 page must fail closed: the
+    // rounded aperture is not fully covered by the synthetic EFI map.
+    ldr     x25, [x23, #K18_PLATFORM_OUT_VIRTIO_OFFSET]
+    ldr     x9, =0x0b000f00
+    str     x9, [x23, #K18_PLATFORM_OUT_VIRTIO_OFFSET]
+    bl      .Lcall_mmu
+    cmp     x0, #K18_MMU_STATUS_PLATFORM
+    b.ne    .Lfail_virtio_coverage
+    str     x25, [x23, #K18_PLATFORM_OUT_VIRTIO_OFFSET]
+    mov     x0, x21
+    mov     x1, x23
+    adrp    x2, k18_memory_state
+    add     x2, x2, :lo12:k18_memory_state
+    bl      k18_memory_init
+    cbnz    x0, .Lfail_memory_reset
+    bl      .Lcount_fixture
+
+    // Even if the platform record is altered after discovery, page-overlap
+    // between two virtio candidates cannot produce two authorizations.
+    ldr     w25, [x23, #K18_PLATFORM_OUT_VIRTIO_COUNT]
+    ldr     x9, [x23, #K18_PLATFORM_OUT_VIRTIO_OFFSET]
+    ldr     x10, [x23, #(K18_PLATFORM_OUT_VIRTIO_OFFSET+8)]
+    add     x11, x23, #K18_PLATFORM_OUT_VIRTIO_OFFSET
+    add     x11, x11, #K18_PLATFORM_RANGE_BYTES
+    stp     x9, x10, [x11]
+    mov     w9, #2
+    str     w9, [x23, #K18_PLATFORM_OUT_VIRTIO_COUNT]
+    bl      .Lcall_mmu
+    cmp     x0, #K18_MMU_STATUS_PLATFORM
+    b.ne    .Lfail_virtio_overlap
+    str     w25, [x23, #K18_PLATFORM_OUT_VIRTIO_COUNT]
+    mov     x0, x21
+    mov     x1, x23
+    adrp    x2, k18_memory_state
+    add     x2, x2, :lo12:k18_memory_state
+    bl      k18_memory_init
+    cbnz    x0, .Lfail_memory_reset
     bl      .Lcount_fixture
 
     // Make the current stack range alias the boot-info page. Task 4 subtracts
@@ -339,6 +418,12 @@ kernel_entry:
 .Lfail_uart_coverage:
     mov     w9, #13
     b       .Lfail
+.Lfail_virtio_coverage:
+    mov     w9, #17
+    b       .Lfail
+.Lfail_virtio_overlap:
+    mov     w9, #18
+    b       .Lfail
 .Lfail_memory_reset:
     mov     w9, #14
     b       .Lfail
@@ -347,6 +432,9 @@ kernel_entry:
     b       .Lfail
 .Lfail_alias_leaf:
     mov     w9, #16
+    b       .Lfail
+.Lfail_live_profile:
+    mov     w9, #19
 .Lfail:
     str     w9, [x20, #20]
     mov     w10, #2
@@ -445,7 +533,7 @@ kernel_entry:
     .quad 0
     .word 11
     .word 0
-    .quad 0x0a000000
+    .quad 0x0b000000
     .quad 0
     .quad 1
     .quad 0

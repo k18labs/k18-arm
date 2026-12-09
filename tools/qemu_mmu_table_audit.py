@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Decode and audit the test-only EL1 translation tables through QMP."""
 
 from __future__ import annotations
@@ -21,6 +22,14 @@ OUTPUT_ADDRESS_MASK = ((1 << MAX_PA_BITS) - 1) & -PAGE
 ROOT_SYMBOL = "k18_mmu_test_result"
 RESULT_MAGIC = 0x31545345544d3831
 RESULT_BYTES = 256
+MMU_OUTPUT_BYTES = 640
+MMU_OUTPUT_MAGIC = 0x31554D38314B
+MMU_OUTPUT_VERSION = 2
+MMU_AUTH_RECORD_VERSION = 1
+MMU_AUTH_COUNT_OFFSET = 88
+MMU_AUTH_RECORDS_OFFSET = 112
+MMU_AUTH_RECORD_BYTES = 16
+MMU_AUTH_MAX_RECORDS = 32
 
 
 def validate_virtual_range(start: int, end: int, va_bits: int = VA_BITS) -> None:
@@ -216,7 +225,9 @@ def decode_result(data: bytes) -> dict:
     result = dict(zip(names, values))
     pa_bits, parange, table_count, mapping_count = struct.unpack_from("<4I", data, 184)
     result.update(magic=magic, version=version, status=status, fixtures=fixtures,
-                  failure_stage=failure_stage, pa_bits=pa_bits, parange=parange,
+                  failure_stage=failure_stage,
+                  live_status=failure_stage if status == 1 else None,
+                  pa_bits=pa_bits, parange=parange,
                   table_count=table_count, mapping_count=mapping_count)
     result["sctlr"], = struct.unpack_from("<Q", data, 200)
     result["output_address"], = struct.unpack_from("<Q", data, 208)
@@ -227,9 +238,39 @@ def decode_result(data: bytes) -> dict:
     return result
 
 
+def decode_authorized_mmio(data: bytes) -> list[tuple[int, int]]:
+    """Decode the MMU builder's versioned, post-validation virtio authorization list."""
+    if len(data) != MMU_OUTPUT_BYTES:
+        raise ValueError("MMU output record has the wrong size")
+    magic, version, status = struct.unpack_from("<QII", data)
+    if magic != MMU_OUTPUT_MAGIC or version != MMU_OUTPUT_VERSION or status != 0:
+        raise ValueError("MMU output magic/version/status mismatch")
+    count, record_version = struct.unpack_from("<II", data, MMU_AUTH_COUNT_OFFSET)
+    if record_version != MMU_AUTH_RECORD_VERSION:
+        raise ValueError("MMU authorization record version mismatch")
+    if count > MMU_AUTH_MAX_RECORDS:
+        raise ValueError("MMU authorization count exceeds capacity")
+    records = []
+    intervals = []
+    for index in range(count):
+        base, size = struct.unpack_from("<QQ", data,
+                                        MMU_AUTH_RECORDS_OFFSET + index * MMU_AUTH_RECORD_BYTES)
+        round_pages(base, size)  # Keep the same wrap and page-range validation.
+        records.append((base, size))
+        intervals.append((base, base + size))
+    intervals.sort()
+    for previous, current in zip(intervals, intervals[1:]):
+        if current[0] < previous[1]:
+            raise ValueError("MMU authorization ranges overlap")
+    unused = data[MMU_AUTH_RECORDS_OFFSET + count * MMU_AUTH_RECORD_BYTES:]
+    if any(unused):
+        raise ValueError("MMU output contains noncanonical authorization padding")
+    return records
+
+
 def synthetic_map() -> bytes:
     """Independent encoding of the RAM + UART + virtio descriptor fixture."""
-    rows = ((7, 0x40000000, 65536), (11, 0x09000000, 1), (11, 0x0A000000, 1))
+    rows = ((7, 0x40000000, 65536), (11, 0x09000000, 1), (11, 0x0B000000, 1))
     data = bytearray(120)
     for index, (kind, start, pages) in enumerate(rows):
         struct.pack_into("<I", data, index * 40, kind)
@@ -283,7 +324,8 @@ def read_elf_loads(path: Path, kernel_base: int) -> list[tuple[int, int, str, bo
 
 
 def expected_mappings(extents: list[tuple[int, int]], result: dict,
-                       kernel: Path, boot_info: bytes, platform: bytes) -> list[dict]:
+                       kernel: Path, boot_info: bytes, platform: bytes,
+                       authorized_virtio: list[tuple[int, int]] = ()) -> list[dict]:
     expected: dict[int, dict] = {}
 
     def put(start: int, end: int, memory_type: str, permission: str,
@@ -320,6 +362,9 @@ def expected_mappings(extents: list[tuple[int, int]], result: dict,
     uart_base, uart_bytes = struct.unpack_from("<QQ", platform, 24)
     lo, hi = round_pages(uart_base, uart_bytes)
     put(lo, hi, "device", "rw", False)
+    for base, size in authorized_virtio:
+        lo, hi = round_pages(base, size)
+        put(lo, hi, "device", "rw", False)
     return sorted(expected.values(), key=lambda item: item["va"])
 
 
@@ -391,10 +436,11 @@ def _verify_tcr(result: dict) -> None:
 
 
 def audit_guest(qmp, directory: Path, result: dict, result_address: int,
-                kernel: Path) -> dict:
+                kernel: Path, expected_live_status: int = 3) -> dict:
     import qemu_memory_smoke as memory
     import qemu_mmio_map_probe
     import qemu_platform_smoke as platform
+    import qemu_mmu_smoke as mmu
 
     layout = __import__("check_kernel_elf").check_kernel_elf(kernel)
     symbol = platform.elf_symbol(kernel, "k18_mmu_test_result")
@@ -407,13 +453,14 @@ def audit_guest(qmp, directory: Path, result: dict, result_address: int,
                            f"base=0x{result['kernel_base']:x} symbol=0x{symbol:x} "
                            f"load_min=0x{layout.load_min_vaddr:x} "
                            f"boot_kernel=0x{boot_kernel_base:x}+0x{boot_kernel_bytes:x}")
-    if result["status"] != 1 or result["fixtures"] != 10:
+    if result["status"] != 1 or result["fixtures"] != 12:
         raise RuntimeError(f"MMU guest failed at stage {result['failure_stage']}: "
                            f"status={result['status']} fixtures={result['fixtures']} "
                            f"probe={result['probe_status']} actual=0x{result['probe_actual']:x} "
                            f"expected=0x{result['probe_expected']:x}")
-    if result["live_fdt_address"] or result["live_fdt_bytes"]:
-        raise RuntimeError("pinned AAVMF live FDT profile changed; strict checks require review")
+    live_profile = mmu.validate_live_fdt_expectation(
+        result["live_status"], result["live_fdt_address"], result["live_fdt_bytes"],
+        expected_live_status)
     _verify_tcr(result)
 
     (map_address, map_bytes, stride) = struct.unpack_from("<QQQ", boot_info, 16)
@@ -426,12 +473,13 @@ def audit_guest(qmp, directory: Path, result: dict, result_address: int,
     fdt = _read_physical(qmp, directory, fdt_address, fdt_bytes, "mmu-fdt.bin")
     platform_blob = _read_physical(qmp, directory, result["platform_out"], 1600,
                                    "mmu-platform.bin")
-    output_blob = _read_physical(qmp, directory, result["output_address"], 112,
+    output_blob = _read_physical(qmp, directory, result["output_address"], MMU_OUTPUT_BYTES,
                                  "mmu-output.bin")
     output_magic, = struct.unpack_from("<Q", output_blob)
     output_version, output_status = struct.unpack_from("<II", output_blob, 8)
-    if output_magic != 0x31554D38314B or output_version != 1 or output_status != 0:
+    if output_magic != MMU_OUTPUT_MAGIC or output_version != MMU_OUTPUT_VERSION or output_status != 0:
         raise RuntimeError("MMU output record is invalid")
+    authorized_virtio = decode_authorized_mmio(output_blob)
     root_pa, tcr, mair = struct.unpack_from("<QQQ", output_blob, 16)
     if (root_pa, tcr, mair) != (result["root_pa"], result["tcr"], result["mair"]):
         raise RuntimeError("guest result and MMU output record disagree")
@@ -481,8 +529,14 @@ def audit_guest(qmp, directory: Path, result: dict, result_address: int,
     discovered = platform.decode_platform_fdt(fdt)
     if ("pl011", 0x09000000, 0x1000) not in discovered:
         raise RuntimeError("independent FDT decoder did not find the expected PL011")
-    if ("virtio-mmio", 0x0A000000, 0x200) not in discovered:
+    discovered_virtio = [(base, size) for kind, base, size in discovered
+                         if kind == "virtio-mmio"]
+    if ("virtio-mmio", 0x0B000000, 0x200) not in discovered:
+        raise RuntimeError("independent FDT decoder did not find the alternate virtio fixture")
+    if not discovered_virtio:
         raise RuntimeError("independent FDT decoder did not find the expected virtio fixture")
+    if authorized_virtio != discovered_virtio:
+        raise RuntimeError("MMU authorization list differs from FDT virtio candidates")
     qemu_mmio_map_probe.prove_coverage(
         [(kind, base, size) for kind, base, size in discovered], report)
 
@@ -498,18 +552,20 @@ def audit_guest(qmp, directory: Path, result: dict, result_address: int,
     if len(actual_mappings) != result["mapping_count"]:
         raise RuntimeError(f"QMP leaf count {len(actual_mappings)} differs from guest "
                            f"mapping count {result['mapping_count']}")
-    expected = expected_mappings(expected_extents, result, kernel, boot_info, platform_blob)
+    expected = expected_mappings(expected_extents, result, kernel, boot_info, platform_blob,
+                                 authorized_virtio)
     compare_mapping_sets(expected, actual_mappings)
     mapping_vas = {item["va"] for item in actual_mappings}
     for guard_base in (0x7FF0000000, 0x7FF1000000):
         if guard_base in mapping_vas:
             raise RuntimeError(f"reserved unmapped guard window is mapped at 0x{guard_base:x}")
-    if 0x0A000000 in mapping_vas:
-        raise RuntimeError("FDT-recorded virtio window was unexpectedly mapped in Phase 2")
+    for base, _size in authorized_virtio:
+        if base not in mapping_vas:
+            raise RuntimeError(f"authorized virtio window is not mapped at 0x{base:x}")
     return {"table_pages": len(table_pages), "leaves": len(actual_mappings),
             "extents": expected_extents, "uart": (0x09000000, 0x1000),
-            "virtio_unmapped": True, "guard_holes": 2,
-            "live_profile": "FDT_MISSING (strict rejection)"}
+            "virtio_authorized": authorized_virtio, "guard_holes": 2,
+            "live_profile": live_profile}
 
 
 def boot(args) -> dict:
@@ -567,13 +623,15 @@ def boot(args) -> dict:
                 if result["status"] == 0:
                     time.sleep(0.05)
                     continue
-                evidence = audit_guest(qmp, directory, result, address, args.kernel)
+                evidence = audit_guest(qmp, directory, result, address, args.kernel,
+                                       args.expect_live_status)
                 if connection:
                     connection.close()
                 print(f"QMP translation tables: PASS; leaves={evidence['leaves']}; "
                       f"table_pages={evidence['table_pages']}; "
-                      f"guard_holes={evidence['guard_holes']}; virtio=unmapped; "
-                      f"live_AAVMF={evidence['live_profile']}")
+                      f"guard_holes={evidence['guard_holes']}; "
+                      f"virtio_authorized={len(evidence['virtio_authorized'])}; "
+                      f"live_firmware={evidence['live_profile']}")
                 return result
     if connection:
         connection.close()
@@ -589,6 +647,8 @@ def main() -> None:
     parser.add_argument("--qemu", default="qemu-system-aarch64")
     parser.add_argument("--firmware-code", type=Path, required=True)
     parser.add_argument("--firmware-vars", type=Path, required=True)
+    parser.add_argument("--expect-live-status", type=int, choices=(0, 3), default=3,
+                        help="require validated DTB status 0 or strict FDT_MISSING status 3")
     parser.add_argument("--timeout", type=float, default=40)
     args = parser.parse_args()
     try:

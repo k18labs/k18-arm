@@ -1,7 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
 import sys
 import struct
 import unittest
+import os
+import tempfile
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
@@ -13,13 +17,54 @@ from mk_platform_fixture import fixture_cases, render
 
 
 class PlatformActivationTests(unittest.TestCase):
+    def test_dma_coherency_fixtures_cover_authorization_and_malformed_ancestry(self):
+        cases = {entry[0]: entry for entry in fixture_cases()}
+        expected = {
+            "dma_coherent_direct": (0, 1),
+            "dma_coherent_ancestor": (0, 1),
+            "dma_coherent_repeated_ancestor": (0, 1),
+            "dma_interconnect_override": (0, 0),
+            "dma_interconnect_ancestor_override": (0, 0),
+            "dma_coherency_unknown": (0, 0),
+            "dma_noncoherent": (0, 0),
+            "dma_coherent_malformed_value": (5, 0),
+            "dma_coherent_duplicate": (5, 0),
+            "dma_coherency_conflict": (5, 0),
+            "dma_parent_out_of_range": (5, 0),
+            "dma_parent_cycle": (5, 0),
+        }
+        self.assertTrue(expected.keys() <= cases.keys())
+        for name, (status, coherent_mask) in expected.items():
+            with self.subTest(case=name):
+                self.assertEqual(cases[name][2], status)
+                self.assertEqual(cases[name][7], coherent_mask)
+
+    def test_wrapper_qemu_path_is_normalized_before_temp_cwd(self):
+        import qemu_platform_smoke as platform
+        original = Path.cwd()
+        with tempfile.TemporaryDirectory() as parent, tempfile.TemporaryDirectory() as child:
+            executable = Path(parent) / "fake-qemu"
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o755)
+            try:
+                os.chdir(parent)
+                with patch.dict(os.environ, {"K18_QEMU": "./fake-qemu"}):
+                    env = platform.wrapper_environment()
+                    os.chdir(child)
+                    self.assertEqual(Path(env["K18_QEMU"]), executable.resolve())
+                    self.assertTrue(Path(env["K18_QEMU"]).is_file())
+            finally:
+                os.chdir(original)
+
     def test_compact_assembly_fixture_matrix_is_reproducible(self):
         checked_in = ROOT / "src" / "arm64" / "platform_fixture.inc"
         self.assertEqual(checked_in.read_text(encoding="ascii"), render())
         self.assertEqual(
-            [(name, status) for name, _blob, status, _virtio, _reservations, _timer, _map
+            [(name, status) for name, _blob, status, _virtio, _reservations, _timer,
+             _map, _coherent_mask, _parent_corruption
              in fixture_cases()],
-            [("valid", 0), ("no_virtio", 0), ("unaligned_64bit_cells", 0),
+            [("valid", 0), ("alternate_virtio_base", 0),
+             ("no_virtio", 0), ("unaligned_64bit_cells", 0),
              ("no_pl011", 8), ("disabled_pl011", 8),
              ("duplicate_pl011", 8), ("malformed_reg", 5),
              ("malformed_interrupts", 5), ("duplicate_virtio", 8),
@@ -46,7 +91,16 @@ class PlatformActivationTests(unittest.TestCase):
              ("missing_bus_ranges", 8), ("one_cell_identity_bus", 0),
              ("disabled_identity_bus", 8), ("reservation_list_overflow", 8),
              ("device_bus_zero_address_cells", 8), ("device_bus_three_address_cells", 8),
-             ("device_bus_zero_size_cells", 8)],
+             ("device_bus_zero_size_cells", 8),
+             ("dma_coherent_direct", 0), ("dma_coherent_ancestor", 0),
+             ("dma_coherent_repeated_ancestor", 0),
+             ("dma_interconnect_override", 0),
+             ("dma_interconnect_ancestor_override", 0),
+             ("dma_coherency_unknown", 0), ("dma_noncoherent", 0),
+             ("dma_coherent_malformed_value", 5),
+             ("dma_coherent_duplicate", 5),
+             ("dma_coherency_conflict", 5),
+             ("dma_parent_out_of_range", 5), ("dma_parent_cycle", 5)],
         )
 
     def test_live_profile_decoder_rejects_unsupported_consumed_cell_counts(self):
@@ -60,8 +114,41 @@ class PlatformActivationTests(unittest.TestCase):
             with self.subTest(case=name), self.assertRaisesRegex(ValueError, error):
                 qemu_platform_smoke.decode_platform_fdt(cases[name])
 
+    def test_independent_dma_coherency_decoder_uses_only_candidate_ancestry(self):
+        fixtures = {name: blob for name, blob, *_ in fixture_cases()}
+        expected_masks = {
+            "dma_coherent_direct": 1,
+            "dma_coherent_ancestor": 1,
+            "dma_coherent_repeated_ancestor": 1,
+            "dma_interconnect_override": 0,
+            "dma_interconnect_ancestor_override": 0,
+            "dma_coherency_unknown": 0,
+            "dma_noncoherent": 0,
+        }
+        for name, expected in expected_masks.items():
+            with self.subTest(case=name):
+                nodes = qemu_platform_smoke._decode_fdt_nodes(fixtures[name])
+                self.assertEqual(qemu_platform_smoke._decode_dma_coherent_mask(nodes), expected)
+        ancestor_override_nodes = qemu_platform_smoke._decode_fdt_nodes(
+            fixtures["dma_interconnect_ancestor_override"])
+        virtio = next(node for node in ancestor_override_nodes
+                      if node["props"].get("compatible") == b"virtio,mmio\0")
+        self.assertNotIn("interconnects", virtio["props"])
+        self.assertNotIn("interconnect-names", virtio["props"])
+        bus = ancestor_override_nodes[virtio["parent"]]
+        self.assertEqual(bus["props"].get("interconnect-names"), b"dma-mem\0")
+        for name, error in (
+            ("dma_coherent_malformed_value", "zero-length marker"),
+            ("dma_coherency_conflict", "conflicting DMA coherency"),
+            ("dma_coherent_duplicate", "duplicate FDT property"),
+        ):
+            with self.subTest(case=name), self.assertRaisesRegex(ValueError, error):
+                nodes = qemu_platform_smoke._decode_fdt_nodes(fixtures[name])
+                qemu_platform_smoke._decode_dma_coherent_mask(nodes)
+
     def test_fixture_has_valid_64bit_reg_at_four_mod_eight_offset(self):
-        fixtures = dict((name, blob) for name, blob, _status, _virtio, _reservations, _timer, _map
+        fixtures = dict((name, blob) for name, blob, _status, _virtio, _reservations, _timer,
+                        _map, _coherent_mask, _parent_corruption
                         in fixture_cases())
         uart_reg = struct.pack(">QQ", 0x09000000, 0x1000)
         offset = fixtures["unaligned_64bit_cells"].index(uart_reg)
@@ -181,6 +268,7 @@ class PlatformActivationTests(unittest.TestCase):
             )
         ))
         output = bytearray(1600)
+        struct.pack_into("<I", output, 8, 2)
         struct.pack_into("<I", output, 16, 7)
         struct.pack_into("<QQ", output, 24, 0x09000000, 0x1000)
         struct.pack_into("<I", output, 40, 1)

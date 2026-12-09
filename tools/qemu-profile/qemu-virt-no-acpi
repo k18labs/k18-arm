@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Run QEMU's pinned virt-10.2 profile with ACPI disabled for strict DTB tests."""
+
+import os
+import shutil
+import sys
+
+
+def main():
+    qemu = os.environ.get("K18_QEMU_SYSTEM_AARCH64", "qemu-system-aarch64")
+    executable = shutil.which(qemu)
+    if executable is None:
+        raise SystemExit(f"QEMU executable not found: {qemu}")
+
+    args = sys.argv[1:]
+    if args == ["--version"]:
+        os.execv(executable, [executable, *args])
+
+    machine_indexes = [index for index, arg in enumerate(args[:-1]) if arg == "-machine"]
+    if len(machine_indexes) != 1:
+        raise SystemExit("expected exactly one -machine option")
+
+    index = machine_indexes[0]
+    parts = args[index + 1].split(",")
+    if parts[0] not in ("virt", "virt-10.2"):
+        raise SystemExit(f"expected QEMU virt-10.2 machine, received {parts[0]!r}")
+    acpi_options = [part for part in parts[1:] if part.startswith("acpi=")]
+    if acpi_options and acpi_options != ["acpi=off"]:
+        raise SystemExit("this profile requires acpi=off")
+    options = [part for part in parts[1:] if not part.startswith("acpi=")]
+    args[index + 1] = ",".join(["virt-10.2", "acpi=off", *options])
+    os.execv(executable, [executable, *args])
+
+
+if __name__ == "__main__":
+    main()

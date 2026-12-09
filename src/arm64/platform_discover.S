@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "boot_abi.inc"
 #include "phase2_fdt_abi.inc"
 #include "phase2_platform_abi.inc"
@@ -272,6 +273,16 @@ k18_platform_discover:
     cmp     w0, #2
     b.eq    .Ldiscover_bad_fdt
     cbz     w0, .Lnode_next
+    // DMA coherency is a separate bounded proof over this candidate's own
+    // parent chain. An absent/noncoherent declaration leaves its mask bit
+    // clear; it never blocks read-only platform discovery by itself.
+    mov     x0, x19
+    mov     w1, w26
+    mov     x2, x22
+    bl      .Lnode_dma_coherent
+    cmp     w0, #2
+    b.eq    .Ldiscover_bad_fdt
+    str     w0, [sp, #124]
     mov     x0, x19
     mov     w1, w26
     mov     x2, x22
@@ -286,6 +297,14 @@ k18_platform_discover:
     ldr     w9, [x21, #K18_PLATFORM_OUT_VIRTIO_COUNT]
     cmp     w9, #K18_PLATFORM_MAX_VIRTIO
     b.hs    .Ldiscover_unsupported
+    ldr     w10, [sp, #124]
+    cbz     w10, .Lvirtio_coherent_bit_done
+    ldr     x11, [x21, #K18_PLATFORM_OUT_VIRTIO_COHERENT_MASK]
+    mov     x12, #1
+    lsl     x12, x12, x9
+    orr     x11, x11, x12
+    str     x11, [x21, #K18_PLATFORM_OUT_VIRTIO_COHERENT_MASK]
+.Lvirtio_coherent_bit_done:
     add     x3, x21, #K18_PLATFORM_OUT_VIRTIO_OFFSET
     add     x3, x3, x9, lsl #4
     mov     x27, x3
@@ -301,14 +320,12 @@ k18_platform_discover:
     ldr     x11, [x3, #8]
     adds    x12, x10, x11
     b.cs    .Ldiscover_bad_fdt
-    ldr     x13, =0x0a000000
-    cmp     x10, x13
-    b.lo    .Ldiscover_unsupported
+    // Keep candidate addresses inside the supported 39-bit physical/VA
+    // aperture before retaining them for later EFI-map authorization.
+    lsr     x13, x12, #39
+    cbnz    x13, .Ldiscover_unsupported
     cmp     x11, #0x200
     b.ne    .Ldiscover_unsupported
-    ldr     x13, =0x0a004000
-    cmp     x12, x13
-    b.hi    .Ldiscover_unsupported
     mov     x0, x19
     mov     w1, w26
     mov     x2, x22
@@ -646,6 +663,123 @@ k18_platform_discover:
     ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #64
+    ret
+
+// Resolve DMA coherency only along the candidate's validated node-to-root
+// chain. Repeated zero-length markers of the same kind on different ancestor
+// nodes are accepted; duplicate properties on one node and contradictions
+// fail closed. Returns w0=1 coherent, 0 unknown/noncoherent, 2 malformed.
+.Lnode_dma_coherent:
+    stp     x29, x30, [sp, #-80]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    mov     x19, x0
+    mov     w20, w1
+    mov     x21, x2
+    ldr     w22, [x19, #K18_FDT_WS_NODE_COUNT]
+    cbz     w22, .Ldma_bad
+    cmp     w20, w22
+    b.hs    .Ldma_bad
+    mov     w23, wzr                    // coherent marker observed
+    mov     w24, wzr                    // noncoherent marker observed
+    mov     w25, wzr                    // bounded ancestry steps
+    mov     w26, wzr                    // unsupported DMA-interconnect override
+.Ldma_ancestry:
+    cmp     w25, w22
+    b.hs    .Ldma_bad
+    // Linux may select an interconnect phandle as the DMA parent. Until K18
+    // validates that phandle chain, structural-parent coherence is unknown.
+    mov     x0, x19
+    mov     w1, w20
+    mov     x2, x21
+    adr     x3, .Linterconnects_name
+    mov     w4, #13
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Ldma_bad
+    cbz     w1, .Ldma_check_interconnect_names
+    mov     w26, #1
+.Ldma_check_interconnect_names:
+    mov     x0, x19
+    mov     w1, w20
+    mov     x2, x21
+    adr     x3, .Linterconnect_names_name
+    mov     w4, #18
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Ldma_bad
+    cbz     w1, .Ldma_check_markers
+    mov     w26, #1
+.Ldma_check_markers:
+    // A marker must be a zero-length boolean property. .Lfind_property
+    // rejects duplicate names within one node.
+    mov     x0, x19
+    mov     w1, w20
+    mov     x2, x21
+    adr     x3, .Ldma_coherent_name
+    mov     w4, #12
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Ldma_bad
+    cbz     w1, .Ldma_check_noncoherent
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cbnz    w9, .Ldma_bad
+    mov     w23, #1
+.Ldma_check_noncoherent:
+    mov     x0, x19
+    mov     w1, w20
+    mov     x2, x21
+    adr     x3, .Ldma_noncoherent_name
+    mov     w4, #15
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Ldma_bad
+    cbz     w1, .Ldma_check_conflict
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cbnz    w9, .Ldma_bad
+    mov     w24, #1
+.Ldma_check_conflict:
+    and     w9, w23, w24
+    cbnz    w9, .Ldma_bad              // coherent and noncoherent conflict
+    // Follow only the parser-generated parent field. Validate bounds at
+    // every step and require root termination at the sentinel.
+    add     x9, x19, #K18_FDT_WS_NODES_OFFSET_VALUE
+    mov     w10, w20
+    lsl     x10, x10, #5
+    add     x9, x9, x10
+    ldr     w10, [x9, #K18_FDT_NODE_PARENT]
+    cbnz    w20, .Ldma_nonroot
+    cmn     w10, #1
+    b.ne    .Ldma_bad
+    cbnz    w26, .Ldma_unknown
+    cbnz    w23, .Ldma_coherent
+    mov     w0, wzr
+    b       .Ldma_return
+.Ldma_nonroot:
+    cmp     w10, w22
+    b.hs    .Ldma_bad
+    cmp     w10, w20
+    b.eq    .Ldma_bad                  // reject self-parent cycles directly
+    mov     w20, w10
+    add     w25, w25, #1
+    b       .Ldma_ancestry
+.Ldma_coherent:
+    mov     w0, #1
+    b       .Ldma_return
+.Ldma_unknown:
+    mov     w0, wzr
+    b       .Ldma_return
+.Ldma_bad:
+    mov     w0, #2
+.Ldma_return:
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #80
     ret
 
 // x0=workspace, w1=node, x2=blob, x3=compatible bytes, w4=length.
@@ -1394,6 +1528,10 @@ k18_platform_discover:
 .Lreserved_memory_name: .ascii "reserved-memory"
 .Lranges_name: .asciz "ranges"
 .Lsize_property_name: .asciz "size"
+.Ldma_coherent_name: .asciz "dma-coherent"
+.Ldma_noncoherent_name: .asciz "dma-noncoherent"
+.Linterconnects_name: .asciz "interconnects"
+.Linterconnect_names_name: .asciz "interconnect-names"
 .Ldisabled_string: .asciz "disabled"
 .Lokay_string: .asciz "okay"
 .Lok_string: .asciz "ok"

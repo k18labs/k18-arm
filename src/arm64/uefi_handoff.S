@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "boot_abi.inc"
 #ifdef K18_CLOCK_TEST
 #include "clock_test_abi.inc"
@@ -20,6 +21,7 @@
     .equ FILE_GET_INFO, 64
     .equ EFI_LOADER_CODE, 1
     .equ EFI_LOADER_DATA, 2
+    .equ EFI_ACPI_RECLAIM_MEMORY, 9
     .equ MAP_INITIAL, 65536
     .equ MAP_MAX, 1048576
     .equ INFO_CAPACITY, 1024
@@ -703,7 +705,7 @@ copy_fdt_header_bounded:
     cbz     x25, .Lfdt_done
     mov     x0, x25
     mov     x1, #40
-    mov     x2, #1
+    mov     x2, #2                    // A DTB configuration-table source must be ACPI reclaim memory.
     bl      readable_range
     cbnz    x0, .Lfdt_invalid
     ldr     w9, [x25]                 // Big-endian flattened device tree header.
@@ -720,7 +722,7 @@ copy_fdt_header_bounded:
     b.hi    .Lfdt_invalid
     mov     x0, x25
     mov     x1, x27
-    mov     x2, #0
+    mov     x2, #2
     bl      readable_range
     cbnz    x0, .Lfdt_invalid
     add     x2, x27, #4095
@@ -743,7 +745,8 @@ copy_fdt_header_bounded:
     addr    x1, msg_fdt_failed
     b       .Lset_failure
 
-// Cover [x0,x0+x1) with readable RAM. x2 != 0 requires one descriptor.
+// Cover [x0,x0+x1) with readable memory. x2=1 requires one descriptor;
+// x2=2 requires only EFI_ACPI_RECLAIM_MEMORY (adjacent descriptors are okay).
 // Maps need not be sorted. Scan every descriptor at each covered boundary,
 // including overlaps, so an overlapping non-RAM entry rejects.
 readable_range:
@@ -772,6 +775,12 @@ readable_range:
     cmp     x10, x4
     b.ls    .Lnext_descriptor
     ldr     w11, [x5]
+    cmp     x2, #2
+    b.ne    .Lreadable_type
+    cmp     w11, #EFI_ACPI_RECLAIM_MEMORY
+    b.ne    .Lunreadable
+    b       .Lram
+.Lreadable_type:
     sub     w12, w11, #1               // Loader, boot/runtime services and conventional RAM.
     cmp     w12, #6
     b.ls    .Lram
@@ -789,7 +798,8 @@ readable_range:
     b.lo    .Ldescriptor
     cmp     x8, x3
     b.hs    .Lreadable
-    cbnz    x2, .Lunreadable
+    cmp     x2, #1
+    b.eq    .Lunreadable
     cmp     x8, x4
     b.ls    .Lunreadable               // No descriptor covers the next byte.
     mov     x4, x8

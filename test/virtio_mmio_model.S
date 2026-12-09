@@ -19,6 +19,7 @@
 .equ MODEL_CTRL_Q1_REG_MASK,         560
 .equ MODEL_CTRL_READ_COUNT,          568
 .equ MODEL_CTRL_WRITE_COUNT,         572
+.equ MODEL_CTRL_RESET_STUCK_LATE,    576
 
 // Bare-metal QEMU test entry. Every register transaction goes through the
 // RAM-backed callbacks below; this image has no live virtio MMIO path.
@@ -54,6 +55,21 @@ _start:
     ldr     x0, =msg_fail_completion
     b       test_fail
 3:
+    bl      test_probe_rx_completion
+    cbz     x0, 17f
+    ldr     x0, =msg_fail_probe_rx
+    b       test_fail
+17:
+    bl      test_probe_rx_header
+    cbz     x0, 18f
+    ldr     x0, =msg_fail_probe_rx_header
+    b       test_fail
+18:
+    bl      test_queue_submit
+    cbz     x0, 19f
+    ldr     x0, =msg_fail_queue_submit
+    b       test_fail
+19:
     bl      test_bad_identity_disables
     cbz     x0, 4f
     ldr     x0, =msg_fail_identity
@@ -104,6 +120,11 @@ _start:
     ldr     x0, =msg_fail_auth_gate
     b       test_fail
 14:
+    bl      test_runtime_reset
+    cbz     x0, 17f
+    ldr     x0, =msg_fail_reset_api
+    b       test_fail
+17:
     ldr     x0, =msg_pass
     bl      semihost_write0
     mov     x0, #0x20             // SYS_EXIT_EXTENDED
@@ -124,6 +145,26 @@ semihost_write0:
     mov     x1, x0
     mov     x0, #4                  // SYS_WRITE0
     hlt     #0xf000
+    ret
+
+// The guarded-submit vectors use two scripted physical-counter samples.
+.global k18_clock_read
+k18_clock_read:
+    adrp    x9, submit_clock_script
+    add     x9, x9, :lo12:submit_clock_script
+    ldr     w10, [x9]
+    cbz     w10, .Lsubmit_clock_default
+    ldr     w10, [x9, #4]
+    add     w11, w10, #1
+    str     w11, [x9, #4]
+    cbnz    w10, .Lsubmit_clock_second
+    ldr     x0, [x9, #8]
+    ret
+.Lsubmit_clock_second:
+    ldr     x0, [x9, #16]
+    ret
+.Lsubmit_clock_default:
+    mov     x0, #1
     ret
 
 test_invalid_argument_clears_state:
@@ -486,6 +527,380 @@ test_completion_validation:
     ldp     x29, x30, [sp], #16
     ret
 
+// Verify that the release is on the expected full page. Deliberately fail a
+// release when requested so the same model exercises submit failure atomicity.
+.global k18_dma_shared_write_release
+k18_dma_shared_write_release:
+    cbnz    x1, .Lmodel_release_fail
+    cmp     x2, #K18_DMA_PAGE_BYTES
+    b.ne    .Lmodel_release_fail
+    ldr     x9, [x0, #K18_DMA_REC_BASE]
+    adrp    x10, submit_avail
+    add     x10, x10, :lo12:submit_avail
+    cmp     x9, x10
+    b.ne    .Lmodel_release_fail
+    ldr     w9, [x0, #K18_DMA_REC_LINE_BYTES]
+    cmp     w9, #64
+    b.ne    .Lmodel_release_fail
+    dmb     oshst
+    mov     x0, xzr
+    ret
+.Lmodel_release_fail:
+    mov     x0, #K18_DMA_STATUS_RECORD
+    ret
+
+.macro SUBMIT_CASE id, status, base=x20, record=x21
+    mov     x0, x19
+    mov     x1, #\id
+    mov     x2, \base
+    mov     x3, \record
+    bl      k18_virtio_queue_submit
+    cmp     x0, #\status
+    b.ne    .Lsubmit_test_fail
+.endm
+
+test_queue_submit:
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    bl      queue_test_prepare
+    cbnz    x0, .Lsubmit_test_fail
+    adr     x19, submit_queue
+    adrp    x20, submit_avail
+    add     x20, x20, :lo12:submit_avail
+    adr     x21, k18_dma_state
+    add     x21, x21, #(K18_DMA_RECORDS_OFFSET + K18_DMA_RECORD_BYTES)
+    str     x20, [x21, #K18_DMA_REC_BASE]
+    mov     w9, #4                 // CPU writer, device reader.
+    str     w9, [x21, #K18_DMA_REC_OWNER]
+    adr     x22, submit_owners
+    adr     x23, submit_capacities
+    stp     x22, x23, [x19, #K18_VMIO_Q_OWNERS]
+    mov     w9, #4
+    strh    w9, [x19, #K18_VMIO_Q_SIZE]
+    mov     w9, #128
+    str     w9, [x23, #4]          // ID 1 is configured, ID 0 has zero capacity.
+    mov     w24, #0xbeef
+    strh    w24, [x20, #4]
+
+    // Invalid ID/capacity, foreign ring base, forged record and late release
+    // failure must leave both indices, the ring slot and ledger intact.
+    SUBMIT_CASE 4, K18_VMIO_ERR_QUEUE
+    SUBMIT_CASE 0, K18_VMIO_ERR_LENGTH
+    add     x9, x20, #4
+    SUBMIT_CASE 1, K18_VMIO_ERR_OWNER, x9
+    add     x9, x21, #8
+    SUBMIT_CASE 1, K18_VMIO_ERR_OWNER, x20, x9
+    str     wzr, [x21, #K18_DMA_REC_LINE_BYTES]
+    SUBMIT_CASE 1, K18_VMIO_ERR_OWNER
+    mov     w9, #64
+    str     w9, [x21, #K18_DMA_REC_LINE_BYTES]
+    ldr     w9, [x20]
+    cbnz    w9, .Lsubmit_test_fail
+    ldr     w9, [x19, #K18_VMIO_Q_OUTSTANDING]
+    cbnz    w9, .Lsubmit_test_fail
+    ldrb    w9, [x22, #1]
+    cbnz    w9, .Lsubmit_test_fail
+    ldrh    w9, [x20, #4]
+    cmp     w9, w24
+    b.ne    .Lsubmit_test_fail
+
+    SUBMIT_CASE 1, K18_VMIO_OK
+    ldrh    w9, [x20, #2]
+    cmp     w9, #1
+    b.ne    .Lsubmit_test_fail
+    ldrh    w9, [x20, #4]
+    cmp     w9, #1
+    b.ne    .Lsubmit_test_fail
+    ldrb    w9, [x22, #1]
+    cmp     w9, #1
+    b.ne    .Lsubmit_test_fail
+    SUBMIT_CASE 1, K18_VMIO_ERR_OWNER
+    mov     x0, x19
+    mov     x1, #1
+    mov     x2, #1
+    mov     x3, #129
+    bl      k18_virtio_queue_complete
+    cmp     x0, #K18_VMIO_ERR_LENGTH
+    b.ne    .Lsubmit_test_fail
+    SUBMIT_CASE 1, K18_VMIO_ERR_OWNER
+    mov     x0, x19
+    mov     x1, #1
+    mov     x2, #1
+    mov     x3, #128
+    bl      k18_virtio_queue_complete
+    cbnz    x0, .Lsubmit_test_fail
+    SUBMIT_CASE 1, K18_VMIO_OK
+    ldrh    w9, [x20, #2]
+    cmp     w9, #2
+    b.ne    .Lsubmit_test_fail
+    ldrh    w9, [x20, #6]
+    cmp     w9, #1
+    b.ne    .Lsubmit_test_fail
+
+    // Emulate a full ring with next_avail=2, last_used=65534 and no free slots.
+    mov     w9, #0xfffe
+    strh    w9, [x19, #K18_VMIO_Q_LAST_USED]
+    mov     w9, #4
+    strh    w9, [x19, #K18_VMIO_Q_OUTSTANDING]
+    str     w9, [x23]
+    SUBMIT_CASE 0, K18_VMIO_ERR_OWNER
+    ldrh    w9, [x20, #2]
+    cmp     w9, #2
+    b.ne    .Lsubmit_test_fail
+
+    // Reset the model to an empty queue at 65535. Its next slot is 3.
+    mov     w9, #0xffff
+    strh    w9, [x19, #K18_VMIO_Q_LAST_USED]
+    strh    w9, [x19, #6]
+    strh    w9, [x20, #2]
+    strh    wzr, [x19, #K18_VMIO_Q_OUTSTANDING]
+    strb    wzr, [x22, #1]
+    SUBMIT_CASE 1, K18_VMIO_OK
+    ldrh    w9, [x20, #2]
+    cbnz    w9, .Lsubmit_test_fail
+    ldrh    w9, [x19, #6]
+    cbnz    w9, .Lsubmit_test_fail
+    ldrh    w9, [x20, #10]
+    cmp     w9, #1
+    b.ne    .Lsubmit_test_fail
+
+    // A successful guarded submit samples a nonzero physical counter twice
+    // and must return VMIO_OK rather than leaking CNTVCT in x0.
+    strh    wzr, [x19, #K18_VMIO_Q_LAST_USED]
+    strh    wzr, [x19, #K18_VMIO_Q_NEXT_AVAIL]
+    strh    wzr, [x19, #K18_VMIO_Q_OUTSTANDING]
+    strh    wzr, [x20, #2]
+    strb    wzr, [x22, #1]
+    adrp    x9, guarded_deadline
+    add     x9, x9, :lo12:guarded_deadline
+    mov     x10, #2
+    str     x10, [x9]
+    adrp    x12, submit_clock_script
+    add     x12, x12, :lo12:submit_clock_script
+    mov     w13, #1
+    str     w13, [x12]
+    str     wzr, [x12, #4]
+    mov     x13, #1
+    stp     x13, x13, [x12, #8]
+    mov     x0, x19
+    mov     x1, #1
+    mov     x2, x20
+    mov     x3, x21
+    mov     x4, x9
+    bl      k18_virtio_queue_submit_guarded
+    cmp     x0, #K18_VMIO_OK
+    b.ne    .Lsubmit_test_fail
+    ldrh    w9, [x20, #2]
+    cmp     w9, #1
+    b.ne    .Lsubmit_test_fail
+    adrp    x12, submit_clock_script
+    add     x12, x12, :lo12:submit_clock_script
+    ldr     w9, [x12, #4]
+    cmp     w9, #2
+    b.ne    .Lsubmit_test_fail
+
+    // Reset, then cross expiry only after software owner/count/NEXT_AVAIL
+    // updates: early sample is deadline-1, final pre-avail.idx sample is deadline.
+    strh    wzr, [x19, #K18_VMIO_Q_LAST_USED]
+    strh    wzr, [x19, #K18_VMIO_Q_NEXT_AVAIL]
+    strh    wzr, [x19, #K18_VMIO_Q_OUTSTANDING]
+    strh    wzr, [x20, #2]
+    mov     w13, #0xbeef
+    strh    w13, [x20, #4]
+    strb    wzr, [x22, #1]
+    str     wzr, [x12, #4]
+    ldr     x13, =1
+    str     x13, [x12, #8]
+    mov     x13, #2
+    str     x13, [x12, #16]
+    adrp    x9, guarded_deadline
+    add     x9, x9, :lo12:guarded_deadline
+    adrp    x12, submit_clock_script
+    add     x12, x12, :lo12:submit_clock_script
+    mov     x0, x19
+    mov     x1, #1
+    mov     x2, x20
+    mov     x3, x21
+    mov     x4, x9
+    bl      k18_virtio_queue_submit_guarded
+    cmp     x0, #K18_VMIO_ERR_TIMEOUT
+    b.ne    .Lsubmit_test_fail
+    adrp    x12, submit_clock_script
+    add     x12, x12, :lo12:submit_clock_script
+    ldr     w9, [x12, #4]
+    cmp     w9, #2
+    b.ne    .Lsubmit_test_fail
+    ldrh    w9, [x20, #2]
+    cbnz    w9, .Lsubmit_test_fail
+    ldrh    w9, [x19, #K18_VMIO_Q_NEXT_AVAIL]
+    cbnz    w9, .Lsubmit_test_fail
+    ldrh    w9, [x19, #K18_VMIO_Q_OUTSTANDING]
+    cbnz    w9, .Lsubmit_test_fail
+    ldrb    w9, [x22, #1]
+    cbnz    w9, .Lsubmit_test_fail
+    ldrh    w9, [x20, #4]
+    mov     w13, #0xbeef
+    cmp     w9, w13
+    b.ne    .Lsubmit_test_fail
+    str     wzr, [x12]
+    mov     x0, xzr
+    b       .Lsubmit_test_return
+.Lsubmit_test_fail:
+    mov     x0, #1
+.Lsubmit_test_return:
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    ret
+
+#include "virtio_hw_probe_rx.inc"
+
+.macro RX_HEADER_CASE buffers, bytes, expected
+    mov     w9, #\buffers
+    strh    w9, [sp, #(16 + K18_PROBE_VNET_NUM_BUFFERS)]
+    add     x0, sp, #16
+    mov     x1, #\bytes
+    bl      k18_probe_validate_rx_header
+    cmp     x0, #\expected
+    b.ne    .Lrx_header_model_fail
+.endm
+
+test_probe_rx_header:
+    stp     x29, x30, [sp, #-32]!
+    mov     x29, sp
+    stp     xzr, xzr, [sp, #16]
+    RX_HEADER_CASE 1, K18_PROBE_VNET_HEADER, K18_VMIO_OK
+    RX_HEADER_CASE 0, K18_PROBE_VNET_HEADER, K18_VMIO_ERR_QUEUE
+    RX_HEADER_CASE 2, K18_PROBE_VNET_HEADER, K18_VMIO_ERR_QUEUE
+    RX_HEADER_CASE 256, K18_PROBE_VNET_HEADER, K18_VMIO_ERR_QUEUE
+    RX_HEADER_CASE 1, (K18_PROBE_VNET_HEADER-1), K18_VMIO_ERR_LENGTH
+    mov     w9, #1
+    strb    w9, [sp, #16]            // Unnegotiated checksum flag.
+    RX_HEADER_CASE 1, K18_PROBE_VNET_HEADER, K18_VMIO_ERR_QUEUE
+    mov     x0, xzr
+    b       .Lrx_header_model_return
+.Lrx_header_model_fail:
+    mov     x0, #1
+.Lrx_header_model_return:
+    ldp     x29, x30, [sp], #32
+    ret
+
+// The helper under test calls the real queue ledger. This DMA test double
+// verifies that only a successful completion selects the right full page.
+k18_dma_for_cpu_read:
+    cbnz    x1, .Lrx_model_bad_dma
+    cmp     x2, #K18_DMA_PAGE_BYTES
+    b.ne    .Lrx_model_bad_dma
+    ldr     w9, [x0, #K18_DMA_REC_OWNER]
+    cmp     w9, #K18_DMA_OWNER_DEVICE_WRITE
+    b.ne    .Lrx_model_bad_dma
+    str     wzr, [x0, #K18_DMA_REC_OWNER]
+    mov     x0, xzr
+    ret
+.Lrx_model_bad_dma:
+    mov     x0, #K18_DMA_STATUS_OWNERSHIP
+    ret
+
+.macro RX_MODEL_CASE index, id, length, expected
+    mov     x0, x19
+    mov     x1, x20
+    mov     w2, #\index
+    mov     w3, #\id
+    mov     w4, #\length
+    bl      k18_probe_complete_rx
+    cmp     x0, #\expected
+    b.ne    .Lrx_model_fail
+.endm
+
+test_probe_rx_completion:
+    stp     x29, x30, [sp, #-32]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    adrp    x19, probe_rx_queue
+    add     x19, x19, :lo12:probe_rx_queue
+    adrp    x20, probe_rx_record
+    add     x20, x20, :lo12:probe_rx_record
+    mov     w9, #K18_DMA_OWNER_DEVICE_WRITE
+    str     w9, [x20, #K18_DMA_REC_OWNER]
+    ldr     x9, =0x40200000
+    str     x9, [x20, #K18_DMA_REC_BASE]
+
+    mov     w9, #8
+    strh    w9, [x19, #K18_VMIO_Q_SIZE]
+    adrp    x9, probe_rx_owners
+    add     x9, x9, :lo12:probe_rx_owners
+    str     x9, [x19, #K18_VMIO_Q_OWNERS]
+    adrp    x9, probe_rx_capacities
+    add     x9, x9, :lo12:probe_rx_capacities
+    mov     w10, #K18_PROBE_RX_CAPACITY
+    str     w10, [x9]
+    str     x9, [x19, #K18_VMIO_Q_CAPACITIES]
+    mov     x0, x19
+    mov     x1, xzr
+    bl      k18_virtio_queue_publish
+    cbnz    x0, .Lrx_model_fail
+    RX_MODEL_CASE 0, 0, 322, K18_VMIO_ERR_INDEX
+    RX_MODEL_CASE 2, 0, 322, K18_VMIO_ERR_INDEX
+    RX_MODEL_CASE 1, 1, 322, K18_VMIO_ERR_INDEX
+    RX_MODEL_CASE 1, 8, 322, K18_VMIO_ERR_INDEX
+    RX_MODEL_CASE 1, 0, (K18_PROBE_RX_CAPACITY+1), K18_VMIO_ERR_LENGTH
+    RX_MODEL_CASE 1, 0, (K18_PROBE_RX_MIN-1), K18_VMIO_ERR_LENGTH
+    ldr     w9, [x20, #K18_DMA_REC_OWNER]
+    cmp     w9, #K18_DMA_OWNER_DEVICE_WRITE
+    b.ne    .Lrx_model_fail
+    ldrh    w9, [x19, #K18_VMIO_Q_LAST_USED]
+    cbnz    w9, .Lrx_model_fail
+    ldrh    w9, [x19, #K18_VMIO_Q_OUTSTANDING]
+    cmp     w9, #1
+    b.ne    .Lrx_model_fail
+
+    RX_MODEL_CASE 1, 0, 322, K18_VMIO_OK
+    ldr     x9, [x20, #K18_DMA_REC_BASE]
+    cmp     x1, x9
+    b.ne    .Lrx_model_fail
+    cmp     x2, #322
+    b.ne    .Lrx_model_fail
+    ldr     w9, [x20, #K18_DMA_REC_OWNER]
+    cbnz    w9, .Lrx_model_fail
+    RX_MODEL_CASE 1, 0, 322, K18_VMIO_ERR_INDEX
+
+    // Repost the same descriptor and ensure a stale completion cannot return
+    // the freshly device-owned buffer to the CPU.
+    mov     w9, #K18_DMA_OWNER_DEVICE_WRITE
+    str     w9, [x20, #K18_DMA_REC_OWNER]
+    mov     x0, x19
+    mov     x1, xzr
+    bl      k18_virtio_queue_publish
+    cbnz    x0, .Lrx_model_fail
+    RX_MODEL_CASE 1, 0, 322, K18_VMIO_ERR_INDEX
+    RX_MODEL_CASE 3, 0, 322, K18_VMIO_ERR_INDEX
+    ldr     w9, [x20, #K18_DMA_REC_OWNER]
+    cmp     w9, #K18_DMA_OWNER_DEVICE_WRITE
+    b.ne    .Lrx_model_fail
+    RX_MODEL_CASE 2, 0, 322, K18_VMIO_OK
+    ldr     x9, [x20, #K18_DMA_REC_BASE]
+    cmp     x1, x9
+    b.ne    .Lrx_model_fail
+    ldr     w9, [x20, #K18_DMA_REC_OWNER]
+    cbnz    w9, .Lrx_model_fail
+    ldrh    w9, [x19, #K18_VMIO_Q_LAST_USED]
+    cmp     w9, #2
+    b.ne    .Lrx_model_fail
+    ldrh    w9, [x19, #K18_VMIO_Q_OUTSTANDING]
+    cbnz    w9, .Lrx_model_fail
+    mov     x0, xzr
+    b       .Lrx_model_return
+.Lrx_model_fail:
+    mov     x0, #1
+.Lrx_model_return:
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+
 test_bad_identity_disables:
     stp     x29, x30, [sp, #-16]!
     mov     x29, sp
@@ -647,6 +1062,120 @@ test_reset_deadline_disables:
     mov     x0, #1
 .Ldeadline_done:
     ldp     x29, x30, [sp], #16
+    ret
+
+test_runtime_reset:
+    stp     x29, x30, [sp, #-32]!
+    mov     x29, sp
+    str     x20, [sp, #16]
+    bl      queue_test_prepare
+    cbnz    x0, .Lruntime_reset_fail
+    adrp    x0, transport_state
+    add     x0, x0, :lo12:transport_state
+    adrp    x1, queue_cfg
+    add     x1, x1, :lo12:queue_cfg
+    mov     x2, #2
+    bl      k18_virtio_queue_activate
+    cbnz    x0, .Lruntime_reset_fail
+    adrp    x0, transport_state
+    add     x0, x0, :lo12:transport_state
+    mov     x1, #32
+    bl      k18_virtio_mmio_reset
+    cbnz    x0, .Lruntime_reset_fail
+    adrp    x9, transport_state
+    add     x9, x9, :lo12:transport_state
+    ldr     w10, [x9, #K18_VMIO_STATE_STATUS]
+    cbnz    w10, .Lruntime_reset_fail
+    adrp    x9, model_ctx
+    add     x9, x9, :lo12:model_ctx
+    ldr     w10, [x9, #K18_VMIO_REG_STATUS]
+    cbnz    w10, .Lruntime_reset_fail
+    ldr     w10, [x9, #MODEL_CTRL_READY0]
+    cbnz    w10, .Lruntime_reset_fail
+    ldr     w10, [x9, #MODEL_CTRL_READY1]
+    cbnz    w10, .Lruntime_reset_fail
+    ldr     w10, [x9, #MODEL_CTRL_RESET_COUNT]
+    cmp     w10, #2
+    b.ne    .Lruntime_reset_fail
+    ldr     w20, [x9, #MODEL_CTRL_WRITE_COUNT]
+    adrp    x0, transport_state
+    add     x0, x0, :lo12:transport_state
+    mov     x1, #0
+    mov     x2, #5
+    mov     x3, #4
+    bl      k18_virtio_queue_notify
+    cmp     x0, #K18_VMIO_ERR_STATE
+    b.ne    .Lruntime_reset_fail
+    adrp    x9, model_ctx
+    add     x9, x9, :lo12:model_ctx
+    ldr     w10, [x9, #MODEL_CTRL_WRITE_COUNT]
+    cmp     w10, w20
+    b.ne    .Lruntime_reset_fail
+
+    // A fresh init plus fresh DMA records can bring the device back after the
+    // reset. The old queue records are deliberately not reclaimed by reset.
+    bl      queue_test_prepare
+    cbnz    x0, .Lruntime_reset_fail
+    adrp    x0, transport_state
+    add     x0, x0, :lo12:transport_state
+    adrp    x1, queue_cfg
+    add     x1, x1, :lo12:queue_cfg
+    mov     x2, #2
+    bl      k18_virtio_queue_activate
+    cbnz    x0, .Lruntime_reset_fail
+
+    // Allow the pre-reset status read, then hold status nonzero after the
+    // reset write so the runtime API exercises its bounded timeout path.
+    bl      queue_test_prepare
+    cbnz    x0, .Lruntime_reset_fail
+    adrp    x0, transport_state
+    add     x0, x0, :lo12:transport_state
+    adrp    x1, queue_cfg
+    add     x1, x1, :lo12:queue_cfg
+    mov     x2, #2
+    bl      k18_virtio_queue_activate
+    cbnz    x0, .Lruntime_reset_fail
+    adrp    x9, model_ctx
+    add     x9, x9, :lo12:model_ctx
+    mov     w10, #1
+    str     w10, [x9, #MODEL_CTRL_RESET_STUCK_LATE]
+    adrp    x0, transport_state
+    add     x0, x0, :lo12:transport_state
+    mov     x1, #3
+    bl      k18_virtio_mmio_reset
+    cmp     x0, #K18_VMIO_ERR_TIMEOUT
+    b.ne    .Lruntime_reset_fail
+    adrp    x9, transport_state
+    add     x9, x9, :lo12:transport_state
+    ldr     w10, [x9, #K18_VMIO_STATE_ERROR]
+    cmp     w10, #K18_VMIO_ERR_TIMEOUT
+    b.ne    .Lruntime_reset_fail
+    ldr     w10, [x9, #K18_VMIO_STATE_STATUS]
+    cmp     w10, #(K18_VMIO_STATUS_ACK | K18_VMIO_STATUS_DRIVER | K18_VMIO_STATUS_FEATURES_OK | K18_VMIO_STATUS_DRIVER_OK)
+    b.ne    .Lruntime_reset_fail
+    adrp    x9, model_ctx
+    add     x9, x9, :lo12:model_ctx
+    ldr     w20, [x9, #MODEL_CTRL_WRITE_COUNT]
+    adrp    x0, transport_state
+    add     x0, x0, :lo12:transport_state
+    mov     x1, #0
+    mov     x2, #5
+    mov     x3, #4
+    bl      k18_virtio_queue_notify
+    cmp     x0, #K18_VMIO_ERR_STATE
+    b.ne    .Lruntime_reset_fail
+    adrp    x9, model_ctx
+    add     x9, x9, :lo12:model_ctx
+    ldr     w10, [x9, #MODEL_CTRL_WRITE_COUNT]
+    cmp     w10, w20
+    b.ne    .Lruntime_reset_fail
+    mov     x0, xzr
+    b       .Lruntime_reset_done
+.Lruntime_reset_fail:
+    mov     x0, #1
+.Lruntime_reset_done:
+    ldr     x20, [sp, #16]
+    ldp     x29, x30, [sp], #32
     ret
 
 test_features_status_refusal:
@@ -1401,6 +1930,11 @@ fake_read32:
     b.ne    3f
     ldr     w10, [x9, #MODEL_CTRL_RESET_STUCK]
     cbnz    w10, 5f
+    ldr     w10, [x9, #MODEL_CTRL_RESET_STUCK_LATE]
+    cbz     w10, 3f
+    ldr     w10, [x9, #MODEL_CTRL_RESET_COUNT]
+    cmp     w10, #2
+    b.hs    5f
 3:  ldr     w0, [x9, x1]
     cmp     w1, #K18_VMIO_REG_STATUS
     b.ne    14f
@@ -1469,6 +2003,8 @@ fake_write32:
     str     wzr, [x9, #MODEL_CTRL_Q0_REG_MASK]
     str     wzr, [x9, #MODEL_CTRL_Q1_REG_MASK]
     ldr     w10, [x9, #MODEL_CTRL_RESET_STUCK]
+    cbnz    w10, 7f
+    ldr     w10, [x9, #MODEL_CTRL_RESET_STUCK_LATE]
     cbnz    w10, 7f
     str     wzr, [x9, #K18_VMIO_REG_STATUS]
     b       9f
@@ -1566,6 +2102,9 @@ msg_pass: .asciz "VNET_MODEL_PASS\n"
 msg_fail_transport: .asciz "VNET_FAIL_TRANSPORT\n"
 msg_fail_layout: .asciz "VNET_FAIL_LAYOUT\n"
 msg_fail_completion: .asciz "VNET_FAIL_COMPLETION\n"
+msg_fail_probe_rx: .asciz "VNET_FAIL_PROBE_RX_COMPLETION\n"
+msg_fail_queue_submit: .asciz "VNET_FAIL_QUEUE_SUBMIT\n"
+msg_fail_probe_rx_header: .asciz "VNET_FAIL_PROBE_RX_HEADER\n"
 msg_fail_identity: .asciz "VNET_FAIL_IDENTITY\n"
 msg_fail_features: .asciz "VNET_FAIL_FEATURES\n"
 msg_fail_status: .asciz "VNET_FAIL_STATUS\n"
@@ -1577,6 +2116,7 @@ msg_fail_queue_activate: .asciz "VNET_FAIL_QUEUE_ACTIVATE\n"
 msg_fail_queue_reject: .asciz "VNET_FAIL_QUEUE_REJECT\n"
 msg_fail_notify: .asciz "VNET_FAIL_NOTIFY\n"
 msg_fail_auth_gate: .asciz "VNET_FAIL_AUTH_GATE\n"
+msg_fail_reset_api: .asciz "VNET_FAIL_RESET_API\n"
 msg_debug_qprepare: .asciz "QPREP_FAIL\n"
 msg_debug_qarg: .asciz "QSETUP_ARGUMENT\n"
 msg_debug_qindex: .asciz "QSETUP_INDEX\n"
@@ -1614,6 +2154,19 @@ layout_out: .zero K18_VMIO_LAYOUT_BYTES
 queue_state: .zero K18_VMIO_Q_STATE_BYTES
 owners: .zero K18_VMIO_MAX_QUEUE_SIZE
 capacities: .zero (K18_VMIO_MAX_QUEUE_SIZE * 4)
+probe_rx_queue: .zero K18_VMIO_Q_STATE_BYTES
+probe_rx_record: .zero K18_DMA_RECORD_BYTES
+probe_rx_owners: .zero 8
+probe_rx_capacities: .zero (8 * 4)
+.balign 8
+submit_queue: .zero K18_VMIO_Q_STATE_BYTES
+submit_owners: .zero 4
+submit_capacities: .zero (4 * 4)
+.balign 8
+guarded_deadline: .zero 8
+.balign 8
+submit_clock_script: .zero 24
+.balign 8
 model_ctx: .zero 640
 .balign 4
 auth_gate_read_snapshot: .zero 4
@@ -1623,3 +2176,5 @@ auth_gate_write_snapshot: .zero 4
 k18_dma_state: .zero K18_DMA_STATE_BYTES
 test_stack: .zero 4096
 test_stack_top:
+.balign K18_DMA_PAGE_BYTES
+submit_avail: .zero K18_DMA_PAGE_BYTES

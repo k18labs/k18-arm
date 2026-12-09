@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "boot_abi.inc"
 #include "phase2_fdt_abi.inc"
 #include "phase2_platform_abi.inc"
@@ -55,6 +56,13 @@
 .equ MMU_RUN_LIVE_STATUS_OFFSET, 280
 .equ MMU_RUN_LIVE_FDT_OFFSET,   288
 .equ MMU_RUN_LIVE_FDT_BYTES_OFFSET,296
+
+#ifndef K18_MMU_EXPECT_LIVE_STATUS
+#define K18_MMU_EXPECT_LIVE_STATUS 3
+#endif
+#if K18_MMU_EXPECT_LIVE_STATUS != 0 && K18_MMU_EXPECT_LIVE_STATUS != 3
+#error "K18_MMU_EXPECT_LIVE_STATUS must be 0 (validated DTB) or 3 (FDT_MISSING)"
+#endif
 
     .section .text.mmu_test_entry,"ax"
     .balign 4
@@ -117,19 +125,46 @@ k18_mmu_test_entry:
     msr     VBAR_EL1, x9
     isb
 
-    // Preserve the strict live firmware observation before the bounded
-    // synthetic fixture replaces its map and FDT pointers.
+    // Observe the selected live firmware profile before replacing the inputs
+    // with the bounded synthetic fixture used by the MMU contract tests.
+#if K18_MMU_EXPECT_LIVE_STATUS == 0
+    ldr     x0, [x19, #FDT_OFFSET]
+    ldr     x1, [x19, #FDT_BYTES_OFFSET]
+    cbz     x0, .Ltest_fail_live
+    cbz     x1, .Ltest_fail_live
+    adrp    x2, k18_fdt_workspace
+    add     x2, x2, :lo12:k18_fdt_workspace
+    bl      k18_fdt_validate
+    cbnz    x0, .Ltest_fail_live
+    adrp    x0, k18_fdt_workspace
+    add     x0, x0, :lo12:k18_fdt_workspace
+#else
     mov     x0, #0
+#endif
     mov     x1, x19
     adrp    x2, k18_platform_output
     add     x2, x2, :lo12:k18_platform_output
     bl      k18_platform_discover
-    cmp     x0, #K18_PLATFORM_STATUS_FDT_MISSING
+    cmp     x0, #K18_MMU_EXPECT_LIVE_STATUS
     b.ne    .Ltest_fail_live
     str     w0, [x20, #MMU_RUN_LIVE_STATUS_OFFSET]
     ldr     x9, [x19, #FDT_OFFSET]
-    str     x9, [x20, #MMU_RUN_LIVE_FDT_OFFSET]
     ldr     x9, [x19, #FDT_BYTES_OFFSET]
+#if K18_MMU_EXPECT_LIVE_STATUS == 0
+    ldr     x10, [x19, #FDT_OFFSET]
+    cbz     x10, .Ltest_fail_live
+    cmp     x9, #40
+    b.lo    .Ltest_fail_live
+    cmp     x9, #262144
+    b.hi    .Ltest_fail_live
+    adds    x11, x10, x9
+    b.cs    .Ltest_fail_live
+#else
+    cbnz    x9, .Ltest_fail_live
+    ldr     x10, [x19, #FDT_OFFSET]
+    cbnz    x10, .Ltest_fail_live
+#endif
+    str     x10, [x20, #MMU_RUN_LIVE_FDT_OFFSET]
     str     x9, [x20, #MMU_RUN_LIVE_FDT_BYTES_OFFSET]
 
     // The test guest substitutes only its map/FDT fixture. The original live

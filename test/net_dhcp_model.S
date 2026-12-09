@@ -82,6 +82,50 @@ _start:
     cmp     w10, #3600
     b.ne    fail_offer_fields
 
+    // A timed result includes relay address and deterministic trailing padding.
+    ldr     x9, =offer_packet + 24
+    ldr     w10, =0xfe0200c0
+    str     w10, [x9]
+    ldr     x9, =dhcp_output
+    mov     x10, #-1
+    str     x10, [x9, #40]
+    ldr     x0, =offer_packet
+    mov     x1, #(offer_packet_end - offer_packet)
+    ldr     x2, =0x12345678
+    ldr     x3, =client_mac
+    ldr     x4, =dhcp_output
+    bl      k18_net_dhcp4_parse_timed
+    cbnz    x0, fail_timed_relay
+    ldr     x9, =dhcp_output
+    ldr     x10, [x9, #40]
+    ldr     w11, =0xfe0200c0
+    cmp     x10, x11
+    b.ne    fail_timed_relay
+    ldr     x9, =offer_packet + 24
+    str     wzr, [x9]
+
+    // An option failure after staging leaves all 48 caller bytes untouched.
+    ldr     x9, =dhcp_output
+    ldr     x10, =0xa5a5a5a5a5a5a5a5
+    stp     x10, x10, [x9]
+    stp     x10, x10, [x9, #16]
+    stp     x10, x10, [x9, #32]
+    ldr     x0, =offer_packet
+    mov     x1, #(xoption_end - 1 - offer_packet)
+    ldr     x2, =0x12345678
+    ldr     x3, =client_mac
+    ldr     x4, =dhcp_output
+    CHECK_STATUS k18_net_dhcp4_parse_timed, K18_DHCP_ERR_OPTION, fail_timed_transaction
+    ldr     x9, =dhcp_output
+    ldr     x10, =0xa5a5a5a5a5a5a5a5
+    mov     x11, #0
+1:  ldr     x12, [x9, x11]
+    cmp     x12, x10
+    b.ne    fail_timed_transaction
+    add     x11, x11, #8
+    cmp     x11, #48
+    b.lo    1b
+
     // ACK and NAK message types are accepted; parser state is reset per call.
     mov     w9, #5
     ldr     x10, =xoffer_msg_type
@@ -451,6 +495,8 @@ _start:
 
 fail_offer:             ldr x0, =msg_offer; b test_fail
 fail_offer_fields:      ldr x0, =msg_offer_fields; b test_fail
+fail_timed_relay:       ldr x0, =msg_timed_relay; b test_fail
+fail_timed_transaction: ldr x0, =msg_timed_transaction; b test_fail
 fail_ack:                ldr x0, =msg_ack; b test_fail
 fail_nak:                ldr x0, =msg_nak; b test_fail
 fail_client_option:      ldr x0, =msg_client_option; b test_fail
@@ -493,6 +539,8 @@ semihost_write0:
 msg_pass:               .asciz "NET_DHCP_MODEL_PASS\n"
 msg_offer:              .asciz "NET_DHCP_FAIL_OFFER\n"
 msg_offer_fields:       .asciz "NET_DHCP_FAIL_OFFER_FIELDS\n"
+msg_timed_relay:        .asciz "NET_DHCP_FAIL_TIMED_RELAY\n"
+msg_timed_transaction:  .asciz "NET_DHCP_FAIL_TIMED_TRANSACTION\n"
 msg_ack:                .asciz "NET_DHCP_FAIL_ACK\n"
 msg_nak:                .asciz "NET_DHCP_FAIL_NAK\n"
 msg_client_option:      .asciz "NET_DHCP_FAIL_CLIENT_OPTION\n"
@@ -526,6 +574,7 @@ exit_failure: .xword 0x20023, 1
 client_mac: .byte 0x02,0x11,0x22,0x33,0x44,0x55
 requested_ip: .byte 192,168,1,100
 server_id: .byte 192,168,1,1
+.balign 4
 offer_packet:
     .byte 2,1,6,0, 0x12,0x34,0x56,0x78
     .zero 8
@@ -560,7 +609,7 @@ nak_end:
     .byte 255
     .space 6, 0
 .balign 8
-dhcp_output: .space K18_DHCP_TIMED_OUT_BYTES
+dhcp_output: .space 48
 build_buffer: .space K18_DHCP_REQUEST_BYTES + 8
 build_alias: .space K18_DHCP_DISCOVER_BYTES
 

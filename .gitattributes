@@ -1,0 +1,5 @@
+# Keep the source patch byte-for-byte stable for SHA-256 verification.
+tools/qemu-profile/strict-edk2.patch -text
+*.sh text eol=lf
+*.py text eol=lf
+tools/qemu-profile/qemu-virt-no-acpi text eol=lf

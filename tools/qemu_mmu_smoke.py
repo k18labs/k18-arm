@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Enable the Task 5 translation regime and audit MMU permission faults."""
 
 from __future__ import annotations
@@ -31,6 +32,24 @@ DFSC_TRANSLATION_L3 = 0x07
 DFSC_PERMISSION_L3 = 0x0F
 KERNEL_GUARD_VA = 0x7FF0000000
 EXCEPTION_GUARD_VA = 0x7FF1000000
+
+
+def validate_live_fdt_expectation(status: int | None, address: int, size: int,
+                                  expected_status: int = 3) -> str:
+    """Require the exact selected firmware profile, without accepting fallbacks."""
+    if expected_status not in (0, 3):
+        raise ValueError("expected live status must be 0 (DTB) or 3 (FDT_MISSING)")
+    if status != expected_status:
+        raise RuntimeError(f"live platform status {status} differs from expected "
+                           f"{expected_status}")
+    if expected_status == 3:
+        if address or size:
+            raise RuntimeError("FDT_MISSING profile unexpectedly supplied a DTB")
+        return "FDT_MISSING (strict rejection)"
+    if (address == 0 or size < 40 or size > 256 * 1024
+            or address % PAGE or address >= (1 << 64) - size):
+        raise RuntimeError("live DTB profile has an invalid bounded address or size")
+    return "validated live DTB"
 
 
 def decode_test_result(data: bytes) -> dict:
@@ -316,6 +335,12 @@ def audit_enabled_tables(qmp, directory: Path, result: dict, kernel: Path) -> di
     platform_blob = qmp.read_physical(directory, result["platform_out"], 1600,
                                       "task6-audit-platform.bin")
     fdt_address, fdt_bytes = struct.unpack_from("<QQ", boot_info, 48)
+    fdt_blob = qmp.read_physical(directory, fdt_address, fdt_bytes,
+                                 "task6-audit-fdt.bin")
+    import qemu_platform_smoke as platform
+    discovered = platform.decode_platform_fdt(fdt_blob)
+    authorized_virtio = [(base, size) for kind, base, size in discovered
+                         if kind == "virtio-mmio"]
     exclusions = (
         (result["boot_info"], 128),
         (map_address, map_bytes),
@@ -342,7 +367,7 @@ def audit_enabled_tables(qmp, directory: Path, result: dict, kernel: Path) -> di
         "platform_out": result["platform_out"],
     }
     expected = table_audit.expected_mappings(
-        extents, task5_result, kernel, boot_info, platform_blob)
+        extents, task5_result, kernel, boot_info, platform_blob, authorized_virtio)
     for virtual, physical, size in (
         (result["kernel_alias_base"], result["kernel_stack_base"],
          result["kernel_stack_bytes"]),
@@ -361,9 +386,6 @@ def audit_enabled_tables(qmp, directory: Path, result: dict, kernel: Path) -> di
         } for offset in range(0, size, PAGE))
     table_audit.compare_mapping_sets(expected, mappings)
     alias_report = audit_stack_alias_mappings(mappings, result)
-    by_va = {entry["va"]: entry for entry in mappings}
-    if 0x0A000000 in by_va:
-        raise ValueError("FDT-recorded virtio aperture unexpectedly became mapped")
     return {"table_pages": len(pages), "leaves": len(mappings),
             "independent_leaves": len(expected), **alias_report}
 
@@ -393,7 +415,8 @@ def audit_test_fixture_page_isolation(symbol_addresses: dict[str, int]) -> dict:
 def run_qemu_case(efi: Path, kernel: Path, *, qemu: str,
                   firmware_code: Path, firmware_vars: Path, timeout: float,
                   expected_case: int | None = None,
-                  expected_source_el: int = 1) -> dict:
+                  expected_source_el: int = 1,
+                  expected_live_status: int = 3) -> dict:
     """Boot one compile-time test case and obtain its terminal QMP evidence."""
     import qemu_asm_smoke as harness
     import qemu_platform_smoke as platform
@@ -420,6 +443,7 @@ def run_qemu_case(efi: Path, kernel: Path, *, qemu: str,
     fault_first_seen = None
     previous_fault_pc = None
     stable_fault_pc = 0
+    result = None
     deadline = time.monotonic() + timeout
     args = argparse.Namespace(efi=efi, kernel=kernel, qemu=qemu,
                               firmware_code=firmware_code,
@@ -501,9 +525,9 @@ def run_qemu_case(efi: Path, kernel: Path, *, qemu: str,
                         raise RuntimeError("fault record has no matching compile-time test case")
                     if result is not None and result["case"] != mode:
                         raise RuntimeError("fault record and test result identify different cases")
-                    if (result["live_status"] != 3 or result["live_fdt_address"]
-                            or result["live_fdt_bytes"]):
-                        raise RuntimeError("strict live AAVMF FDT_MISSING result changed")
+                    validate_live_fdt_expectation(
+                        result["live_status"], result["live_fdt_address"],
+                        result["live_fdt_bytes"], expected_live_status)
                     case = dict(case, elr=result["expected_elr"], far=result["expected_far"])
                     parsed = validate_fault_case(raw_fault, case)
                     if b"K18 ARM MMU continuation" in serial:
@@ -544,9 +568,9 @@ def run_qemu_case(efi: Path, kernel: Path, *, qemu: str,
                             f"MMU test setup failed at stage {result['stage']}: {result!r}")
                     if result["case"] != 0:
                         continue
-                    if (result["live_status"] != 3 or result["live_fdt_address"]
-                            or result["live_fdt_bytes"]):
-                        raise RuntimeError("strict live AAVMF FDT_MISSING result changed")
+                    validate_live_fdt_expectation(
+                        result["live_status"], result["live_fdt_address"],
+                        result["live_fdt_bytes"], expected_live_status)
                     if b"K18 ARM MMU continuation" not in serial:
                         continue
                     sctlr_required = 0x81005  # M, C, I and WXN.
@@ -588,15 +612,19 @@ def positive_seconds(value: str) -> float:
     return parsed
 
 
-def build_test_variant(case: int, source_el: int) -> tuple[Path, Path]:
+def build_test_variant(case: int, source_el: int,
+                       expected_live_status: int = 3) -> tuple[Path, Path]:
     """Build an isolated test pair for one fault probe and firmware source EL."""
-    if not 0 <= case <= 7 or source_el not in (1, 2):
+    if (not 0 <= case <= 7 or source_el not in (1, 2)
+            or expected_live_status not in (0, 3)):
         raise ValueError("invalid Task 6 test variant")
     template = ROOT / "tools/phase2-build/mmu-test.json"
     manifest = json.loads(template.read_text(encoding="utf-8"))
     defines = [item for item in manifest["defines"]
-               if not item.startswith(("K18_MMU_TEST_CASE=", "K18_TEST_EL2"))]
+               if not item.startswith(("K18_MMU_TEST_CASE=", "K18_TEST_EL2",
+                                       "K18_MMU_EXPECT_LIVE_STATUS="))]
     defines.append(f"K18_MMU_TEST_CASE={case}")
+    defines.append(f"K18_MMU_EXPECT_LIVE_STATUS={expected_live_status}")
     if source_el == 2:
         defines.append("K18_TEST_EL2=1")
     manifest["defines"] = defines
@@ -611,7 +639,9 @@ def build_test_variant(case: int, source_el: int) -> tuple[Path, Path]:
         "--manifest", manifest_path.relative_to(ROOT).as_posix(),
         "--out", output.relative_to(ROOT).as_posix(),
     ]
-    completed = subprocess.run(command, cwd=ROOT, check=False,
+    child_environment = os.environ.copy()
+    child_environment["LIVE_PROFILE_STATUS"] = str(expected_live_status)
+    completed = subprocess.run(command, cwd=ROOT, env=child_environment, check=False,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True, errors="replace")
     if completed.returncode:
@@ -631,16 +661,20 @@ def main() -> None:
                         help="require this compile-time case; default detects it from QMP")
     parser.add_argument("--source-el", type=int, choices=(1, 2), default=1,
                         help="build/run this UEFI source exception level")
+    parser.add_argument("--expect-live-status", type=int, choices=(0, 3), default=3,
+                        help="require validated DTB status 0 or strict FDT_MISSING status 3")
     args = parser.parse_args()
     try:
         efi, kernel = args.efi, args.kernel
         if args.case is not None and (args.case != 0 or args.source_el != 1):
-            efi, kernel = build_test_variant(args.case, args.source_el)
+            efi, kernel = build_test_variant(args.case, args.source_el,
+                                             args.expect_live_status)
         evidence = run_qemu_case(
             efi, kernel, qemu=args.qemu,
             firmware_code=args.firmware_code, firmware_vars=args.firmware_vars,
             timeout=args.timeout, expected_case=args.case,
-            expected_source_el=args.source_el)
+            expected_source_el=args.source_el,
+            expected_live_status=args.expect_live_status)
     except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"qemu_mmu_smoke: {error}\n")
     result = evidence["result"]
@@ -659,7 +693,8 @@ def main() -> None:
               f"exact_leaves={tables['leaves']}/{tables['independent_leaves']}; "
               f"aliases={tables['alias_leaves']} "
               f"guard_holes={tables['guard_pages']}")
-    print("live AAVMF profile: FDT_MISSING (strict rejection retained)")
+    print(f"live firmware profile: {evidence['result']['live_status']} "
+          f"{('validated DTB' if evidence['result']['live_status'] == 0 else 'FDT_MISSING')}")
 
 
 if __name__ == "__main__":

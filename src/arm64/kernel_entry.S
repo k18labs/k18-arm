@@ -419,6 +419,9 @@ k18_kernel_after_mmu:
 #if defined(K18_TLS_TCP_TEST)
     bl      k18_tls_tcp_test_after_dhcp
     b       .Lpark
+#elif defined(K18_HTTPS_PRODUCT)
+    bl      k18_https_after_dhcp
+    b       .Lpark
 #elif defined(K18_TCP_ECHO_TEST)
     // A separate test manifest enables this callback after DHCP succeeds.
     // The normal product build omits the echo adapter and its test markers.

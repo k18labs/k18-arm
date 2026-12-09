@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
 import json
 import struct
@@ -11,6 +12,57 @@ import qemu_mmu_table_audit as audit
 
 
 class TranslationTableHostTests(unittest.TestCase):
+    def test_guest_result_retains_expected_live_profile_status(self):
+        blob = bytearray(audit.RESULT_BYTES)
+        struct.pack_into("<Q4I", blob, 0, audit.RESULT_MAGIC, 1, 1, 12, 0)
+        struct.pack_into("<Q", blob, 168, 0x4ECF9000)
+        struct.pack_into("<Q", blob, 176, 0x1DFD)
+        self.assertEqual(audit.decode_result(bytes(blob))["live_status"], 0)
+        struct.pack_into("<Q", blob, 168, 0)
+        struct.pack_into("<Q", blob, 176, 0)
+        struct.pack_into("<I", blob, 20, 3)
+        self.assertEqual(audit.decode_result(bytes(blob))["live_status"], 3)
+
+    def test_versioned_mmu_output_lists_only_checked_virtio_authorizations(self):
+        blob = bytearray(640)
+        struct.pack_into("<QII", blob, 0, 0x31554D38314B, 2, 0)
+        struct.pack_into("<II", blob, 88, 1, 1)
+        struct.pack_into("<QQ", blob, 112, 0x0B000000, 0x200)
+        self.assertEqual(audit.decode_authorized_mmio(bytes(blob)),
+                         [(0x0B000000, 0x200)])
+        mmio_map = audit.synthetic_map()
+        self.assertEqual(struct.unpack_from("<I", mmio_map, 80)[0], 11)
+        self.assertEqual(struct.unpack_from("<Q", mmio_map, 88)[0], 0x0B000000)
+
+    def test_versioned_mmu_output_rejects_overlapping_authorizations(self):
+        blob = bytearray(640)
+        struct.pack_into("<QII", blob, 0, 0x31554D38314B, 2, 0)
+        struct.pack_into("<II", blob, 88, 2, 1)
+        struct.pack_into("<QQQQ", blob, 112,
+                         0x0B000000, 0x200, 0x0B000100, 0x200)
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            audit.decode_authorized_mmio(bytes(blob))
+
+    def test_versioned_mmu_output_allows_disjoint_windows_sharing_a_device_page(self):
+        blob = bytearray(640)
+        struct.pack_into("<QII", blob, 0, 0x31554D38314B, 2, 0)
+        struct.pack_into("<II", blob, 88, 2, 1)
+        struct.pack_into("<QQQQ", blob, 112,
+                         0x0A000000, 0x200, 0x0A000200, 0x200)
+        self.assertEqual(audit.decode_authorized_mmio(bytes(blob)),
+                         [(0x0A000000, 0x200), (0x0A000200, 0x200)])
+
+    def test_versioned_mmu_output_rejects_over_capacity_and_wrapping_ranges(self):
+        blob = bytearray(640)
+        struct.pack_into("<QII", blob, 0, 0x31554D38314B, 2, 0)
+        struct.pack_into("<II", blob, 88, 33, 1)
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            audit.decode_authorized_mmio(bytes(blob))
+        struct.pack_into("<II", blob, 88, 1, 1)
+        struct.pack_into("<QQ", blob, 112, 0xFFFFFFFFFFFFFFF0, 0x200)
+        with self.assertRaisesRegex(ValueError, "invalid mapping range"):
+            audit.decode_authorized_mmio(bytes(blob))
+
     def test_manifest_contains_only_test_assembly_and_mmu_builder(self):
         manifest = json.loads((ROOT / "tools/phase2-build/mmu-tables-test.json").read_text())
         sources = manifest["efi_sources"] + manifest["kernel_sources"]

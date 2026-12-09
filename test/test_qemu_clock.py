@@ -1,9 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
 """Task 7 counter ABI, arithmetic, handoff and build isolation tests."""
 
 from pathlib import Path
 import json
 import struct
 import sys
+from unittest.mock import patch
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,6 +111,26 @@ class ClockRecordTests(unittest.TestCase):
 
 
 class ClockSourceAndBuildTests(unittest.TestCase):
+    def test_clock_variant_manifest_forwards_live_profile_expectation(self):
+        manifest = smoke.clock_test_manifest("trap-counter", "vhe", 0)
+        self.assertIn("K18_MMU_EXPECT_LIVE_STATUS=0", manifest["defines"])
+        self.assertNotIn("K18_MMU_EXPECT_LIVE_STATUS=3", manifest["defines"])
+        self.assertIn("K18_TEST_EL2=1", manifest["defines"])
+        with self.assertRaisesRegex(ValueError, "expected live status"):
+            smoke.clock_test_manifest("normal", "el1", 1)
+
+    def test_clock_variant_builder_accepts_expected_live_status_argument(self):
+        import inspect
+        self.assertIn("expected_live_status",
+                      inspect.signature(smoke.build_test_variant).parameters)
+
+    def test_clock_variant_build_overrides_ambient_profile_status(self):
+        completed = type("Completed", (), {"returncode": 0, "stdout": ""})()
+        with patch.dict(smoke.os.environ, {"LIVE_PROFILE_STATUS": "3"}), \
+             patch.object(smoke.subprocess, "run", return_value=completed) as run:
+            smoke.build_test_variant("trap-counter", "el2", 0)
+        self.assertEqual(run.call_args.kwargs["env"]["LIVE_PROFILE_STATUS"], "0")
+
     def test_handoff_sets_only_el1pcten_before_eret(self):
         source = (ROOT / "src/arm64/uefi_handoff.S").read_text()
         self.assertEqual(smoke.audit_el2_counter_permission(source), [])

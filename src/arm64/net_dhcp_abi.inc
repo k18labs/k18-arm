@@ -33,14 +33,16 @@
 .equ K18_DHCP_OUT_DNS0,      20
 .equ K18_DHCP_OUT_DNS1,      24
 .equ K18_DHCP_OUT_LEASE,     28 // u32 host endian
-.equ K18_DHCP_TIMED_OUT_BYTES, 40
+.equ K18_DHCP_TIMED_OUT_BYTES, 48
 .equ K18_DHCP_OUT_T1,        32 // u32 host-endian seconds, 0 if absent
 .equ K18_DHCP_OUT_T2,        36 // u32 host-endian seconds, 0 if absent
+.equ K18_DHCP_OUT_GIADDR,    40 // four wire-order relay address bytes
 
 // k18_net_dhcp4_parse(x0=message, x1=actual bytes, x2=host xid,
 //                     x3=expected six-byte MAC, x4=aligned 32-byte output).
 // Both parsers reject client-only options 50, 55, and 57 in server replies.
-// k18_net_dhcp4_parse_timed takes the same arguments with a 40-byte output.
+// k18_net_dhcp4_parse_timed takes the same arguments with a 48-byte output.
+// The last four bytes are zero padding. Errors leave the full output intact.
 // It checks DHCPNAK address fields and options. If an Ethernet client ID is
 // echoed, it must match the client MAC. Replies with no client ID are allowed.
 // k18_net_dhcp4_build(x0=buffer, x1=capacity, x2=DISCOVER|REQUEST,

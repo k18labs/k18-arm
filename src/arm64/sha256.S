@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
     .equ SHA_STATE, 64
     .equ SHA_PAD_BLOCK, 96
     .equ SHA_SCHEDULE, 160
@@ -97,10 +98,20 @@ arm_sha256_digest:
     b.ne    .Lwrite_word
 
     mov     x0, xzr
+    // Restore caller state before wiping the complete frame. Besides the
+    // compressor schedule and padded blocks, the saved spill slots may hold
+    // caller values derived from secret inputs.
     ldp     x23, x24, [sp, #48]
     ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]
-    ldp     x29, x30, [sp], #SHA_FRAME
+    ldp     x29, x30, [sp]
+    mov     x9, sp
+    mov     x10, #(SHA_FRAME / 8)
+.Lwipe_frame:
+    str     xzr, [x9], #8
+    subs    x10, x10, #1
+    b.ne    .Lwipe_frame
+    add     sp, sp, #SHA_FRAME
     ret
 
 .Linvalid:

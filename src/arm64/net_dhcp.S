@@ -77,7 +77,7 @@ k18_net_dhcp4_parse_timed:
     orr     w9, w12, w9, lsl #8
     cmp     w9, w21
     b.ne    .Lparse_client_saved
-    add     x10, sp, #136
+    add     x10, sp, #144
     mov     x16, #0
 .Lparse_mac_copy:
     ldrb    w9, [x22, x16]
@@ -89,7 +89,7 @@ k18_net_dhcp4_parse_timed:
 .Lparse_mac_compare:
     add     x10, x19, #28
     ldrb    w9, [x10, x16]
-    add     x10, sp, #136
+    add     x10, sp, #144
     ldrb    w10, [x10, x16]
     cmp     w9, w10
     b.ne    .Lparse_client_saved
@@ -112,16 +112,13 @@ k18_net_dhcp4_parse_timed:
     // Stage output privately so malformed options never publish partial state.
     stp     xzr, xzr, [x28]
     stp     xzr, xzr, [x28, #16]
-    str     xzr, [x28, #32]
-    mov     x16, #0
-.Lparse_yiaddr:
-    add     x9, x19, #16
-    ldrb    w10, [x9, x16]
-    add     x11, x28, #K18_DHCP_OUT_YIADDR
-    strb    w10, [x11, x16]
-    add     x16, x16, #1
-    cmp     x16, #4
-    b.lo    .Lparse_yiaddr
+    stp     xzr, xzr, [x28, #32]
+    add     x11, x19, #16
+    mov     x15, #K18_DHCP_OUT_YIADDR
+    bl      .Lparse_copy4
+    add     x11, x19, #24
+    mov     x15, #K18_DHCP_OUT_GIADDR
+    bl      .Lparse_copy4
 
 .Lparse_option_loop:
     cmp     x24, x25
@@ -216,7 +213,7 @@ k18_net_dhcp4_parse_timed:
     ldrb    w9, [x11], #1
     cmp     w9, #1
     b.ne    .Lparse_client_saved
-    add     x10, sp, #136
+    add     x10, sp, #144
     mov     x16, #0
 .Lparse_client_id_compare:
     ldrb    w9, [x11, x16]

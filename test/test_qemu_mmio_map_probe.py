@@ -1,11 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
 import unittest
 import socket
+import subprocess
 import time
 from unittest.mock import patch
 
 from tools.qemu_mmio_map_probe import (
     parse_guest_report, platform_qemu_args, prove_coverage, qmp_command, qmp_connect,
-    require_source_el,
+    range_has_type_coverage, render_report, require_source_el, strict_profile_decision,
+    require_expected_live_status, qemu_version,
 )
 
 
@@ -26,6 +29,86 @@ def report(*descriptors, map_bytes=None, initial_el=1):
 
 
 class ProbeReportTests(unittest.TestCase):
+    def test_qemu_version_rejects_failed_or_empty_output(self):
+        with patch("tools.qemu_mmio_map_probe.subprocess.run",
+                   return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="failed")):
+            with self.assertRaisesRegex(RuntimeError, "QEMU --version failed with exit code 1"):
+                qemu_version("qemu-wrapper")
+        with patch("tools.qemu_mmio_map_probe.subprocess.run",
+                   return_value=subprocess.CompletedProcess([], 0, stdout=" \n", stderr="")):
+            with self.assertRaisesRegex(RuntimeError, "QEMU --version returned no version text"):
+                qemu_version("qemu-wrapper")
+
+    @staticmethod
+    def rendered_result(*, stock=False, approved=True):
+        proof_status = "approved" if approved else "blocked"
+        ranges = (("pl011", 0x09000000, 0x1000),
+                  ("virtio-mmio", 0x0a000000, 0x1000))
+        proofs = [{"name": name, "base": base, "size": size,
+                   "rounded": [hex(base), hex(base + size)], "status": proof_status,
+                   "descriptors": ([{"start": hex(base), "end": hex(base + size), "type": 11}]
+                                   if approved else [])}
+                  for name, base, size in ranges]
+        return {
+            "qemu": "QEMU test", "qemu_binary_sha256": "q" * 64,
+            "aavmf_package_version": "firmware-test", "aavmf_code_sha256": "c" * 64,
+            "aavmf_vars_template_sha256": "v" * 64, "uefi_serial_version": "UEFI firmware test",
+            "requested_source_el": 1, "source_el": 1, "virtio_net": True,
+            "guest_report_header": "K18MAP1 fixture", "fdt_source": (
+                "QEMU RAM base (guest validated; boot_info FDT unavailable)" if stock else "boot_info"),
+            "fdt_address": "0x40000000", "fdt_totalsize": 4096, "fdt_bytes": 4096,
+            "fdt_within_project_256k_limit": True, "fdt_copy_type2_covered": not stock,
+            "fdt_nodes": 2, "fdt_properties": 3, "fdt_header_hex": "d00dfeed",
+            "fdt_sha256": "f" * 64,
+            "dumpdtb": {"bytes": 4096, "nodes": 2, "properties": 3, "sha256": "d" * 64,
+                        "device_ranges_equal_live": True},
+            "ranges": [{"name": name, "base": base, "size": size}
+                       for name, base, size in ranges],
+            "proofs": proofs, "efi_descriptors": [], "ram": [],
+        }
+
+    def test_type9_coverage_requires_contiguous_full_interval(self):
+        rows = [{"start": 0x4000, "end": 0x5000, "type": 9},
+                {"start": 0x5000, "end": 0x6000, "type": 9},
+                {"start": 0x6000, "end": 0x7000, "type": 7}]
+        self.assertTrue(range_has_type_coverage(rows, 0x4800, 0x5800, 9))
+        self.assertFalse(range_has_type_coverage(rows, 0x4800, 0x6800, 9))
+
+    def test_strict_profile_success_is_status_zero(self):
+        result = self.rendered_result()
+        self.assertEqual(strict_profile_decision(result)[0], 0)
+        require_expected_live_status(result, 0)
+        with self.assertRaisesRegex(RuntimeError, "differs"):
+            require_expected_live_status(result, 3)
+        text = render_report(result)
+        self.assertIn("Derived K18 platform status: **0**", text)
+        self.assertIn("validates the original UEFI configuration-table source as ACPI Reclaim Memory (type 9)", text)
+        self.assertIn("QMP validates the copy's bytes; it cannot independently recover the original table pointer", text)
+        self.assertNotIn("Status 3 (`FDT_MISSING`)", text)
+        self.assertNotIn("No PL011 or virtio-MMIO page-rounded interval has full", text)
+
+    def test_missing_device_proof_cannot_be_strict_profile_success(self):
+        result = self.rendered_result()
+        result["proofs"].pop()
+        self.assertEqual(strict_profile_decision(result)[0], 7)
+
+    def test_stock_profile_is_status_three_even_if_host_can_read_fdt(self):
+        result = self.rendered_result(stock=True, approved=True)
+        self.assertEqual(strict_profile_decision(result)[0], 3)
+        require_expected_live_status(result, 3)
+        with self.assertRaisesRegex(RuntimeError, "differs"):
+            require_expected_live_status(result, 0)
+        text = render_report(result)
+        self.assertIn("Derived K18 platform status: **3**", text)
+        self.assertIn("corresponds to status 3 (`FDT_MISSING`)", text)
+        self.assertIn("does not authorize device access", text)
+
+    def test_loader_data_copy_can_be_status_zero_after_source_validation(self):
+        result = self.rendered_result()
+        result["fdt_copy_type2_covered"] = True
+        self.assertEqual(strict_profile_decision(result)[0], 0)
+        self.assertIn("EFI Loader Data (type 2): `True`", render_report(result))
+
     def test_platform_arguments_cover_el_profiles_and_optional_net_transport(self):
         self.assertEqual(platform_qemu_args(source_el=1, virtio_net=True),
                          ["-machine", "virt", "-cpu", "cortex-a72", "-netdev",

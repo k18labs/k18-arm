@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Private assembly ABI for the staged virtio-mmio transport.
 .ifndef K18_VIRTIO_MMIO_ABI_INC
 .equ K18_VIRTIO_MMIO_ABI_INC, 1
@@ -32,6 +33,8 @@
 .equ K18_VMIO_VERSION_2,           2
 .equ K18_VMIO_DEVICE_NET,          1
 .equ K18_VMIO_FEATURE_VERSION_1,   (1 << 0) // Feature bit 32.
+.equ K18_VMIO_NET_F_MAC,           (1 << 5) // virtio-net device feature bit 5.
+.equ K18_VMIO_NET_F_MRG_RXBUF,     (1 << 15) // virtio-net mergeable RX buffers.
 
 .equ K18_VMIO_STATUS_ACK,          (1 << 0)
 .equ K18_VMIO_STATUS_DRIVER,       (1 << 1)
@@ -90,6 +93,15 @@
 
 // k18_virtio_queue_notify(state, queue_index, queue_notify_off, multiplier)
 // writes the checked queue notify register through the injected backend only.
+// k18_virtio_queue_submit_guarded(queue, descriptor, avail, avail_record,
+// deadline_ptr) checks k18_clock_read before ownership commit and again after
+// NEXT_AVAIL changes, immediately before publishing avail.idx. At/after
+// deadline it restores NEXT_AVAIL, outstanding/descriptor ownership, and the
+// staged ring slot, then returns K18_VMIO_ERR_TIMEOUT without publishing.
+// k18_virtio_mmio_reset(state, timeout_ticks) resets the whole device with a
+// bounded counter deadline. On success status becomes zero; callers must run
+// init and queue activation again. DMA ownership is intentionally not reclaimed
+// by this API; buffers stay unavailable until their own safe reclaim path runs.
 
 // Queue layout output: desc/avail/used byte lengths, each 64-bit.
 .equ K18_VMIO_LAYOUT_BYTES,        24
@@ -98,6 +110,7 @@
 .equ K18_VMIO_Q_SIZE,              0 // u16, power of two
 .equ K18_VMIO_Q_LAST_USED,         2 // u16
 .equ K18_VMIO_Q_OUTSTANDING,       4 // u16
+.equ K18_VMIO_Q_NEXT_AVAIL,        6 // u16 for shared-ring submission
 .equ K18_VMIO_Q_OWNERS,            8 // pointer to size bytes
 .equ K18_VMIO_Q_CAPACITIES,        16 // pointer to size u32s
 .equ K18_VMIO_Q_STATE_BYTES,       24

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 CLANG ?= clang
 LLD_LINK ?= lld-link
 LD_LLD ?= ld.lld
@@ -34,8 +35,12 @@ PHASE2_MANIFESTS := mmio-probe fdt-test platform-test memory-test mmu-tables-tes
 	phase2-memory-check phase2-mmu-tables-check phase2-mmu-check phase2-clock-check \
 	phase2-build-mmio-probe phase2-build-fdt-test phase2-build-platform-test \
 	phase2-build-memory-test phase2-build-mmu-tables-test phase2-build-mmu-test \
-	phase2-build-clock-test phase2-build-arm-product phase2-product-check \
-	phase2-build-p256-test p256-test \
+	phase2-build-clock-test phase2-build-virtio-hw-probe phase2-virtio-hw-probe-check \
+	phase2-build-tcp-echo-test phase2-tcp-echo-check \
+	phase2-build-arm-product phase2-product-check phase2-live-dhcp-check \
+	phase2-https-product-check phase2-ipv4-only-https-check phase2-dhcp-maintenance-check \
+	phase2-ipv6-https-check \
+	phase2-build-p256-test p256-test ipv6-neighbor-model-check \
 	clean
 
 all: product
@@ -64,7 +69,11 @@ test-artifacts: product
 		bash tools/build_phase1.sh tests
 
 host-check:
+	mkdir -p "$(PHASE2_BUILD)"
 	$(PYTHON) -m unittest discover -s test -p 'test_*.py' -v
+
+ipv6-neighbor-model-check:
+	CLANG="$(CLANG)" QEMU="$(QEMU)" $(PYTHON) -m unittest discover -s test -p test_net_ipv6_control_model.py -v
 
 sha256-check: test-artifacts
 	$(PYTHON) tools/qemu_sha256_smoke.py --efi "$(TEST_EFI)" --qemu "$(QEMU)" \
@@ -151,6 +160,43 @@ phase2-product-check: phase2-product
 		--kernel "$(PHASE2_PRODUCT_DIR)/KERNEL.ELF" --strict-qemu "$(STRICT_QEMU)" \
 		--strict-firmware-code "$(STRICT_FIRMWARE_CODE)" --stock-qemu "$(QEMU)" \
 		--stock-firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+	$(MAKE) phase2-live-dhcp-check PHASE2_PRODUCT_DIR="$(PHASE2_PRODUCT_DIR)"
+
+phase2-live-dhcp-check: phase2-build-arm-product
+	$(PYTHON) tools/qemu_product_dhcp_smoke.py --efi "$(PHASE2_PRODUCT_DIR)/BOOTAA64.EFI" \
+		--kernel "$(PHASE2_PRODUCT_DIR)/KERNEL.ELF" --strict-qemu "$(STRICT_QEMU)" \
+		--strict-firmware-code "$(STRICT_FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+# Local credentials and packed test content are generated under ignored build/.
+phase2-https-product-check:
+	$(PYTHON) tools/qemu_https_product_smoke.py --strict-qemu "$(STRICT_QEMU)" \
+		--strict-firmware-code "$(STRICT_FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+phase2-ipv4-only-https-check:
+	$(PYTHON) tools/qemu_https_product_smoke.py --ipv4-only --strict-qemu "$(STRICT_QEMU)" \
+		--strict-firmware-code "$(STRICT_FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+# This live peer needs an isolated, rootless Linux TAP network.
+phase2-dhcp-maintenance-check:
+	unshare --user --map-root-user --net $(PYTHON) tools/qemu_product_dhcp_smoke.py \
+		--strict-qemu "$(STRICT_QEMU)" --strict-firmware-code "$(STRICT_FIRMWARE_CODE)" \
+		--firmware-vars "$(FIRMWARE_VARS)" --maintenance all
+
+# The private wire supplies DHCPv4 and Router Advertisements to the default HTTPS build.
+phase2-ipv6-https-check:
+	unshare --user --map-root-user --net $(PYTHON) tools/qemu_ipv6_https_smoke.py \
+		--strict-qemu "$(STRICT_QEMU)" --strict-firmware-code "$(STRICT_FIRMWARE_CODE)" \
+		--firmware-vars "$(FIRMWARE_VARS)"
+
+# Isolated test image: deterministic entropy and echo handling never enter the
+# normal arm-product manifest.
+phase2-build-tcp-echo-test:
+	$(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/tcp-echo-test.json --out $(PHASE2_BUILD)/tcp-echo-test
+
+phase2-tcp-echo-check: phase2-build-tcp-echo-test
+	$(PYTHON) tools/qemu_tcp_service_smoke.py --efi $(PHASE2_BUILD)/tcp-echo-test/BOOTAA64.EFI \
+		--kernel $(PHASE2_BUILD)/tcp-echo-test/KERNEL.ELF --strict-qemu "$(STRICT_QEMU)" \
+		--strict-firmware-code "$(STRICT_FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
 
 # The P-256 signer model is built separately with test-only explicit-nonce hooks.
 phase2-build-p256-test:
@@ -182,6 +228,16 @@ phase2-build-mmu-test:
 
 phase2-build-clock-test:
 	LIVE_PROFILE_STATUS="$(LIVE_PROFILE_STATUS)" $(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/clock-test.json --out $(PHASE2_BUILD)/clock-test
+
+# Isolated hardware transport probe. This manifest is deliberately separate
+# from arm-product.json so test hook code can never enter the regular product.
+phase2-build-virtio-hw-probe:
+	$(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/virtio-hw-probe-test.json --out $(PHASE2_BUILD)/virtio-hw-probe
+
+phase2-virtio-hw-probe-check: phase2-build-virtio-hw-probe
+	$(PYTHON) tools/qemu_virtio_hw_probe_smoke.py --efi $(PHASE2_BUILD)/virtio-hw-probe/BOOTAA64.EFI \
+		--kernel $(PHASE2_BUILD)/virtio-hw-probe/KERNEL.ELF --qemu "$(STRICT_QEMU)" \
+		--firmware-code "$(STRICT_FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
 
 phase2-mmio-check: phase2-build-mmio-probe
 	@set -e; mkdir -p $(PHASE2_BUILD)/integration; \
@@ -233,7 +289,7 @@ phase2-clock-check: phase2-build-clock-test test-artifacts
 phase2-qemu-check: phase2-mmio-check phase2-fdt-check phase2-platform-check \
 	phase2-memory-check phase2-mmu-tables-check phase2-mmu-check phase2-clock-check
 
-phase2-check: check phase2-product phase2-builds phase2-qemu-check
+phase2-check: check phase2-product phase2-builds phase2-qemu-check phase2-https-product-check
 
 reproduce-check: product
 	@first=$$(sha256sum "$(EFI_IMAGE)" "$(KERNEL_ELF)"); \

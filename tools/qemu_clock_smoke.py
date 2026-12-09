@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Bounded QEMU checks for the Phase 2 polled physical counter."""
 
 from __future__ import annotations
@@ -251,11 +252,14 @@ def positive_seconds(value: str) -> float:
     return parsed
 
 
-def build_test_variant(case: str, profile: str) -> tuple[Path, Path]:
-    """Build an isolated clock test image for a negative case or EL2 profile."""
+def clock_test_manifest(case: str, profile: str,
+                        expected_live_status: int = 3) -> dict:
+    """Create the clock test manifest with the selected firmware expectation."""
     case_ids = {"normal": 0, "bad-frequency-zero": 1,
                 "bad-frequency-low": 2, "bad-frequency-high": 3,
                 "trap-counter": 4}
+    if expected_live_status not in (0, 3):
+        raise ValueError("expected live status must be 0 or 3")
     if case not in case_ids or profile not in ("el1", "el2", "vhe"):
         raise ValueError("invalid Task 7 case/profile")
     if case == "trap-counter" and profile == "el1":
@@ -263,7 +267,8 @@ def build_test_variant(case: str, profile: str) -> tuple[Path, Path]:
     template = ROOT / "tools/phase2-build/clock-test.json"
     manifest = json.loads(template.read_text(encoding="utf-8"))
     prefixes = ("K18_CLOCK_TEST_CASE=", "K18_CLOCK_TEST_BAD_FREQ=",
-                "K18_CLOCK_TEST_TRAP=", "K18_TEST_EL2=")
+                "K18_CLOCK_TEST_TRAP=", "K18_TEST_EL2=",
+                "K18_MMU_EXPECT_LIVE_STATUS=")
     defines = [item for item in manifest["defines"]
                if not item.startswith(prefixes)]
     defines.append(f"K18_CLOCK_TEST_CASE={case_ids[case]}")
@@ -276,7 +281,15 @@ def build_test_variant(case: str, profile: str) -> tuple[Path, Path]:
         defines.append(f"K18_CLOCK_TEST_BAD_FREQ={frequencies[case]}")
     if case == "trap-counter":
         defines.append("K18_CLOCK_TEST_TRAP=1")
+    defines.append(f"K18_MMU_EXPECT_LIVE_STATUS={expected_live_status}")
     manifest["defines"] = defines
+    return manifest
+
+
+def build_test_variant(case: str, profile: str,
+                       expected_live_status: int = 3) -> tuple[Path, Path]:
+    """Build an isolated clock test image for a negative case or EL2 profile."""
+    manifest = clock_test_manifest(case, profile, expected_live_status)
     build_root = ROOT / "build/phase2/generated-task7"
     manifest_dir = build_root / "manifests"
     manifest_dir.mkdir(parents=True, exist_ok=True)
@@ -286,7 +299,9 @@ def build_test_variant(case: str, profile: str) -> tuple[Path, Path]:
     command = [sys.executable, str(ROOT / "tools/build_phase2_variant.py"),
                "--manifest", manifest_path.relative_to(ROOT).as_posix(),
                "--out", output.relative_to(ROOT).as_posix()]
-    completed = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE,
+    child_environment = os.environ.copy()
+    child_environment["LIVE_PROFILE_STATUS"] = str(expected_live_status)
+    completed = subprocess.run(command, cwd=ROOT, env=child_environment, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True, errors="replace")
     if completed.returncode:
         raise RuntimeError(f"Task 7 variant build failed: {completed.stdout[-2400:]}")
@@ -375,7 +390,8 @@ def _validate_el2_counter_trap(data: bytes, *, expected_elr: int) -> dict:
 
 def run_qemu_case(efi: Path, kernel: Path, *, qemu: str, profile: str,
                   firmware_code: Path, firmware_vars: Path,
-                  timeout: float, case: str) -> dict:
+                  timeout: float, case: str,
+                  expected_live_status: int = 3) -> dict:
     """Boot one test image and require QMP clock, mapping, or fault evidence."""
     import qemu_asm_smoke as harness
     import qemu_mmu_smoke as mmu
@@ -397,6 +413,7 @@ def run_qemu_case(efi: Path, kernel: Path, *, qemu: str, profile: str,
     qmp = None
     connection = None
     kernel_base = None
+    live_profile_checked = False
     deadline = time.monotonic() + timeout
     args = argparse.Namespace(efi=efi.resolve(), kernel=kernel.resolve(), qemu=qemu,
                               firmware_code=firmware_code,
@@ -474,6 +491,17 @@ def run_qemu_case(efi: Path, kernel: Path, *, qemu: str, profile: str,
                                 f"magic 0x{pointed_magic:016x}, expected 0x{CLOCK_RESULT_MAGIC:016x}")
                     if kernel_base is None:
                         continue
+                if not live_profile_checked:
+                    mmu_address = (kernel_base + symbols["k18_mmu_test_result"]
+                                   - layout.load_min_vaddr)
+                    mmu_raw = qmp.read_physical(directory, mmu_address,
+                                                mmu.TEST_RESULT_BYTES,
+                                                "clock-live-profile-result.bin")
+                    live_result = mmu.decode_test_result(mmu_raw)
+                    mmu.validate_live_fdt_expectation(
+                        live_result["live_status"], live_result["live_fdt_address"],
+                        live_result["live_fdt_bytes"], expected_live_status)
+                    live_profile_checked = True
                 clock_address = kernel_base + symbols["k18_clock_test_result"] - layout.load_min_vaddr
                 clock_raw = qmp.read_physical(directory, clock_address,
                                               CLOCK_RESULT_BYTES, "clock-result.bin")
@@ -560,11 +588,13 @@ def run_qemu_case(efi: Path, kernel: Path, *, qemu: str, profile: str,
                 if source_el == 2 and not (clock["cnthctl"] & 1):
                     raise RuntimeError("EL2 handoff did not allow EL1 physical counter reads")
                 tables = mmu.audit_enabled_tables(qmp, directory, mmu_result, kernel)
-                if mmu_result["live_status"] != 3 or mmu_result["live_fdt_address"]:
-                    raise RuntimeError("strict live AAVMF FDT_MISSING rejection changed")
+                live_profile = mmu.validate_live_fdt_expectation(
+                    mmu_result["live_status"], mmu_result["live_fdt_address"],
+                    mmu_result["live_fdt_bytes"], expected_live_status)
                 connection.close()
                 return {"case": case, "profile": profile, "clock": clock,
                         "mmu": mmu_result, "tables": tables,
+                        "live_profile": live_profile,
                         "serial": harness.TERMINAL_ESCAPE.sub(b"", serial).decode(
                             "utf-8", errors="replace")}
     tail = harness.TERMINAL_ESCAPE.sub(b"", serial)[-1000:].decode("utf-8", errors="replace")
@@ -580,6 +610,8 @@ def main() -> int:
     parser.add_argument("--profile", choices=("el1", "el2", "vhe"), required=True)
     parser.add_argument("--firmware-code", type=Path, required=True)
     parser.add_argument("--firmware-vars", type=Path, required=True)
+    parser.add_argument("--expect-live-status", type=int, choices=(0, 3), default=3,
+                        help="require validated DTB status 0 or strict FDT_MISSING status 3")
     parser.add_argument("--timeout", type=positive_seconds, default=24.0)
     parser.add_argument("--case", choices=("normal", "bad-frequency-zero",
                                             "bad-frequency-low", "bad-frequency-high",
@@ -588,11 +620,13 @@ def main() -> int:
     try:
         efi, kernel = args.efi, args.kernel
         if args.case != "normal" or args.profile != "el1":
-            efi, kernel = build_test_variant(args.case, args.profile)
+            efi, kernel = build_test_variant(args.case, args.profile,
+                                             args.expect_live_status)
         evidence = run_qemu_case(
             efi, kernel, qemu=args.qemu, profile=args.profile,
             firmware_code=args.firmware_code, firmware_vars=args.firmware_vars,
-            timeout=args.timeout, case=args.case)
+            timeout=args.timeout, case=args.case,
+            expected_live_status=args.expect_live_status)
     except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"qemu_clock_smoke: {error}\n")
     if "fault" in evidence:
@@ -617,7 +651,9 @@ def main() -> int:
         print(f"QMP MMU map: {tables['leaves']}/{tables['independent_leaves']} exact leaves; "
               f"tables={tables['table_pages']} aliases={tables['alias_leaves']} "
               f"guards={tables['guard_pages']}")
-    print("live AAVMF profile: FDT_MISSING (strict rejection retained)")
+    live_profile = evidence.get("live_profile", "validated live DTB"
+                                 if args.expect_live_status == 0 else "FDT_MISSING")
+    print(f"live firmware profile: {live_profile}")
     return 0
 
 

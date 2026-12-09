@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "boot_abi.inc"
 
     .section .text.vectors,"ax"
@@ -9,6 +10,7 @@ k18_vectors:
     .balign 128
     .global k18_vector_\number
 k18_vector_\number:
+    mov     x15, sp
     mov     x16, #\number
     b       k18_vector_terminal
     .endm
@@ -72,6 +74,13 @@ k18_vector_terminal:
     cbnz    x14, .Lfatal_halt
     ldr     x14, =FAULT_BUSY
     str     x14, [x17, #FAULT_MAGIC_OFFSET]
+    str     x0, [x17, #FAULT_X0_OFFSET]
+    str     x1, [x17, #FAULT_X1_OFFSET]
+    str     x9, [x17, #FAULT_X9_OFFSET]
+    str     x10, [x17, #FAULT_X10_OFFSET]
+    str     x19, [x17, #FAULT_X19_OFFSET]
+    str     x20, [x17, #FAULT_X20_OFFSET]
+    str     x15, [x17, #FAULT_SP_OFFSET]
 
     mrs     x9, ESR_EL1
     mrs     x10, ELR_EL1
@@ -122,6 +131,58 @@ k18_vector_terminal:
     adrp    x17, k18_fault_record
     add     x17, x17, :lo12:k18_fault_record
     ldr     x1, [x17, #FAULT_MAGIC_OFFSET]
+    bl      write_hex
+    cbnz    x0, .Lfatal_halt
+    bl      write_crlf
+    cbnz    x0, .Lfatal_halt
+
+    adr     x1, .Lregs_label
+    mov     x2, #(.Lregs_label_end-.Lregs_label)
+    bl      write_field
+    adrp    x17, k18_fault_record
+    add     x17, x17, :lo12:k18_fault_record
+    ldr     x1, [x17, #FAULT_X9_OFFSET]
+    bl      write_hex
+    cbnz    x0, .Lfatal_halt
+    bl      write_crlf
+    cbnz    x0, .Lfatal_halt
+    adrp    x17, k18_fault_record
+    add     x17, x17, :lo12:k18_fault_record
+    ldr     x1, [x17, #FAULT_X10_OFFSET]
+    bl      write_hex
+    cbnz    x0, .Lfatal_halt
+    bl      write_crlf
+    cbnz    x0, .Lfatal_halt
+    adrp    x17, k18_fault_record
+    add     x17, x17, :lo12:k18_fault_record
+    adrp    x17, k18_fault_record
+    add     x17, x17, :lo12:k18_fault_record
+    ldr     x1, [x17, #FAULT_X19_OFFSET]
+    bl      write_hex
+    cbnz    x0, .Lfatal_halt
+    bl      write_crlf
+    cbnz    x0, .Lfatal_halt
+    adrp    x17, k18_fault_record
+    add     x17, x17, :lo12:k18_fault_record
+    ldr     x1, [x17, #FAULT_X20_OFFSET]
+    bl      write_hex
+    cbnz    x0, .Lfatal_halt
+    bl      write_crlf
+    cbnz    x0, .Lfatal_halt
+    adrp    x17, k18_fault_record
+    add     x17, x17, :lo12:k18_fault_record
+    ldr     x1, [x17, #FAULT_SP_OFFSET]
+    bl      write_hex
+    cbnz    x0, .Lfatal_halt
+    bl      write_crlf
+    cbnz    x0, .Lfatal_halt
+    adr     x1, .Lkernel_base_label
+    mov     x2, #(.Lkernel_base_label_end-.Lkernel_base_label)
+    bl      write_field
+    adrp    x17, k18_boot_info_ptr
+    add     x17, x17, :lo12:k18_boot_info_ptr
+    ldr     x17, [x17]
+    ldr     x1, [x17, #KERNEL_BASE_OFFSET]
     bl      write_hex
     cbnz    x0, .Lfatal_halt
     bl      write_crlf
@@ -180,6 +241,28 @@ k18_vector_terminal:
     bl      write_hex
     cbnz    x0, .Lfatal_halt
     bl      write_crlf
+    cbnz    x0, .Lfatal_halt
+
+    adr     x1, .Lx0_label
+    mov     x2, #(.Lx0_label_end-.Lx0_label)
+    bl      write_field
+    adrp    x17, k18_fault_record
+    add     x17, x17, :lo12:k18_fault_record
+    ldr     x1, [x17, #FAULT_X0_OFFSET]
+    bl      write_hex
+    cbnz    x0, .Lfatal_halt
+    bl      write_crlf
+    cbnz    x0, .Lfatal_halt
+
+    adr     x1, .Lx1_label
+    mov     x2, #(.Lx1_label_end-.Lx1_label)
+    bl      write_field
+    adrp    x17, k18_fault_record
+    add     x17, x17, :lo12:k18_fault_record
+    ldr     x1, [x17, #FAULT_X1_OFFSET]
+    bl      write_hex
+    cbnz    x0, .Lfatal_halt
+    bl      write_crlf
 
 .Lfatal_halt:
     msr     DAIFSet, #15
@@ -234,6 +317,14 @@ write_hex:
 .Lfar_label_end:
 .Lspsr_label: .ascii "spsr="
 .Lspsr_label_end:
+.Lx0_label: .ascii "x0="
+.Lx0_label_end:
+.Lx1_label: .ascii "x1="
+.Lx1_label_end:
+.Lregs_label: .ascii "x9/x10/x19/x20/sp="
+.Lregs_label_end:
+.Lkernel_base_label: .ascii "kernel_base="
+.Lkernel_base_label_end:
 .Lcrlf: .ascii "\r\n"
 .Lhex_digits:
     .ascii "0123456789abcdef"

@@ -48,6 +48,10 @@ k18_tls_tcp_test_after_dhcp:
     add     x0, x0, x9
     bl      k18_tls13_stream_init
     cbnz    x0, .Ltls_test_done
+    adr     x1, .Ltls_test_listening_marker
+    mov     x2, #(.Ltls_test_listening_end-.Ltls_test_listening_marker)
+    bl      write_qemu_line
+    cbnz    x0, .Ltls_test_done
 .Ltls_test_service_loop:
     bl      k18_clock_read
     mov     x19, x0
@@ -125,6 +129,9 @@ k18_tls_tcp_test_after_dhcp:
 .Ltls_test_rng_marker:
     .ascii "K18 ARM TLS test RNG init failed\r\n"
 .Ltls_test_rng_marker_end:
+.Ltls_test_listening_marker:
+    .ascii "K18 ARM TLS test listening\r\n"
+.Ltls_test_listening_end:
 #endif
 
 .section .text.net_tls_test_adapter,"ax"
@@ -229,7 +236,7 @@ k18_tls_tcp_adapter_rx_pump:
     // The test endpoint accepts only one exact bounded request shape.
     mov     x9, #(.Ltls_test_get_end-.Ltls_test_get_prefix)
     cmp     x25, x9
-    b.ne    .Ladapter_rx_error
+    b.ne    .Ladapter_rx_http_bad
     add     x9, x20, #K18_TLS_ADAPTER_TX_BUFFER
     adr     x10, .Ltls_test_get_prefix
     mov     x11, #(.Ltls_test_get_end-.Ltls_test_get_prefix-1)
@@ -237,7 +244,7 @@ k18_tls_tcp_adapter_rx_pump:
     ldrb    w12, [x9, x11]
     ldrb    w13, [x10, x11]
     cmp     w12, w13
-    b.ne    .Ladapter_rx_error
+    b.ne    .Ladapter_rx_http_bad
     subs    x11, x11, #1
     b.pl    .Ladapter_http_compare
     mov     x0, x19
@@ -277,6 +284,8 @@ k18_tls_tcp_adapter_rx_pump:
     b       .Ladapter_rx_error
 .Ladapter_rx_stream_error:
     str     x0, [x20, #40]
+    b       .Ladapter_rx_error
+.Ladapter_rx_http_bad:
     b       .Ladapter_rx_error
 .Ladapter_rx_drained:
     str     xzr, [x20, #K18_TLS_ADAPTER_RX_LEN]
@@ -321,9 +330,14 @@ k18_tls_tcp_adapter_tx_pump:
     cmp     x23, x22
     b.hi    .Ladapter_tx_error
     ldr     x9, [x20, #K18_NET_SERVICE_ST_TX_PENDING_LEN]
-    cbz     x9, .Ladapter_tx_ready
+    cbnz    x9, .Ladapter_tx_service_step
+    cmp     x23, x22
+    b.hs    .Ladapter_tx_ready
+.Ladapter_tx_service_step:
     mov     x0, x19
     bl      k18_net_service_step
+    cmp     x0, #K18_NET_SERVICE_BUSY
+    b.eq    .Ladapter_tx_busy
     cbnz    x0, .Ladapter_tx_error
     ldr     x9, [x20, #K18_NET_SERVICE_ST_TX_PENDING_LEN]
     cbnz    x9, .Ladapter_tx_busy
@@ -360,7 +374,9 @@ k18_tls_tcp_adapter_tx_pump:
     cmp     x9, #3
     b.eq    .Ladapter_tx_closed
     cmp     x9, #1
-    b.ne    .Ladapter_tx_tcp_close
+    b.eq    .Ladapter_tx_send_shutdown
+    b       .Ladapter_tx_tcp_close
+.Ladapter_tx_send_shutdown:
     str     xzr, [x21, #K18_TLS_ADAPTER_TX_CLOSE]
     adrp    x0, .Ltls_test_connection
     add     x0, x0, :lo12:.Ltls_test_connection

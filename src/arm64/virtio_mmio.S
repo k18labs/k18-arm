@@ -263,6 +263,127 @@ k18_virtio_mmio_init:
     mov     x0, #K18_VMIO_ERR_ARGUMENT
     ret
 
+// Reset the entire device after init or activation. This deliberately does not
+// reclaim queue/DMA ownership: callers must not reuse outstanding buffers just
+// because reset was requested. A confirmed reset makes the transport inert;
+// callers may then renegotiate and activate queues with safe DMA records.
+// x0=transport state, x1=timeout ticks -> x0=K18_VMIO_*.
+.global k18_virtio_mmio_reset
+.type k18_virtio_mmio_reset,%function
+k18_virtio_mmio_reset:
+    cbz     x0, .Lreset_api_bad_arg
+    tst     x0, #7
+    b.ne    .Lreset_api_bad_arg
+    stp     x29, x30, [sp, #-80]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x19, x0
+    mov     x24, x1                    // timeout ticks
+    cbz     x24, .Lreset_api_arg_error
+    tbnz    x24, #63, .Lreset_api_arg_error
+    ldr     w9, [x19, #K18_VMIO_STATE_ERROR]
+    cbnz    w9, .Lreset_api_state_error
+    ldr     w9, [x19, #K18_VMIO_STATE_STATUS]
+    cmp     w9, #(K18_VMIO_STATUS_ACK | K18_VMIO_STATUS_DRIVER | K18_VMIO_STATUS_FEATURES_OK)
+    b.eq    .Lreset_api_state_ready
+    cmp     w9, #(K18_VMIO_STATUS_ACK | K18_VMIO_STATUS_DRIVER | K18_VMIO_STATUS_FEATURES_OK | K18_VMIO_STATUS_DRIVER_OK)
+    b.ne    .Lreset_api_state_error
+.Lreset_api_state_ready:
+    ldr     x9, [x19, #K18_VMIO_STATE_APERTURE]
+    cmp     x9, #(K18_VMIO_REG_STATUS+4)
+    b.lo    .Lreset_api_arg_error
+    ldr     x21, [x19, #K18_VMIO_STATE_OPS]
+    cbz     x21, .Lreset_api_arg_error
+    tst     x21, #7
+    b.ne    .Lreset_api_arg_error
+    ldr     x9, [x21, #K18_VMIO_OPS_READ32]
+    cbz     x9, .Lreset_api_arg_error
+    ldr     x9, [x21, #K18_VMIO_OPS_WRITE32]
+    cbz     x9, .Lreset_api_arg_error
+    ldr     x9, [x21, #K18_VMIO_OPS_COUNTER]
+    cbz     x9, .Lreset_api_arg_error
+    mov     x20, x21                   // counter wrapper expects ops here
+    ldr     x0, [x19, #K18_VMIO_STATE_PLATFORM_PROOF]
+    ldr     x1, [x19, #K18_VMIO_STATE_MMU_PROOF]
+    ldr     w2, [x19, #K18_VMIO_STATE_CANDIDATE]
+    bl      .Lvalidate_authorization
+    cbnz    x0, .Lreset_api_auth_error
+
+    // Accept either the cached status or a valid device failure indication.
+    // NEEDS_RESET and FAILED are recoverable only through this explicit path.
+    mov     x0, x21
+    mov     w1, #K18_VMIO_REG_STATUS
+    bl      .Lread32
+    cbnz    x1, .Lreset_api_backend_error
+    ldr     w9, [x19, #K18_VMIO_STATE_STATUS]
+    cmp     w0, w9
+    b.eq    .Lreset_api_begin
+    bic     w10, w0, #(K18_VMIO_STATUS_NEEDS_RESET | K18_VMIO_STATUS_FAILED)
+    cmp     w10, w9
+    b.ne    .Lreset_api_state_error
+    and     w10, w0, #(K18_VMIO_STATUS_NEEDS_RESET | K18_VMIO_STATUS_FAILED)
+    cbz     w10, .Lreset_api_state_error
+
+.Lreset_api_begin:
+    ldr     x0, [x21, #K18_VMIO_OPS_CTX]
+    bl      .Lcounter_read
+    cbnz    x1, .Lreset_api_backend_error
+    mov     x22, x0                    // start tick
+    mov     x0, x21
+    mov     w1, #K18_VMIO_REG_STATUS
+    mov     w2, wzr
+    bl      .Lwrite32
+    cbnz    x0, .Lreset_api_backend_error
+    mov     w23, #K18_VMIO_MAX_POLL_READS
+.Lreset_api_poll:
+    mov     x0, x21
+    mov     w1, #K18_VMIO_REG_STATUS
+    bl      .Lread32
+    cbnz    x1, .Lreset_api_backend_error
+    cbz     w0, .Lreset_api_done
+    ldr     x0, [x21, #K18_VMIO_OPS_CTX]
+    bl      .Lcounter_read
+    cbnz    x1, .Lreset_api_backend_error
+    sub     x9, x0, x22
+    tbnz    x9, #63, .Lreset_api_timeout
+    cmp     x9, x24
+    b.hs    .Lreset_api_timeout
+    subs    w23, w23, #1
+    b.ne    .Lreset_api_poll
+    b       .Lreset_api_timeout
+.Lreset_api_done:
+    str     wzr, [x19, #K18_VMIO_STATE_STATUS]
+    str     wzr, [x19, #K18_VMIO_STATE_ERROR]
+    mov     x0, #K18_VMIO_OK
+    b       .Lreset_api_return
+.Lreset_api_arg_error:
+    mov     x0, #K18_VMIO_ERR_ARGUMENT
+    b       .Lreset_api_latch
+.Lreset_api_state_error:
+    mov     x0, #K18_VMIO_ERR_STATE
+    b       .Lreset_api_latch
+.Lreset_api_auth_error:
+    mov     x0, #K18_VMIO_ERR_AUTH
+    b       .Lreset_api_latch
+.Lreset_api_backend_error:
+    mov     x0, #K18_VMIO_ERR_BACKEND
+    b       .Lreset_api_latch
+.Lreset_api_timeout:
+    mov     x0, #K18_VMIO_ERR_TIMEOUT
+.Lreset_api_latch:
+    str     w0, [x19, #K18_VMIO_STATE_ERROR]
+.Lreset_api_return:
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+.Lreset_api_bad_arg:
+    mov     x0, #K18_VMIO_ERR_ARGUMENT
+    ret
+
 // Validate the exact platform/MMU candidate pair. x0=platform, x1=MMU output,
 // x2=candidate index; x0=0 or ERR_AUTH. No callbacks or side effects.
 .Lvalidate_platform_mmu:
@@ -388,9 +509,10 @@ k18_virtio_mmio_init:
 
 // x0=negotiated state (including proof captured during gated init),
 // x1=two queue configs, x2=count=2.
-// Each ring pointer is an exact DMA registry record already transferred to
-// its exclusive device owner. The platform/MMU and coherent-DMA proof is
-// checked before any backend register access. No live backend is linked yet.
+// Each ring pointer is an exact DMA registry record. Descriptor and available
+// rings require device-read ownership. Used rings allow exclusive device-write
+// or shared CPU-read ownership. The platform/MMU and coherent-DMA proof is
+// checked before any backend register access.
 .global k18_virtio_queue_activate
 .type k18_virtio_queue_activate,%function
 k18_virtio_queue_activate:
@@ -410,6 +532,8 @@ k18_virtio_queue_activate:
     ldr     x26, [x19, #K18_VMIO_STATE_PLATFORM_PROOF]
     ldr     x27, [x19, #K18_VMIO_STATE_MMU_PROOF]
     ldr     w28, [x19, #K18_VMIO_STATE_CANDIDATE]
+    ldr     w9, [x19, #K18_VMIO_STATE_ERROR]
+    cbnz    w9, .Lqact_latched_state
     mov     x0, x26
     mov     x1, x27
     mov     x2, x28
@@ -687,6 +811,9 @@ k18_virtio_queue_activate:
     b       .Lqact_done
 .Lqact_index:     mov x0, #K18_VMIO_ERR_INDEX; b .Lqact_fail
 .Lqact_state:     mov x0, #K18_VMIO_ERR_STATE; b .Lqact_fail
+.Lqact_latched_state:
+    mov     x0, #K18_VMIO_ERR_STATE
+    b       .Lqact_done
 .Lqact_queue:     mov x0, #K18_VMIO_ERR_QUEUE; b .Lqact_fail
 .Lqact_owner:     mov x0, #K18_VMIO_ERR_OWNER; b .Lqact_fail
 .Lqact_backend:   mov x0, #K18_VMIO_ERR_BACKEND
@@ -940,6 +1067,8 @@ k18_virtio_queue_notify:
     mov     x22, x3                    // notify_off_multiplier
     cmp     x20, #1
     b.hi    .Lqnotify_index
+    ldr     w9, [x19, #K18_VMIO_STATE_ERROR]
+    cbnz    w9, .Lqnotify_state
     ldr     w9, [x19, #K18_VMIO_STATE_STATUS]
     cmp     w9, #(K18_VMIO_STATUS_ACK | K18_VMIO_STATUS_DRIVER | K18_VMIO_STATUS_FEATURES_OK | K18_VMIO_STATUS_DRIVER_OK)
     b.ne    .Lqnotify_state
@@ -1008,7 +1137,17 @@ k18_virtio_queue_notify:
 .global k18_virtio_queue_publish
 .type k18_virtio_queue_publish,%function
 k18_virtio_queue_publish:
+    stp     x0, x30, [sp, #-16]!
+    bl      .Lpublish_check
+    ldp     x10, x30, [sp], #16
+    cbnz    x0, .Lpublish_return
+    b       .Lpublish_commit
+
+// On success return queue size, outstanding count and owners in x2, x3, x4.
+.Lpublish_check:
     cbz     x0, .Lpublish_queue
+    tst     x0, #7
+    b.ne    .Lpublish_queue
     ldrh    w2, [x0, #K18_VMIO_Q_SIZE]
     cmp     w2, #K18_VMIO_MIN_QUEUE_SIZE
     b.lo    .Lpublish_queue
@@ -1037,15 +1176,153 @@ k18_virtio_queue_publish:
     cbnz    w6, .Lpublish_owner
     ldr     w7, [x5, x1, lsl #2]
     cbz     w7, .Lpublish_length
+    mov     x0, #K18_VMIO_OK
+    ret
+.Lpublish_commit:
     mov     w6, #1
     strb    w6, [x4, x1]
     add     w3, w3, #1
-    strh    w3, [x0, #K18_VMIO_Q_OUTSTANDING]
-    mov     x0, #K18_VMIO_OK
+    strh    w3, [x10, #K18_VMIO_Q_OUTSTANDING]
+.Lpublish_return:
     ret
 .Lpublish_queue:  mov x0, #K18_VMIO_ERR_QUEUE; ret
 .Lpublish_owner:  mov x0, #K18_VMIO_ERR_OWNER; ret
 .Lpublish_length: mov x0, #K18_VMIO_ERR_LENGTH; ret
+
+// x0=private queue state, x1=CPU-owned descriptor ID, x2=avail ring base,
+// x3=avail DMA record. The single CPU writer prepares the descriptor and
+// packet ownership first. Queue metadata and DMA allocations are disjoint.
+.global k18_virtio_queue_submit
+.type k18_virtio_queue_submit,%function
+k18_virtio_queue_submit:
+    mov     x4, xzr
+    b       .Lqueue_submit_common
+.size k18_virtio_queue_submit, .Lqueue_submit_common-k18_virtio_queue_submit
+
+// Variant used by leased product traffic. x4 points to the absolute monotonic
+// deadline. The physical counter is sampled at the final publication boundary.
+.global k18_virtio_queue_submit_guarded
+.type k18_virtio_queue_submit_guarded,%function
+k18_virtio_queue_submit_guarded:
+    cbz     x4, .Lsubmit_guard_argument
+    tst     x4, #7
+    b.ne    .Lsubmit_guard_argument
+    adds    x9, x4, #8
+    b.cs    .Lsubmit_guard_argument
+.Lqueue_submit_common:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x3
+    mov     x27, x4
+    bl      .Lpublish_check
+    cbnz    x0, .Lsubmit_return
+    mov     w23, w2                  // Ring size.
+    ldrh    w24, [x19, #K18_VMIO_Q_NEXT_AVAIL]
+    ldrh    w9, [x19, #K18_VMIO_Q_LAST_USED]
+    sub     w9, w24, w9
+    uxth    w9, w9
+    cmp     w9, w3                   // Avoid writing a still-visible slot.
+    b.ne    .Lsubmit_bad_index
+
+    mov     x0, x22
+    mov     x1, #K18_DMA_OWNER_DEVICE_READ_SHARED_WRITE
+    bl      .Lqact_validate_record
+    cbnz    x0, .Lsubmit_return
+    cmp     x1, x21                  // Bind the ring to the exact allocation.
+    b.ne    .Lsubmit_bad_owner
+    mov     w9, #4                   // Flags and index, followed by ring slots.
+    add     w9, w9, w23, lsl #1
+    cmp     x2, x9
+    b.lo    .Lsubmit_bad_owner
+    ldrh    w9, [x21, #2]
+    cmp     w9, w24
+    b.ne    .Lsubmit_bad_index
+    sub     w9, w23, #1
+    and     w9, w24, w9
+    add     x25, x21, x9, lsl #1
+    ldrh    w26, [x25, #4]
+    strh    w20, [x25, #4]
+
+    mov     x0, x22
+    mov     x1, xzr
+    bl      k18_dma_shared_write_release  // x2 is the full allocation size.
+    cbnz    x0, .Lsubmit_restore_slot
+    cbz     x27, .Lsubmit_commit
+    ldr     x28, [x27]
+    bl      k18_clock_read
+    sub     x9, x0, x28
+    tbnz    x9, #63, .Lsubmit_commit
+    // Restore the private staged slot while software ownership is untouched.
+    // avail.idx remains unchanged, so the device cannot observe this entry.
+    strh    w26, [x25, #4]
+    mov     x0, x22
+    mov     x1, xzr
+    ldr     x2, [x22, #K18_DMA_REC_BYTES]
+    bl      k18_dma_shared_write_release
+    cbnz    x0, .Lsubmit_return
+    mov     x0, #K18_VMIO_ERR_TIMEOUT
+    b       .Lsubmit_return
+.Lsubmit_commit:
+    mov     x10, x19
+    mov     x1, x20
+    ldrh    w3, [x19, #K18_VMIO_Q_OUTSTANDING]
+    ldr     x4, [x19, #K18_VMIO_Q_OWNERS]
+    bl      .Lpublish_commit
+    add     w24, w24, #1
+    strh    w24, [x19, #K18_VMIO_Q_NEXT_AVAIL]
+    cbz     x27, .Lsubmit_publish
+    // Check again after software ownership/index updates and immediately
+    // before the device-visible avail.idx store.
+    ldr     x28, [x27]
+    bl      k18_clock_read
+    sub     x9, x0, x28
+    tbnz    x9, #63, .Lsubmit_publish
+    sub     w9, w24, #1
+    strh    w9, [x19, #K18_VMIO_Q_NEXT_AVAIL]
+    ldr     x4, [x19, #K18_VMIO_Q_OWNERS]
+    strb    wzr, [x4, x20]
+    ldrh    w3, [x19, #K18_VMIO_Q_OUTSTANDING]
+    sub     w3, w3, #1
+    strh    w3, [x19, #K18_VMIO_Q_OUTSTANDING]
+    strh    w26, [x25, #4]
+    mov     x0, x22
+    mov     x1, xzr
+    ldr     x2, [x22, #K18_DMA_REC_BYTES]
+    bl      k18_dma_shared_write_release
+    cbnz    x0, .Lsubmit_return
+    mov     x0, #K18_VMIO_ERR_TIMEOUT
+    b       .Lsubmit_return
+.Lsubmit_publish:
+    strh    w24, [x21, #2]           // Publish the entry only after release.
+    mov     x0, #K18_VMIO_OK          // k18_clock_read leaves CNTVCT in x0.
+    b       .Lsubmit_return
+.Lsubmit_restore_slot:
+    strh    w26, [x25, #4]
+.Lsubmit_bad_owner:
+    mov     x0, #K18_VMIO_ERR_OWNER
+    b       .Lsubmit_return
+.Lsubmit_bad_index:
+    mov     x0, #K18_VMIO_ERR_INDEX
+.Lsubmit_return:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+.Lsubmit_guard_argument:
+    mov     x0, #K18_VMIO_ERR_ARGUMENT
+    ret
+.size k18_virtio_queue_submit_guarded, .-k18_virtio_queue_submit_guarded
 
 // x0=queue state, x1=device used.idx snapshot, x2=used descriptor id,
 // x3=completion length. Advances one completion only after all checks pass.

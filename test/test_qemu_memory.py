@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
 import json
 import struct
@@ -10,6 +11,23 @@ import qemu_memory_smoke as memory
 
 
 class QemuMemoryBuildTests(unittest.TestCase):
+    def test_live_profile_requires_exact_missing_or_bounded_copy_shape(self):
+        self.assertEqual(memory.validate_live_fdt_profile(0, 0, 3),
+                         "FDT_MISSING (strict rejection)")
+        self.assertEqual(memory.validate_live_fdt_profile(0x4ECF9000, 0x1DFD, 0),
+                         "bounded loader-owned DTB copy")
+        for address, size, status in (
+            (0x40000000, 4096, 3),
+            (0, 0, 0),
+            (0x40000001, 4096, 0),
+            (0x40000000, 39, 0),
+            (0x40000000, 256 * 1024 + 1, 0),
+            ((1 << 64) - 4096, 4097, 0),
+        ):
+            with self.subTest(address=address, size=size, status=status):
+                with self.assertRaises(RuntimeError):
+                    memory.validate_live_fdt_profile(address, size, status)
+
     def test_manifest_contains_only_assembly_runtime(self):
         manifest = json.loads((ROOT / "tools/phase2-build/memory-test.json").read_text())
         sources = manifest["efi_sources"] + manifest["kernel_sources"]

@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - name: Install pinned LLVM, QEMU and AAVMF
+      - name: Install build tools and pinned LLVM, QEMU and AAVMF
         run: |
           test -f /runner-ca.crt && test -s /runner-ca.crt || { echo "Missing or empty runner CA bundle" >&2; exit 1; }
           snapshot_dir=$(mktemp -d)
@@ -35,11 +35,13 @@ jobs:
           }
           mkdir "$snapshot_dir/lists"
           snapshot_apt update --error-on=any
-          snapshot_apt install -y --no-install-recommends make python3 \
+          snapshot_apt install -y --no-install-recommends build-essential python3 \
+            ca-certificates curl git openssl \
             clang-21=1:21.1.8-6ubuntu1 lld-21=1:21.1.8-6ubuntu1 llvm-21=1:21.1.8-6ubuntu1 \
             qemu-system-arm=1:10.2.1+ds-1ubuntu3.3 qemu-efi-aarch64=2025.11-3ubuntu7.4
           echo '/usr/lib/llvm-21/bin' >> "$GITHUB_PATH"
       - name: Build and run Phase 1 and Phase 2 acceptance
         run: |
           export PATH=/usr/lib/llvm-21/bin:$PATH
+          bash tools/qemu-profile/build-strict-firmware.sh
           make clean && make phase2-check && make reproduce-check

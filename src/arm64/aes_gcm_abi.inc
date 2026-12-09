@@ -16,7 +16,8 @@
 
 .equ K18_AES_GCM_SEAL,        0
 .equ K18_AES_GCM_OPEN,        1
-.equ K18_AES_GCM_MAX_BYTES,   4096
+.equ K18_AES_GCM_MAX_AAD,     4096
+.equ K18_AES_GCM_MAX_BYTES,   16385
 .equ K18_AES_GCM_TAG_BYTES,   16
 .equ K18_AES_GCM_NONCE_BYTES, 12
 .equ K18_AES_GCM_REQ_BYTES,   96
@@ -36,7 +37,7 @@
 
 // arm_aes_gcm(x0=request) -> status. Request must be 8-byte aligned.
 // key_len is 16 or 32; nonce is exactly 12 bytes; tag is exactly 16 bytes.
-// AAD/data are capped at 4096 bytes. Zero-length input pointers may be null.
+// AAD is capped at 4096 bytes, data and scratch at 16385 bytes. Zero-length input pointers may be null.
 // SEAL writes ciphertext+tag and requires scratch fields to be zero.
 // OPEN authenticates into caller scratch first; final plaintext is copied only
 // after constant-time tag verification. For a structurally valid OPEN request,

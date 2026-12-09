@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and run the isolated DHCPv4 assembly codec under QEMU."""
+"""Run DHCPv4 assembly codec vectors, including timed relay output, under QEMU."""
 from pathlib import Path
 import os
 import shlex

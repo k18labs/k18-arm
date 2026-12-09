@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Boot the assembly EFI loader and its external kernel ELF in AArch64 QEMU."""
 
 import argparse
@@ -99,7 +100,8 @@ def read_boot_output(process, startup_timeout, output_timeout, *,
 
 
 def boot(image, kernel, qemu, firmware_code, firmware_vars, startup_timeout, output_timeout,
-         *, expected_markers=MARKERS, forbidden_markers=(), require_halt=False):
+         *, expected_markers=MARKERS, forbidden_markers=(), require_halt=False,
+         extra_qemu_args=()):
     with tempfile.TemporaryDirectory(prefix="k18-asm-smoke-") as directory:
         directory = Path(directory)
         disk = directory / "disk"
@@ -119,7 +121,7 @@ def boot(image, kernel, qemu, firmware_code, firmware_vars, startup_timeout, out
             "-drive", f"if=pflash,format=raw,unit=1,file={vars_arg}",
             "-drive", f"if=none,format=raw,id=boot,readonly=on,file=fat:{disk_arg}",
             "-device", "virtio-blk-device,drive=boot",
-        ]
+        ] + list(extra_qemu_args)
         with subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         ) as process:

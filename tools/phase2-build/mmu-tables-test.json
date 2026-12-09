@@ -16,7 +16,7 @@
   ],
   "efi_entry": "efi_main",
   "kernel_entry": "kernel_entry",
-  "defines": [],
+  "defines": ["K18_MMU_EXPECT_LIVE_STATUS=3"],
   "include_paths": ["src/arm64"],
   "kernel_linker_script": "src/arm64/kernel.ld"
 }

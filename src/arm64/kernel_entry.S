@@ -1,8 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "boot_abi.inc"
 #include "phase2_fdt_abi.inc"
 #include "phase2_platform_abi.inc"
 #include "phase2_memory_abi.inc"
 #include "phase2_mmu_abi.inc"
+#ifdef K18_PHASE2
+#include "net_runtime_abi.inc"
+#endif
 #ifdef K18_CLOCK_TEST
 #include "clock_test_abi.inc"
 #endif
@@ -249,6 +253,10 @@ kernel_entry:
     add     x2, x2, :lo12:k18_fdt_workspace
     bl      k18_fdt_validate
     cbnz    x0, .Lpark
+    mov     w10, #1
+    adrp    x9, k18_phase2_stage
+    add     x9, x9, :lo12:k18_phase2_stage
+    str     w10, [x9]
     adrp    x0, k18_fdt_workspace
     add     x0, x0, :lo12:k18_fdt_workspace
     b       .Ldiscover_platform
@@ -260,6 +268,10 @@ kernel_entry:
     add     x2, x2, :lo12:k18_platform_output
     bl      k18_platform_discover
     cbnz    x0, .Lpark
+    mov     w10, #2
+    adrp    x9, k18_phase2_stage
+    add     x9, x9, :lo12:k18_phase2_stage
+    str     w10, [x9]
 
     adrp    x9, k18_uart_authorized
     add     x9, x9, :lo12:k18_uart_authorized
@@ -272,6 +284,10 @@ kernel_entry:
     add     x2, x2, :lo12:k18_memory_state
     bl      k18_memory_init
     cbnz    x0, .Lpark
+    mov     w10, #3
+    adrp    x9, k18_phase2_stage
+    add     x9, x9, :lo12:k18_phase2_stage
+    str     w10, [x9]
     mov     x0, x19
     adrp    x1, k18_platform_output
     add     x1, x1, :lo12:k18_platform_output
@@ -279,6 +295,10 @@ kernel_entry:
     add     x2, x2, :lo12:k18_memory_state
     bl      k18_mmu_build
     cbnz    x0, .Lpark
+    mov     w10, #4
+    adrp    x9, k18_phase2_stage
+    add     x9, x9, :lo12:k18_phase2_stage
+    str     w10, [x9]
     mov     x0, x19
     adrp    x1, k18_mmu_output
     add     x1, x1, :lo12:k18_mmu_output
@@ -286,6 +306,10 @@ kernel_entry:
     add     x2, x2, :lo12:k18_memory_state
     bl      k18_mmu_map_stack_aliases
     cbnz    x0, .Lpark
+    mov     w10, #5
+    adrp    x9, k18_phase2_stage
+    add     x9, x9, :lo12:k18_phase2_stage
+    str     w10, [x9]
     adrp    x20, k18_mmu_output
     add     x20, x20, :lo12:k18_mmu_output
     ldr     x0, [x20, #K18_MMU_OUT_TTBR0]
@@ -332,15 +356,142 @@ k18_kernel_after_mmu:
 #ifdef K18_CLOCK_TEST
     b       k18_clock_test_after
 #else
+    mov     w10, #6
+    adrp    x9, k18_phase2_stage
+    add     x9, x9, :lo12:k18_phase2_stage
+    str     w10, [x9]
     bl      k18_clock_init
     cbnz    x0, .Lpark
+    mov     w10, #7
+    adrp    x9, k18_phase2_stage
+    add     x9, x9, :lo12:k18_phase2_stage
+    str     w10, [x9]
 #endif
 #ifdef K18_MMU_TEST
     b       k18_mmu_test_after
 #else
+#ifdef K18_VIRTIO_HW_PROBE_TEST
     adr     x1, .Lready_marker
     mov     x2, #(.Lready_end-.Lready_marker)
     bl      write_qemu_line
+    cbnz    x0, .Lpark
+    bl      k18_virtio_hw_probe
+    cbnz    x0, .Lpark
+    adr     x1, .Lvirtio_probe_marker
+    mov     x2, #(.Lvirtio_probe_end-.Lvirtio_probe_marker)
+    bl      write_qemu_line
+    cbnz    x0, .Lpark
+#else
+    adr     x1, .Lready_marker
+    mov     x2, #(.Lready_end-.Lready_marker)
+    bl      write_qemu_line
+    cbnz    x0, .Lpark
+#if defined(K18_PRODUCT) || defined(K18_TLS_TCP_TEST)
+    // Network startup runs only after Phase 2 proofs, MMU activation, and
+    // clock validation have all succeeded. Any failure parks without a
+    // success marker; strict FDT/MMIO authorization remains unchanged.
+    bl      k18_clock_frequency
+    mov     x4, x0
+    adrp    x0, k18_net_runtime_state
+    add     x0, x0, :lo12:k18_net_runtime_state
+    adrp    x1, k18_platform_output
+    add     x1, x1, :lo12:k18_platform_output
+    adrp    x2, k18_mmu_output
+    add     x2, x2, :lo12:k18_mmu_output
+    adrp    x3, k18_memory_state
+    add     x3, x3, :lo12:k18_memory_state
+    bl      k18_net_runtime_init
+    cbnz    x0, .Lproduct_net_init_failed
+.Lproduct_net_step:
+    bl      k18_clock_read
+    mov     x1, x0
+    adrp    x0, k18_net_runtime_state
+    add     x0, x0, :lo12:k18_net_runtime_state
+    mov     x2, #64
+    bl      k18_net_runtime_step
+    cbnz    x0, .Lproduct_net_step_failed
+    cmp     x1, #K18_NETRT_LEASE_BOUND
+    b.ne    .Lproduct_net_step
+    adr     x1, .Lproduct_lease_marker
+    mov     x2, #(.Lproduct_lease_end-.Lproduct_lease_marker)
+    bl      write_qemu_line
+    cbnz    x0, .Lpark
+#if defined(K18_TLS_TCP_TEST)
+    bl      k18_tls_tcp_test_after_dhcp
+    b       .Lpark
+#elif defined(K18_TCP_ECHO_TEST)
+    // A separate test manifest enables this callback after DHCP succeeds.
+    // The normal product build omits the echo adapter and its test markers.
+    b       k18_tcp_echo_test_after_dhcp
+#else
+    b       .Lpark
+#endif
+.Lproduct_net_init_failed:
+    adrp    x9, k18_net_runtime_state
+    add     x9, x9, :lo12:k18_net_runtime_state
+    ldr     w19, [x9, #K18_NETRT_ST_LAST_RX]
+    ldr     w20, [x9, #K18_NETRT_ST_LAST_TX]
+    adr     x1, .Lproduct_net_init_error
+    mov     x2, #(.Lproduct_net_init_error_end-.Lproduct_net_init_error)
+    bl      write_qemu_line
+    b       .Lproduct_net_error_code
+.Lproduct_net_step_failed:
+    mov     w19, w0
+    adr     x1, .Lproduct_net_step_error
+    mov     x2, #(.Lproduct_net_step_error_end-.Lproduct_net_step_error)
+    bl      write_qemu_line
+ .Lproduct_net_error_code:
+    and     w10, w19, #15
+    cmp     w10, #10
+    add     w10, w10, #'0'
+    b.lo    1f
+    add     w10, w10, #7
+1:
+    and     w11, w20, #15
+    cmp     w11, #10
+    add     w11, w11, #'0'
+    b.lo    2f
+    add     w11, w11, #7
+2:
+    adrp    x12, k18_product_error_code
+    add     x12, x12, :lo12:k18_product_error_code
+    strb    w11, [x12]
+    strb    w10, [x12, #1]
+    adrp    x9, k18_net_runtime_state
+    add     x9, x9, :lo12:k18_net_runtime_state
+    ldrh    w11, [x9, #K18_NETRT_ST_CANDIDATE]
+    and     w11, w11, #15
+    cmp     w11, #10
+    add     w11, w11, #'0'
+    b.lo    5f
+    add     w11, w11, #7
+5:
+    strb    w11, [x12, #2]
+    adrp    x9, k18_platform_output
+    add     x9, x9, :lo12:k18_platform_output
+    ldr     w11, [x9, #K18_PLATFORM_OUT_VIRTIO_COUNT]
+    and     w11, w11, #15
+    cmp     w11, #10
+    add     w11, w11, #'0'
+    b.lo    6f
+    add     w11, w11, #7
+6:
+    strb    w11, [x12, #3]
+    ldr     x11, [x9, #K18_PLATFORM_OUT_VIRTIO_COHERENT_MASK]
+    lsr     x11, x11, #28
+    and     w11, w11, #15
+    cmp     w11, #10
+    add     w11, w11, #'0'
+    b.lo    7f
+    add     w11, w11, #7
+7:
+    strb    w11, [x12, #4]
+    mov     x1, x12
+    mov     x2, #5
+    bl      write_qemu_line
+    b       .Lpark
+#endif
+#endif
     msr     DAIFSet, #15
 .Lclock_after_mmu_wait:
     wfe
@@ -382,6 +533,20 @@ write_qemu_line:
 .Lready_marker:
     .ascii "K18 ARM diagnostic UART ready\r\n"
 .Lready_end:
+.Lproduct_lease_marker:
+    .ascii "K18 ARM product DHCP lease pass\r\n"
+.Lproduct_lease_end:
+.Lproduct_net_init_error:
+    .ascii "K18 ARM product DHCP init failed\r\n"
+.Lproduct_net_init_error_end:
+.Lproduct_net_step_error:
+    .ascii "K18 ARM product DHCP runtime failed\r\n"
+.Lproduct_net_step_error_end:
+#ifdef K18_VIRTIO_HW_PROBE_TEST
+.Lvirtio_probe_marker:
+    .ascii "K18 ARM virtio DRIVER_OK pass\r\n"
+.Lvirtio_probe_end:
+#endif
 
     .section .bss,"aw",%nobits
     .balign 8
@@ -408,5 +573,16 @@ k18_platform_output:
     .global k18_fdt_workspace
 k18_fdt_workspace:
     .zero K18_FDT_WORKSPACE_BYTES
+    // Product progress: 1=FDT, 2=platform, 3=memory, 4=MMU tables,
+    // 5=stack aliases, 6=MMU active, 7=counter initialized.
+    .balign 8
+    .global k18_phase2_stage
+k18_phase2_stage:
+    .zero 4
+
+    .balign 2
+    .global k18_product_error_code
+k18_product_error_code:
+    .zero 5
 
     .section .note.GNU-stack,"",%progbits

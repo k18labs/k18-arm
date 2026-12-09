@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,9 +14,67 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILDER = ROOT / "tools/build_phase2_variant.py"
+TLS_TEST_MANIFEST = ROOT / "tools/phase2-build/tls13-tcp-test.json"
+
+
+class TLSManifestIsolationTests(unittest.TestCase):
+    def test_tls_test_manifest_is_the_only_variant_selecting_the_tls_callback(self):
+        self.assertTrue(TLS_TEST_MANIFEST.is_file(), "missing TLS-over-TCP test manifest")
+        for path in TLS_TEST_MANIFEST.parent.glob("*.json"):
+            with self.subTest(manifest=path.name):
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+                defines = {item.split("=", 1)[0] for item in manifest["defines"]}
+                sources = manifest["efi_sources"] + manifest["kernel_sources"]
+                is_tls_test = path == TLS_TEST_MANIFEST
+                self.assertEqual("K18_TLS_TCP_TEST" in defines, is_tls_test)
+                self.assertEqual("src/arm64/net_tls_test.S" in sources, is_tls_test)
+                if is_tls_test:
+                    self.assertEqual(manifest["kind"], "efi-kernel")
+                    self.assertEqual({name for name in defines if name.endswith("_TEST")},
+                                     {"K18_TLS_TCP_TEST"})
+                    self.assertTrue(all(path.startswith("src/arm64/") for path in sources))
+                    self.assertNotIn("src/arm64/net_echo_test.S", sources)
 
 
 class Phase2BuildTests(unittest.TestCase):
+    def test_tls_tcp_test_image_passes_assembly_checks_and_fails_product_policy(self):
+        if shutil.which("openssl") is None:
+            self.skipTest("OpenSSL is required to generate the test identity")
+        from tools.tls_test_identity import temporary_test_identity
+
+        with temporary_test_identity(self.tmp) as identity:
+            trust = subprocess.run(
+                ["openssl", "verify", "-CAfile", str(identity.certificate), "-purpose",
+                 "sslserver", "-verify_hostname", "localhost", str(identity.certificate)],
+                capture_output=True, text=True, timeout=15, cwd=ROOT,
+            )
+            self.assertEqual(trust.returncode, 0, trust.stderr)
+            rejected = self.outroot / "tls-product-policy"
+            policy = self.run_builder(identity.manifest, rejected, product_policy=True)
+            self.assertNotEqual(policy.returncode, 0)
+            self.assertIn("product policy rejects", policy.stderr)
+            self.assertFalse(rejected.exists())
+            output = self.outroot / "tls13-tcp-test"
+            result = self.run_builder(identity.manifest, output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.assertFalse(identity.certificate.parent.exists())
+        symbols = (output / "kernel.symbols.txt").read_text(encoding="utf-8")
+        names = {line.split()[-1] for line in symbols.splitlines() if " FUNC " in line}
+        self.assertTrue({"k18_tls_tcp_test_after_dhcp", "k18_net_service_init",
+                         "k18_tls13_connection_init", "k18_tls13_stream_feed",
+                         "k18_rng_init", "k18_random_bytes", "k18_p256_sign_hash",
+                         "arm_aes128_encrypt_block"} <= names)
+        self.assertFalse({"k18_tcp_echo_test_after_dhcp", "k18_rng_test_read",
+                          "k18_rng_test_feature", "k18_p256_sign_with_nonce",
+                          "k18_p256_test_mixed_add", "k18_p256_test_point_export"} & names)
+        self.assertNotRegex(symbols, re.compile(r"\sUND\s+\S+\s*$", re.MULTILINE))
+        segments = (output / "kernel.readelf.txt").read_text(encoding="utf-8")
+        self.assertNotRegex(segments, r"(?m)^\s*LOAD\s+[^\n]*\bRW\s*E\b")
+        imports = (output / "efi-imports.log").read_text(encoding="utf-8")
+        self.assertRegex(imports, r"ImportTableRVA:\s*0x0\b")
+        self.assertRegex(imports, r"ImportTableSize:\s*0x0\b")
+
     def test_phase2_product_build_links_platform_discovery_assembly(self):
         manifest_path = ROOT / "tools/phase2-build/arm-product.json"
         data = json.loads(manifest_path.read_text(encoding="utf-8"))

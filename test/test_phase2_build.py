@@ -150,6 +150,8 @@ class Phase2BuildTests(unittest.TestCase):
         mutations = [
             ("test-source", {"kernel_sources": ["test/p256_manifest_stub.S"]},
              "product policy rejects test source"),
+            ("test-source-name", {"kernel_sources": ["src/arm64/net_echo_test.S"]},
+             "product policy rejects test source"),
             ("p256-source", {"kernel_sources": ["src/arm64/p256.S"]},
              "product policy rejects unintegrated crypto source"),
             ("test-define", {"defines": ["K18_PHASE2=1", "K18_P256_TEST"]},
@@ -164,6 +166,15 @@ class Phase2BuildTests(unittest.TestCase):
         mutations.append(("test-source-alias", {
             "kernel_sources": [alias.relative_to(ROOT).as_posix()],
         }, "product policy rejects test source"))
+
+        test_name_alias = self.fixture / "test-name-alias.S"
+        try:
+            test_name_alias.symlink_to(ROOT / "src/arm64/net_echo_test.S")
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"symlinks unavailable for test-name alias check: {error}")
+        mutations.append(("test-source-name-alias", {
+            "kernel_sources": [test_name_alias.relative_to(ROOT).as_posix()],
+        }, "product policy rejects test source name"))
 
         for index, (name, updates, expected) in enumerate(mutations):
             with self.subTest(name=name):

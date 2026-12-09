@@ -19,6 +19,7 @@ ENTRY = re.compile(r"^[A-Za-z_.$][A-Za-z0-9_.$]*$")
 DEFINE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z0-9_./:+-]*)?$")
 OBJECT_STEM = re.compile(r"^[A-Za-z0-9_.-]+$")
 PRODUCT_FORBIDDEN_SOURCE_NAMES = frozenset({"p256.S", "ecdsa_der.S"})
+PRODUCT_TEST_SOURCE_NAME = re.compile(r"(^|[_.-])test([_.-]|$)", re.IGNORECASE)
 HTTPS_PRODUCT_MANIFEST = ROOT / "build" / "phase2" / "https-local" / "https-product.json"
 
 
@@ -137,6 +138,8 @@ def enforce_product_policy(spec, manifest_path, *, https_ipv6: bool | None = Non
             resolved_parts = {part.casefold() for part in resolved.parts}
             if "test" in original_parts or "test" in resolved_parts:
                 raise BuildError(f"product policy rejects test source: {original}")
+            if PRODUCT_TEST_SOURCE_NAME.search(resolved.name):
+                raise BuildError(f"product policy rejects test source name: {original}")
             if (not https_product and
                     resolved.name.casefold() in {name.casefold() for name in PRODUCT_FORBIDDEN_SOURCE_NAMES}):
                 raise BuildError(f"product policy rejects unintegrated crypto source: {original}")

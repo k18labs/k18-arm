@@ -82,6 +82,7 @@ k18_dma_init:
     ret
 
 // x0=pages, x1=alignment in pages, x2=max exclusive physical address (required).
+// The effective ceiling also respects the kernel's identity map aperture.
 // Return x0=status, x1=opaque pointer to a kernel-owned provenance record.
     .global k18_dma_alloc
     .type k18_dma_alloc,%function
@@ -110,7 +111,9 @@ k18_dma_alloc:
     stp     x27, x28, [sp, #80]
     mov     x19, x0
     mov     x20, x1
-    mov     x21, x2
+    mov     x9, #(1 << K18_MMU_VA_BITS)
+    cmp     x2, x9
+    csel    x21, x2, x9, lo
     adrp    x26, k18_dma_state
     add     x26, x26, :lo12:k18_dma_state
     ldr     x9, [x26, #K18_DMA_STATE_MAGIC]
@@ -177,8 +180,6 @@ k18_dma_alloc:
     b.cs    .Ldma_alloc_range
     cmp     x27, x21
     b.hi    .Ldma_alloc_range
-    lsr     x9, x27, #52
-    cbnz    x9, .Ldma_alloc_range
     // Check allocator provenance ranges again before recording this allocation.
     mov     x28, #0
 .Ldma_alloc_overlap_scan:
@@ -262,7 +263,7 @@ k18_dma_alloc:
     ret
 
 // Validate pointer provenance before dereferencing a record. Return x0=status.
-// On success x1=exact registry slot, w2=coherency, x3=exclusive end address.
+// On success x1=exact registry slot, w2=coherency.
 .Ldma_validate_record:
     stp     x29, x30, [sp, #-48]!
     mov     x29, sp
@@ -338,7 +339,7 @@ k18_dma_alloc:
     b.cs    .Ldma_record_bad
     ldr     x15, [x19, #K18_DMA_REC_MAX_PA]
     cbz     x15, .Ldma_record_bad
-    ldr     x16, =0x0010000000000000
+    mov     x16, #(1 << K18_MMU_VA_BITS)
     cmp     x15, x16
     b.hi    .Ldma_record_bad
     tst     x15, #(K18_DMA_PAGE_BYTES-1)
@@ -361,7 +362,6 @@ k18_dma_alloc:
     b.hi    .Ldma_record_bad
     mov     x0, xzr
     mov     x1, x19
-    mov     x3, x14
     b       .Ldma_record_return
 .Ldma_record_uninitialized:
     mov     x0, #K18_DMA_STATUS_NOT_INITIALIZED
@@ -479,9 +479,6 @@ k18_dma_alloc:
 .Ldma_sync_shared:
     cmp     w2, #K18_DMA_COHERENT
     b.ne    .Ldma_sync_config
-    mov     x9, #(1 << K18_MMU_VA_BITS)
-    cmp     x3, x9
-    b.hi    .Ldma_sync_range
     cmp     w23, #5
     b.eq    .Ldma_sync_publish_shared
     cmp     w23, #6

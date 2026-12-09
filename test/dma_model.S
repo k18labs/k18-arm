@@ -79,7 +79,7 @@ _start:
 
     mov     x0, #2
     mov     x1, #2
-    ldr     x2, =test_dma_pool_end
+    mov     x2, #0x0010000000000000
     bl      k18_dma_alloc
     cbnz    x0, .Lfail_alloc
     mov     x19, x1
@@ -91,6 +91,10 @@ _start:
     ldr     x22, [x19, #K18_DMA_REC_BYTES]
     cmp     x22, #(2 * K18_DMA_PAGE_BYTES)
     b.ne    .Lfail_alloc_size
+    ldr     x9, [x19, #K18_DMA_REC_MAX_PA]
+    mov     x10, #0x8000000000
+    cmp     x9, x10
+    b.ne    .Lfail_pa_limit
     ldr     w9, [x19, #K18_DMA_REC_OWNER]
     cmp     w9, #K18_DMA_OWNER_CPU
     b.ne    .Lfail_alloc_owner
@@ -197,6 +201,20 @@ _start:
     cmp     x0, #K18_DMA_STATUS_RECORD
     b.ne    .Lfail_foreign_handle
 
+    // An exclusive operation must reject any record beyond the aperture.
+    // Use completion because it does not touch the record's data pages.
+    mov     w9, #K18_DMA_OWNER_DEVICE_READ
+    str     w9, [x19, #K18_DMA_REC_OWNER]
+    mov     x9, #0x8000000000
+    add     x10, x9, x22
+    str     x9, [x19, #K18_DMA_REC_BASE]
+    str     x10, [x19, #K18_DMA_REC_MAX_PA]
+    check_dma_call k18_dma_device_read_done, K18_DMA_STATUS_RECORD, K18_DMA_OWNER_DEVICE_READ, .Lfail_pa_limit
+    str     wzr, [x19, #K18_DMA_REC_OWNER]
+    str     x20, [x19, #K18_DMA_REC_BASE]
+    ldr     x9, =test_dma_pool_end
+    str     x9, [x19, #K18_DMA_REC_MAX_PA]
+
     // CPU->device-read cleans to PoC when noncoherent and transfers ownership.
     mov     x0, x19
     mov     x1, xzr
@@ -302,7 +320,7 @@ _start:
     add     x9, x28, x22
     str     x28, [x19, #K18_DMA_REC_BASE]
     str     x9, [x19, #K18_DMA_REC_MAX_PA]
-    check_dma_call k18_dma_for_device_write_shared_read, K18_DMA_STATUS_RANGE, K18_DMA_OWNER_CPU, .Lfail_shared_aperture
+    check_dma_call k18_dma_for_device_write_shared_read, K18_DMA_STATUS_RECORD, K18_DMA_OWNER_CPU, .Lfail_shared_aperture
     str     x20, [x19, #K18_DMA_REC_BASE]
     ldr     x9, =test_dma_pool_end
     str     x9, [x19, #K18_DMA_REC_MAX_PA]
@@ -310,7 +328,7 @@ _start:
     add     x9, x28, x22
     str     x28, [x19, #K18_DMA_REC_BASE]
     str     x9, [x19, #K18_DMA_REC_MAX_PA]
-    check_dma_call k18_dma_shared_read_acquire, K18_DMA_STATUS_RANGE, K18_DMA_OWNER_DEVICE_WRITE_SHARED_READ, .Lfail_shared_aperture
+    check_dma_call k18_dma_shared_read_acquire, K18_DMA_STATUS_RECORD, K18_DMA_OWNER_DEVICE_WRITE_SHARED_READ, .Lfail_shared_aperture
     sub     x9, x28, x22
     str     x9, [x19, #K18_DMA_REC_BASE]
     str     x28, [x19, #K18_DMA_REC_MAX_PA]

@@ -56,7 +56,7 @@ k18_rng_collect_seed:
     bl      k18_rng_test_read
 #else
     mrs     x0, S3_3_C2_C4_1     // RNDRRS
-    cset    x1, cs               // architectural C flag reports validity
+    cset    x1, ne               // RNDRRS success is NZCV=0000; timeout is 0100.
 #endif
     cbz     x1, .Linvalid
     ldr     x22, [x21, #K18_RNG_PREVIOUS_RAW]

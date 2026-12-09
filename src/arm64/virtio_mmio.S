@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "virtio_mmio_abi.inc"
 #include "dma_abi.inc"
 #include "phase2_platform_abi.inc"
@@ -712,8 +713,9 @@ k18_virtio_queue_activate:
     mov     x0, #K18_VMIO_ERR_ARGUMENT
     ret
 
-// x0=record pointer, x1=required exclusive owner. Validates exact registry
-// slot provenance and record geometry, then returns x1=PA, x2=bytes.
+// x0=record pointer, x1=required device owner. The used-ring role also
+// accepts device-write/CPU-read sharing on the validated coherent registry.
+// Returns x1=PA and x2=bytes after exact slot and geometry checks.
 .Lqact_validate_record:
     cbz     x0, .Lqrecord_bad
     mov     x9, x0
@@ -760,7 +762,12 @@ k18_virtio_queue_activate:
     b.ne    .Lqrecord_bad
     ldr     w12, [x9, #K18_DMA_REC_OWNER]
     cmp     w12, w10
+    b.eq    .Lqrecord_owner_ok
+    cmp     w10, #K18_DMA_OWNER_DEVICE_WRITE
     b.ne    .Lqrecord_bad
+    cmp     w12, #K18_DMA_OWNER_DEVICE_WRITE_SHARED_READ
+    b.ne    .Lqrecord_bad
+.Lqrecord_owner_ok:
     ldr     w12, [x9, #K18_DMA_REC_PAGES]
     cbz     w12, .Lqrecord_bad
     cmp     w12, #K18_DMA_MAX_PAGES

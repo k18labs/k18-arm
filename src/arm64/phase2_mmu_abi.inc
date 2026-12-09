@@ -1,14 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
 // Private Task 5 translation-table output. Addresses are physical unless named VA.
 .ifndef PHASE2_MMU_ABI_INC
 .equ PHASE2_MMU_ABI_INC, 1
 
-.equ K18_MMU_ABI_VERSION,             1
+.equ K18_MMU_ABI_VERSION,             2
 .equ K18_MMU_PAGE_SHIFT,              12
 .equ K18_MMU_PAGE_BYTES,              4096
 .equ K18_MMU_VA_BITS,                 39
 .equ K18_MMU_MAX_PA_BITS,             52
 .equ K18_MMU_MAX_TABLE_PAGES,         512
-.equ K18_MMU_OUT_BYTES,               112
+.equ K18_MMU_OUT_BYTES,               640
 
 .equ K18_MMU_OUT_MAGIC,               0
 .equ K18_MMU_OUT_VERSION,             8
@@ -27,6 +28,12 @@
 .equ K18_MMU_OUT_RESERVED,            88
 .equ K18_MMU_OUT_ALLOWED_EXTENTS,     96
 .equ K18_MMU_OUT_ALLOWED_COUNT,       104
+.equ K18_MMU_OUT_VIRTIO_COUNT,         88
+.equ K18_MMU_OUT_AUTH_RECORD_VERSION, 92
+.equ K18_MMU_OUT_VIRTIO_OFFSET,       112
+.equ K18_MMU_OUT_VIRTIO_RECORD_BYTES,  16
+.equ K18_MMU_OUT_MAX_VIRTIO,           32
+.equ K18_MMU_AUTH_RECORD_VERSION,       1
 
 .equ K18_MMU_MAGIC,                   0x31554d38314b
 .equ K18_MMU_TEST_MAGIC,              0x31545345544d3831

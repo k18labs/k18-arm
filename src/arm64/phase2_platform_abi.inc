@@ -1,9 +1,10 @@
-// Version 1 fixed platform output record. Fields are little-endian.
+// SPDX-License-Identifier: Apache-2.0
+// Version 2 fixed platform output record. Fields are little-endian.
 .ifndef PHASE2_PLATFORM_ABI_INC
 .equ PHASE2_PLATFORM_ABI_INC, 1
 
 .equ K18_PLATFORM_MAGIC,                 0x31504638314b // K18FP1
-.equ K18_PLATFORM_ABI_VERSION,           1
+.equ K18_PLATFORM_ABI_VERSION,           2
 .equ K18_PLATFORM_OUT_BYTES,             1600
 .equ K18_PLATFORM_MAX_VIRTIO,            32
 .equ K18_PLATFORM_MAX_RESERVATIONS,      64
@@ -19,6 +20,7 @@
 .equ K18_PLATFORM_OUT_TIMER_NODE,         44
 .equ K18_PLATFORM_OUT_RAM_CHECKS,         48
 .equ K18_PLATFORM_OUT_RESERVATIONS,      52
+.equ K18_PLATFORM_OUT_VIRTIO_COHERENT_MASK, 56 // bit i: candidate i has inherited DMA coherence.
 .equ K18_PLATFORM_OUT_VIRTIO_OFFSET,     64
 .equ K18_PLATFORM_OUT_RESERVED_OFFSET,   576
 

@@ -121,6 +121,14 @@ def _write_dhcp_vectors(path):
                         ("late_ack", reply())):
         lines.extend((f"{name}:", ".byte " + ",".join(map(str, frame)),
                       f".equ {name}_bytes, .-{name}"))
+    for name, frame in (
+        ("acquire_stale_offer", reply(xid=0x33221104, message=2)),
+        ("acquire_matching_offer", reply(xid=0x33221103, message=2)),
+    ):
+        lines.append(f"{name}:")
+        for offset in range(0, len(frame), 24):
+            lines.append(".byte " + ",".join(str(byte) for byte in frame[offset:offset + 24]))
+        lines.append(f".equ {name}_bytes, .-{name}")
     lines.append(".popsection")
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 

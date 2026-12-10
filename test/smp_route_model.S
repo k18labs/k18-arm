@@ -149,12 +149,55 @@ _start:
     bl      .Lassert_one
     cbnz    x0, fail_tuple_mismatch
 
+    // Stop after preflight, while the product is initializing the second row.
+    // The same subsequent SYN must be able to reserve the abandoned slot.
+    ldr     x9, =fail_next_init
+    mov     w10, #1
+    str     w10, [x9]
+    ldr     x0, =route_second_syn
+    bl      .Lcall_route
+    cmp     x0, #K18_NET_SMP_ROUTE_WORKER
+    b.ne    fail_reservation
+    ldr     x9, =k18_net_client_table + K18_NET_CLIENT_ROWS + K18_NET_CLIENT_ROW_BYTES
+    ldar    w10, [x9]
+    cbnz    w10, fail_reservation
+    ldr     x0, =route_second_syn
+    bl      .Lcall_route
+    cbnz    x0, fail_reservation
+    cbz     x1, fail_reservation
+    cmp     x2, #1
+    b.ne    fail_reservation
+    cmp     x3, #3
+    b.ne    fail_reservation
+
     ldr     x0, =pass_message
     bl      semihost_write0
     mov     x0, #0x20
     ldr     x1, =exit_success
     hlt     #0xf000
     b       .
+
+// Inspect the actual row at the point CPU0 handles its first SYN. Preflight
+// uses a separate context. Both real rows must still be private here.
+.global __wrap_k18_net_service_worker_step
+__wrap_k18_net_service_worker_step:
+    ldr     x9, =k18_net_client_table + K18_NET_CLIENT_ROWS
+    ldr     x10, [x9, #K18_NET_CLIENT_R_SERVICE_STATE]
+    cmp     x0, x10
+    b.eq    1f
+    add     x9, x9, #K18_NET_CLIENT_ROW_BYTES
+    ldr     x10, [x9, #K18_NET_CLIENT_R_SERVICE_STATE]
+    cmp     x0, x10
+    b.ne    __real_k18_net_service_worker_step
+1:  ldar    w10, [x9]
+    cmp     w10, #K18_NET_CLIENT_ALLOCATING
+    b.ne    fail_reservation
+    ldr     x9, =fail_next_init
+    ldr     w10, [x9]
+    cbz     w10, __real_k18_net_service_worker_step
+    str     wzr, [x9]
+    mov     x0, #K18_NET_WORKER_STATE
+    ret
 
 // x0=frame,x1=preferred worker -> call route_ipv4 with fixed bounded config.
 .Lcall_route:
@@ -221,6 +264,7 @@ FAIL fail_local_source,msg_local_source
 FAIL fail_valid_syn,msg_valid_syn
 FAIL fail_synack,msg_synack
 FAIL fail_identity,msg_identity
+FAIL fail_reservation,msg_reservation
 FAIL fail_established,msg_established
 FAIL fail_unknown,msg_unknown
 FAIL fail_tuple_mismatch,msg_tuple_mismatch
@@ -242,6 +286,7 @@ msg_local_source: .asciz "NET_SMP_ROUTE_FAIL_LOCAL_SOURCE\n"
 msg_valid_syn: .asciz "NET_SMP_ROUTE_FAIL_VALID_SYN\n"
 msg_synack: .asciz "NET_SMP_ROUTE_FAIL_SYNACK\n"
 msg_identity: .asciz "NET_SMP_ROUTE_FAIL_IDENTITY\n"
+msg_reservation: .asciz "NET_SMP_ROUTE_FAIL_RESERVATION\n"
 msg_established: .asciz "NET_SMP_ROUTE_FAIL_ESTABLISHED\n"
 msg_unknown: .asciz "NET_SMP_ROUTE_FAIL_UNKNOWN_NON_SYN\n"
 msg_tuple_mismatch: .asciz "NET_SMP_ROUTE_FAIL_TUPLE_MISMATCH\n"
@@ -249,6 +294,8 @@ exit_success: .xword 0x20026, 0
 exit_failure: .xword 0x20026, 1
 
 .section .data,"aw"
+.balign 4
+fail_next_init: .word 0
 .balign 16
 route_config:
     .xword K18_NET_SMP_ROUTE_CONFIG_MAGIC

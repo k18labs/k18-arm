@@ -71,6 +71,17 @@ k18_net_client_table_init:
 // x0=family,x1=local address,x2=local port,x3=remote address,
 // x4=remote port,x5=worker slot -> x0=status,x1=slot,x2=generation.
 k18_net_client_acquire:
+    mov     w7, wzr
+    b       .Lclient_acquire_common
+.size k18_net_client_acquire, .-k18_net_client_acquire
+
+// CPU0 route creation gets exclusive access to the new service context (x5).
+// Even an ACTIVE duplicate must never hand out an initialization reservation.
+.global k18_net_client_reserve
+.type k18_net_client_reserve,%function
+k18_net_client_reserve:
+    mov     w7, #1
+.Lclient_acquire_common:
     stp     x29, x30, [sp, #-112]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
@@ -142,10 +153,10 @@ k18_net_client_acquire:
     cmp     x28, x27
     b.lo    .Lclient_acquire_argument
 2:
+    mov     w26, w7                 // Keep the reserve-only flag across calls.
     bl      .Lclient_lock
     cbnz    x0, .Lclient_acquire_busy
     mov     x17, #1
-    mov     x26, #K18_NET_CLIENT_MAX
     mov     x27, #0
 .Lclient_scan:
     cmp     x27, #K18_NET_CLIENT_MAX
@@ -194,6 +205,7 @@ k18_net_client_acquire:
     mov     x0, #K18_NET_CLIENT_BUSY
     b       .Lclient_acquire_return
 .Lclient_existing:
+    cbnz    w26, .Lclient_scan_busy
     ldr     x2, [x28, #K18_NET_CLIENT_R_GENERATION]
     mov     x1, x27
     ldr     w3, [x28, #K18_NET_CLIENT_R_WORKER]
@@ -213,7 +225,7 @@ k18_net_client_acquire:
     add     x28, x28, :lo12:k18_net_client_table
     add     x28, x28, #K18_NET_CLIENT_ROWS
     add     x28, x28, x27, lsl #7
-    ldr     w9, [x28, #K18_NET_CLIENT_R_STATUS]
+    ldar    w9, [x28]              // Acquire FREE from a cancelled reservation.
     cbz     w9, .Lclient_reserve
     add     x27, x27, #1
     b       .Lclient_free_scan
@@ -250,9 +262,12 @@ k18_net_client_acquire:
     mov     x0, x28
     bl      .Lclient_reset_context
 .Lclient_publish:
+    cbnz    w26, .Lclient_reserved
     mov     w9, #K18_NET_CLIENT_ACTIVE
     add     x10, x28, #K18_NET_CLIENT_R_STATUS
     stlr    w9, [x10]
+.Lclient_reserved:
+    ldr     x5, [x28, #K18_NET_CLIENT_R_SERVICE_STATE]
     mov     x0, #K18_NET_CLIENT_OK
     mov     x1, x27
     ldr     x2, [x28, #K18_NET_CLIENT_R_GENERATION]
@@ -298,7 +313,49 @@ k18_net_client_acquire:
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #112
     ret
-.size k18_net_client_acquire, .-k18_net_client_acquire
+.size k18_net_client_reserve, .-k18_net_client_reserve
+
+// Only the CPU0 reservation owner can finish its unpublished generation.
+// Other users can neither pin nor drain ALLOCATING rows. The final store
+// releases all preceding initialization or cleanup to the next owner.
+.global k18_net_client_publish
+.type k18_net_client_publish,%function
+k18_net_client_publish:
+    mov     w3, #K18_NET_CLIENT_ACTIVE
+    b       .Lclient_finish_reservation
+.size k18_net_client_publish, .-k18_net_client_publish
+.global k18_net_client_cancel
+.type k18_net_client_cancel,%function
+k18_net_client_cancel:
+    mov     w3, #K18_NET_CLIENT_FREE
+.Lclient_finish_reservation:
+    cmp     x0, #K18_NET_CLIENT_MAX
+    b.hs    .Lclient_context_argument
+    adrp    x4, k18_net_client_table
+    add     x4, x4, :lo12:k18_net_client_table
+    add     x4, x4, #K18_NET_CLIENT_ROWS
+    add     x4, x4, x0, lsl #7
+    ldar    w9, [x4]
+    cmp     w9, #K18_NET_CLIENT_ALLOCATING
+    b.ne    .Lclient_context_stale
+    ldp     x9, x10, [x4, #K18_NET_CLIENT_R_GENERATION]
+    cmp     x9, x1
+    ccmp    x10, x2, #0, eq
+    b.ne    .Lclient_context_stale
+    cbnz    w3, .Lclient_finish_store
+    // Only the TCP context was exposed. All other mutable state was wiped
+    // during reserve. Tuple fields stay stable for concurrent lookup readers
+    // until the next reservation replaces them under the directory lock.
+    str     x30, [sp, #-16]!
+    ldr     x0, [x4, #K18_NET_CLIENT_R_SERVICE_STATE]
+    mov     x1, #K18_NET_CLIENT_SERVICE_BYTES
+    bl      .Lclient_zero_bytes
+    ldr     x30, [sp], #16
+.Lclient_finish_store:
+    stlr    w3, [x4]
+    mov     x0, #K18_NET_CLIENT_OK
+    ret
+.size k18_net_client_cancel, .-k18_net_client_cancel
 
 .global k18_net_client_lookup
 .type k18_net_client_lookup,%function

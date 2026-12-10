@@ -83,6 +83,12 @@
 //           client generation.
 // IPv4 addresses are 4 wire-order bytes; IPv6 addresses are 16 wire-order bytes.
 // An existing tuple returns its original sticky worker and generation.
+// reserve has the same inputs as acquire. Only CPU0's route creator uses it.
+// On success x1..x4 identify a new ALLOCATING row and x5 points to its
+// private TCP context. An existing tuple returns BUSY. Workers cannot pin
+// an ALLOCATING row. The creator calls publish(slot, client_gen, queue_gen)
+// after staging its SYN-ACK, or cancel(slot, client_gen, queue_gen) to wipe
+// the partial TCP context and release the slot. Both reject stale tokens.
 // lookup(x0=family,x1=local-address,x2=local-port,x3=remote-address,
 //        x4=remote-port,x5=expected-generation-or-zero)
 //        -> x0=status,x1=slot,x2=generation,x3=sticky-worker,

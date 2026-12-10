@@ -25,7 +25,6 @@ k18_net_smp_route_ipv4:
     mov     x24, x5                  // immutable product tuple config
     mov     x25, x6                  // caller-owned output frame
     mov     x26, x7                  // output capacity
-    str     xzr, [sp, #136]           // set after client slot publication
     // Shared route parser views are CPU0-owned. Require the exception-owner
     // binding, logical boot slot, and live MPIDR to agree with the validated
     // SMP record before parsing or writing any shared scratch.
@@ -269,29 +268,16 @@ k18_net_smp_route_ipv4:
     mov     x4, x27
     mov     x5, x22
     mov     x6, x23
-    bl      k18_net_client_acquire
+    bl      k18_net_client_reserve
     cbnz    x0, .Lroute_acquire_error
-    mov     x9, #1
-    str     x9, [sp, #136]
-    str     x1, [sp, #96]
-    str     x2, [sp, #104]
-    str     x3, [sp, #112]
-    str     x4, [sp, #120]
-    mov     x0, x1
-    mov     x1, x2
-    bl      k18_net_client_context
-    cbnz    x0, .Lroute_worker_error
-    str     x1, [sp, #128]
-    ldr     x0, [sp, #96]
-    ldr     x1, [sp, #104]
-    ldr     x2, [sp, #120]
-    bl      k18_net_client_completion_valid
-    cbnz    x0, .Lroute_worker_error
-    ldr     x0, [sp, #128]
+    stp     x1, x2, [sp, #96]
+    stp     x3, x4, [sp, #112]
+    str     x5, [sp, #128]           // Private until publish succeeds.
+    mov     x0, x5
     mov     x1, x24
     mov     x2, x19
     bl      .Lroute_configure_context
-    cbnz    x0, .Lroute_worker_error
+    cbnz    x0, .Lroute_cancel
     ldr     x0, [sp, #128]
     mov     x1, x19
     mov     x2, x20
@@ -299,27 +285,25 @@ k18_net_smp_route_ipv4:
     mov     x4, x25
     mov     x5, x26
     bl      k18_net_service_worker_step
-    cbnz    x0, .Lroute_worker_error
+    cbnz    x0, .Lroute_cancel
     cmp     x1, #K18_TCP_FRAME_HEADER_BYTES
-    b.lo    .Lroute_worker_error
+    b.lo    .Lroute_cancel
     // Verify the returned frame is actually a SYN-ACK before publishing the
     // active route to the caller.
     ldrb    w9, [x25, #47]
     mov     w10, #(K18_TCP_FLAG_SYN|K18_TCP_FLAG_ACK)
     and     w9, w9, w10
     cmp     w9, #(K18_TCP_FLAG_SYN|K18_TCP_FLAG_ACK)
-    b.ne    .Lroute_worker_error
-    mov     x2, x1
-    ldr     x3, [sp, #96]
-    ldr     x4, [sp, #104]
-    ldr     x5, [sp, #112]
-    ldr     x6, [sp, #120]
+    b.ne    .Lroute_cancel
+    mov     x27, x1                  // SYN-ACK already staged in CPU0 output.
+    ldp     x0, x1, [sp, #96]
+    ldr     x2, [sp, #120]
+    bl      k18_net_client_publish
+    cbnz    x0, .Lroute_cancel
     mov     x0, #K18_NET_SMP_ROUTE_OK
-    mov     x1, x2
-    mov     x2, x3
-    mov     x3, x4
-    mov     x4, x5
-    mov     x5, x6
+    mov     x1, x27
+    ldp     x2, x3, [sp, #96]
+    ldp     x4, x5, [sp, #112]
     b       .Lroute_return
 
 .Lroute_existing:
@@ -368,13 +352,12 @@ k18_net_smp_route_ipv4:
 .Lroute_state:
     mov     x0, #K18_NET_SMP_ROUTE_STATE
     b       .Lroute_error_return
+.Lroute_cancel:
+    ldp     x0, x1, [sp, #96]
+    ldr     x2, [sp, #120]
+    bl      k18_net_client_cancel
+    cbnz    x0, .Lroute_state
 .Lroute_worker_error:
-    ldr     x9, [sp, #136]
-    cbz     x9, 1f
-    ldr     x0, [sp, #96]
-    ldr     x1, [sp, #104]
-    bl      k18_net_client_mark_draining
-1:
     mov     x0, #K18_NET_SMP_ROUTE_WORKER
     b       .Lroute_error_return
 .Lroute_error_return:

@@ -42,6 +42,11 @@ _start:
     ldr     x0, =msg_fail_used_ring_wrap
     b       test_fail
 4:
+    bl      test_dhcp_acquisition_drops
+    cbz     x0, 41f
+    ldr     x0, =msg_fail_dhcp_acquisition
+    b       test_fail
+41:
     mov     x0, #K18_NETRT_RUNNING
     bl      test_tx_rejects_written_bytes
     cbz     x0, 5f
@@ -1243,6 +1248,141 @@ test_dhcp_used_ring_wrap:
     ldp     x19, x30, [sp], #48
     ret
 
+// Acquisition must ignore a valid but stale DHCP reply, accept the later
+// matching Offer, and reject matching traffic with a nonzero upper num_buffers
+// byte. Every dropped frame returns its validated RX page exactly once.
+test_dhcp_acquisition_drops:
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    bl      .Lreset_queues_and_init
+    cbnz    x0, .Lacquire_drop_fail
+    adrp    x19, k18_net_runtime_state
+    add     x19, x19, :lo12:k18_net_runtime_state
+
+    // A matching Offer with malformed upper num_buffers must not advance.
+    mov     x0, x19
+    ldr     x1, =acquire_matching_offer
+    mov     x2, #acquire_matching_offer_bytes
+    mov     x3, #2
+    mov     x4, #0x101
+    bl      .Linject_acquisition_frame
+    cbnz    x0, .Lacquire_drop_fail
+    cmp     x1, #K18_NETRT_RUNNING
+    b.ne    .Lacquire_drop_fail
+    ldr     w9, [x19, #K18_NETRT_ST_DHCP_CLIENT + K18_DHCPC_ST_MODE]
+    cmp     w9, #K18_DHCPC_SELECTING
+    b.ne    .Lacquire_drop_fail
+    bl      .Lassert_acquisition_rx_reposted
+    cbnz    x0, .Lacquire_drop_fail
+
+    // A checksum-valid Offer with the wrong transaction ID is an ordinary
+    // unmatched packet; it must not terminate DHCP acquisition.
+    mov     x0, x19
+    ldr     x1, =acquire_stale_offer
+    mov     x2, #acquire_stale_offer_bytes
+    mov     x3, #3
+    mov     x4, #1
+    bl      .Linject_acquisition_frame
+    cbnz    x0, .Lacquire_drop_fail
+    cmp     x1, #K18_NETRT_RUNNING
+    b.ne    .Lacquire_drop_fail
+    ldr     w9, [x19, #K18_NETRT_ST_DHCP_CLIENT + K18_DHCPC_ST_MODE]
+    cmp     w9, #K18_DHCPC_SELECTING
+    b.ne    .Lacquire_drop_fail
+    bl      .Lassert_acquisition_rx_reposted
+    cbnz    x0, .Lacquire_drop_fail
+
+    // The subsequent matching Offer proves the two drops left acquisition
+    // state usable and RX ownership correctly reposted.
+    mov     x0, x19
+    ldr     x1, =acquire_matching_offer
+    mov     x2, #acquire_matching_offer_bytes
+    mov     x3, #4
+    mov     x4, #1
+    bl      .Linject_acquisition_frame
+    cbnz    x0, .Lacquire_drop_fail
+    cmp     x1, #K18_NETRT_RUNNING
+    b.ne    .Lacquire_drop_fail
+    ldr     w9, [x19, #K18_NETRT_ST_DHCP_CLIENT + K18_DHCPC_ST_MODE]
+    cmp     w9, #K18_DHCPC_REQUESTING
+    b.ne    .Lacquire_drop_fail
+    bl      .Lassert_acquisition_rx_reposted
+    cbnz    x0, .Lacquire_drop_fail
+    mov     x0, xzr
+    b       .Lacquire_drop_return
+.Lacquire_drop_fail:
+    mov     x0, #1
+.Lacquire_drop_return:
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    ret
+
+// x0=runtime,x1=frame,x2=frame bytes,x3=now,x4=num_buffers -> step result.
+.Linject_acquisition_frame:
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x3
+    mov     x23, x4
+    ldr     x9, [x19, #K18_NETRT_ST_DMA_RECORDS + 48]
+    ldr     x24, [x9, #K18_DMA_REC_BASE]
+    stp     xzr, xzr, [x24]
+    str     xzr, [x24, #8]
+    strh    w23, [x24, #10]
+    add     x10, x24, #12
+    mov     x11, xzr
+1:  cmp     x11, x21
+    b.hs    2f
+    ldrb    w12, [x20, x11]
+    strb    w12, [x10, x11]
+    add     x11, x11, #1
+    b       1b
+2:  ldrh    w11, [x19, #K18_NETRT_ST_RX_QUEUE + K18_VMIO_Q_LAST_USED]
+    ldrh    w12, [x19, #K18_NETRT_ST_RX_QUEUE + K18_VMIO_Q_SIZE]
+    sub     w12, w12, #1
+    and     w12, w11, w12
+    ldr     x9, [x19, #K18_NETRT_ST_DMA_RECORDS + 16]
+    ldr     x24, [x9, #K18_DMA_REC_BASE]
+    add     x9, x24, x12, lsl #3
+    str     wzr, [x9, #4]
+    add     w13, w21, #12
+    str     w13, [x9, #8]
+    add     w11, w11, #1
+    strh    w11, [x24, #2]
+    dmb     oshst
+    mov     x0, x19
+    mov     x1, x22
+    mov     x2, #2
+    bl      k18_net_runtime_step
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    ret
+
+.Lassert_acquisition_rx_reposted:
+    ldrh    w9, [x19, #K18_NETRT_ST_RX_QUEUE + K18_VMIO_Q_OUTSTANDING]
+    cmp     w9, #1
+    b.ne    1f
+    ldr     x9, [x19, #K18_NETRT_ST_DMA_RECORDS + 48]
+    ldr     w9, [x9, #K18_DMA_REC_OWNER]
+    cmp     w9, #K18_DMA_OWNER_DEVICE_WRITE
+    b.ne    1f
+    mov     x0, xzr
+    ret
+1:  mov     x0, #1
+    ret
+
 // TX descriptor zero has no device-writable bytes in either runtime phase.
 test_tx_rejects_written_bytes:
     stp     x19, x30, [sp, #-32]!
@@ -2189,6 +2329,7 @@ msg_fail_config: .asciz "NETRT_FAIL_CONFIG\n"
 msg_fail_runtime: .asciz "NETRT_FAIL_RUNTIME\n"
 msg_fail_product_start: .asciz "NETRT_FAIL_PRODUCT_START\n"
 msg_fail_used_ring_wrap: .asciz "NETRT_FAIL_DHCP_USED_RING_WRAP\n"
+msg_fail_dhcp_acquisition: .asciz "NETRT_FAIL_DHCP_ACQUISITION_DROP\n"
 msg_fail_dhcp_tx_len: .asciz "NETRT_FAIL_DHCP_TX_LENGTH\n"
 msg_fail_bound_tx_len: .asciz "NETRT_FAIL_BOUND_TX_LENGTH\n"
 msg_fail_lease_guard: .asciz "NETRT_FAIL_LEASE_GUARD\n"

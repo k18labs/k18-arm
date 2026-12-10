@@ -48,6 +48,7 @@ def frame(flags, seq, ack, source_port=54321, dest_ip=b"\xc0\x00\x02\x01",
 def vectors_include():
     vectors = {
         "route_good_syn": frame(0x02, 0x01020304, 0),
+        "route_second_syn": frame(0x02, 0x01020304, 0, source_port=54322),
         "route_bad_ip_checksum": frame(0x02, 0x01020304, 0, bad_ip=True),
         "route_bad_tcp_checksum": frame(0x02, 0x01020304, 0, bad_tcp=True),
         "route_loopback_source": frame(0x02, 0x01020304, 0,
@@ -96,6 +97,7 @@ class NetSmpRouteTests(unittest.TestCase):
                 command = " ".join((
                     shlex.quote(CLANG),
                     "--target=aarch64-none-elf -DK18_IPV6_SERVICE=1 -fuse-ld=lld -nostdlib -Wl,--build-id=none",
+                    "-Wl,--wrap=k18_net_service_worker_step",
                     "-I" + shlex.quote(root + "/src/arm64"),
                     "-I" + shlex.quote(out),
                     "-Wl,-T," + shlex.quote(root + "/test/net_service_model.ld"),
@@ -115,6 +117,7 @@ class NetSmpRouteTests(unittest.TestCase):
                 compiled = subprocess.run([
                     *shlex.split(CLANG), "--target=aarch64-none-elf",
                     "-DK18_IPV6_SERVICE=1", "-fuse-ld=lld", "-nostdlib",
+                    "-Wl,--wrap=k18_net_service_worker_step",
                     "-Wl,--build-id=none", "-Isrc/arm64", "-I" + temporary,
                     "-Wl,-T,test/net_service_model.ld", *sources[:-1], "-o", str(image),
                 ], cwd=ROOT, capture_output=True, text=True, timeout=60)

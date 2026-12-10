@@ -21,25 +21,56 @@ _start:
     bl      k18_net_client_table_init
     cbnz    x0, fail_init
 
-    // Reserve one stable row before starting the worker core.
-    mov     x0, #K18_NET_CLIENT_IPV4
-    ldr     x1, =local4
-    mov     x2, #443
-    ldr     x3, =remote4
-    mov     x4, #50123
-    mov     x5, #0
-    mov     x6, #0x77
-    bl      k18_net_client_acquire
+    // Abandon a partially initialized SYN, then reuse its slot. Neither a
+    // mismatched queue generation nor a stale reservation owns that slot.
+    bl      reserve_first
     cbnz    x0, fail_reserve
     cbnz    x1, fail_reserve
+    mov     x20, x2
+    mov     x21, x5
+    str     x20, [x21]
+    mov     x0, #0
+    mov     x1, x20
+    mov     x2, #0x78
+    bl      k18_net_client_cancel
+    cmp     x0, #K18_NET_CLIENT_STALE
+    b.ne    fail_reserve
+    ldr     x9, [x21]
+    cmp     x9, x20
+    b.ne    fail_reserve
+    mov     x0, #0
+    mov     x1, x20
+    mov     x2, #0x77
+    bl      k18_net_client_cancel
+    cbnz    x0, fail_reserve
+    ldr     x9, [x21]
+    cbnz    x9, fail_reserve
+    bl      reserve_first
+    cbnz    x0, fail_reserve
+    cbnz    x1, fail_reserve
+    cmp     x20, x2
+    b.hs    fail_reserve
     ldr     x9, =client_generation
     str     x2, [x9]
     mov     x19, x2
+    mov     x21, x5
+    mov     x0, #0
+    mov     x1, x20
+    mov     x2, #0x77
+    bl      k18_net_client_publish
+    cmp     x0, #K18_NET_CLIENT_STALE
+    b.ne    fail_reserve
+    mov     x0, #0
+    mov     x1, x19
+    mov     x2, #0x78
+    bl      k18_net_client_publish
+    cmp     x0, #K18_NET_CLIENT_STALE
+    b.ne    fail_reserve
     ldr     x9, =k18_net_client_table
     add     x9, x9, #K18_NET_CLIENT_ROWS
     add     x10, x9, #K18_NET_CLIENT_R_STATUS
     ldar    w10, [x10]
-    cmp     w10, #K18_NET_CLIENT_ACTIVE
+    cmp     w10, #K18_NET_CLIENT_ALLOCATING
     b.ne    fail_main_row_status
 
     ldr     x0, =PSCI_CPU_ON64
@@ -48,6 +79,28 @@ _start:
     mov     x3, xzr
     hvc     #0
     cbnz    x0, fail_cpu_on
+
+    // Run the worker's context-acquire path while CPU0 still owns the row.
+    mov     w9, #3
+    ldr     x10, =worker_command
+    stlr    w9, [x10]
+    dsb     ishst
+    sev
+    bl      wait_worker_done
+    ldr     x9, =worker_result
+    ldr     w9, [x9]
+    cmp     w9, #K18_NET_CLIENT_STALE
+    b.ne    fail_reserve
+    mov     w9, #443
+    strh    w9, [x21, #K18_NET_WORKER_ST_LOCAL_PORT]
+    mov     x0, #0
+    mov     x1, x19
+    mov     x2, #0x77
+    bl      k18_net_client_publish
+    cbnz    x0, fail_reserve
+    bl      reserve_first
+    cmp     x0, #K18_NET_CLIENT_BUSY
+    b.ne    fail_reserve
 
     // CPU1 pins the ACTIVE row and announces that mutable state is in use.
     mov     w9, #1
@@ -335,7 +388,27 @@ secondary_entry:
     b.eq    .Lworker_acquire_first
     cmp     w10, #2
     b.eq    .Lworker_acquire_drained
+    cmp     w10, #3
+    b.eq    .Lworker_probe_reservation
     b       .Lsecondary_wait
+.Lworker_probe_reservation:
+    mov     x0, #0
+    ldr     x9, =client_generation
+    ldr     x1, [x9]
+    bl      k18_net_client_context_acquire
+    ldr     x9, =worker_result
+    str     w0, [x9]
+    mov     w10, #1
+    ldr     x9, =worker_done
+    stlr    w10, [x9]
+    dsb     ishst
+    sev
+1:  ldr     x9, =worker_command
+    ldar    w10, [x9]
+    cmp     w10, #1
+    b.eq    .Lworker_acquire_first
+    wfe
+    b       1b
 .Lworker_acquire_first:
     ldr     x9, =client_generation
     ldr     x1, [x9]
@@ -370,6 +443,9 @@ secondary_entry:
     b.eq    fail_worker_busy
     cbnz    x0, fail_worker_acquire
     mov     x20, x1
+    ldrh    w9, [x20, #K18_NET_WORKER_ST_LOCAL_PORT]
+    cmp     w9, #443
+    b.ne    fail_worker_acquire
     mov     x19, x0
     ldr     x9, =worker_lease_held
     mov     w10, #1
@@ -414,6 +490,16 @@ secondary_entry:
     dsb     ishst
     sev
     b       .Lsecondary_wait
+
+reserve_first:
+    mov     x0, #K18_NET_CLIENT_IPV4
+    ldr     x1, =local4
+    mov     x2, #443
+    ldr     x3, =remote4
+    mov     x4, #50123
+    mov     x5, #0
+    mov     x6, #0x77
+    b       k18_net_client_reserve
 
 wait_worker_lease:
     ldr     x9, =worker_lease_held

@@ -681,6 +681,11 @@ k18_virtio_mmio_hw_write32:
     add     x9, x9, :lo12:k18_vmio_hw_model_reset_stuck
     ldr     w10, [x9]
     cbnz    w10, .Lwrite_model_ignore_reset
+    // Complete the modeled device reset before publishing STATUS=0.
+    adrp    x9, k18_vmio_hw_model_queue_ready
+    add     x9, x9, :lo12:k18_vmio_hw_model_queue_ready
+    stp     wzr, wzr, [x9]
+    b       .Lwrite_model_done
 .Lwrite_model_check_notify:
     cmp     w20, #K18_VMIO_REG_QUEUE_NOTIFY
     b.ne    .Lwrite_model_not_notify

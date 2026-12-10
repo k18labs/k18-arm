@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "virtio_mmio_abi.inc"
+#include "virtio_mmio_hw_abi.inc"
 #include "dma_abi.inc"
 #include "phase2_platform_abi.inc"
 #include "phase2_mmu_abi.inc"
@@ -120,6 +121,11 @@ _start:
     ldr     x0, =msg_fail_auth_gate
     b       test_fail
 14:
+    bl      test_hw_model_reset
+    cbz     x0, 20f
+    ldr     x0, =msg_fail_hw_model_reset
+    b       test_fail
+20:
     bl      test_runtime_reset
     cbz     x0, 17f
     ldr     x0, =msg_fail_reset_api
@@ -208,7 +214,7 @@ test_invalid_argument_clears_state:
     adrp    x9, model_ctx
     add     x9, x9, :lo12:model_ctx
     mov     x10, #0
-    mov     x11, #72
+    mov     x11, #((MODEL_CTRL_RESET_STUCK_LATE + 8) / 8)
 .Lreset_model_loop\@:
     str     xzr, [x9, x10, lsl #3]
     add     x10, x10, #1
@@ -290,6 +296,81 @@ test_invalid_argument_clears_state:
     cmp     \reg, #\value
     b.ne    \fail
 .endm
+
+.macro HW_MODEL_WRITE reg, value
+    mov     x0, x19
+    mov     w1, #\reg
+    mov     w2, #\value
+    bl      k18_virtio_mmio_hw_write32
+    cbnz    x0, .Lhw_model_reset_done
+.endm
+
+.macro HW_MODEL_READ_EXPECT reg, value
+    mov     x0, x19
+    mov     w1, #\reg
+    bl      k18_virtio_mmio_hw_read32
+    cbnz    x1, .Lhw_model_reset_fail
+    ASSERT_EQ w0, \value, .Lhw_model_reset_fail
+.endm
+
+.equ MODEL_LIVE_STATUS, K18_VMIO_STATUS_NEGOTIATING | K18_VMIO_STATUS_DRIVER_OK | K18_VMIO_STATUS_NEEDS_RESET
+
+test_hw_model_reset:
+    stp     x29, x30, [sp, #-32]!
+    str     x19, [sp, #16]
+    SET_VALID_AUTH
+    ldr     x0, =k18_platform_output
+    ldr     x1, =k18_mmu_output
+    ldr     x9, =model_ctx
+    str     x9, [x0, #K18_PLATFORM_OUT_VIRTIO_OFFSET]
+    str     x9, [x1, #K18_MMU_OUT_VIRTIO_OFFSET]
+    mov     x2, xzr
+    ldr     x3, =k18_vmio_hw_transport_state
+    bl      k18_virtio_mmio_hw_bind
+    cbnz    x0, .Lhw_model_reset_done
+    mov     x19, x3
+
+    HW_MODEL_WRITE K18_VMIO_REG_QUEUE_SEL, 0
+    HW_MODEL_WRITE K18_VMIO_REG_QUEUE_READY, 1
+    HW_MODEL_WRITE K18_VMIO_REG_QUEUE_SEL, 1
+    HW_MODEL_WRITE K18_VMIO_REG_QUEUE_READY, 1
+    HW_MODEL_WRITE K18_VMIO_REG_STATUS, MODEL_LIVE_STATUS
+
+    // A successful callback return can leave the device reset stuck.
+    ldr     x9, =k18_vmio_hw_model_reset_stuck
+    mov     w10, #1
+    str     w10, [x9]
+    HW_MODEL_WRITE K18_VMIO_REG_STATUS, 0
+    HW_MODEL_READ_EXPECT K18_VMIO_REG_STATUS, MODEL_LIVE_STATUS
+    HW_MODEL_READ_EXPECT K18_VMIO_REG_QUEUE_READY, 1
+    HW_MODEL_WRITE K18_VMIO_REG_QUEUE_SEL, 0
+    HW_MODEL_READ_EXPECT K18_VMIO_REG_QUEUE_READY, 1
+
+    // A rejected reset write must leave status and both queues intact.
+    ldr     x9, =k18_vmio_hw_model_reset_stuck
+    str     wzr, [x9]
+    mov     x0, xzr
+    mov     w1, #K18_VMIO_REG_STATUS
+    mov     w2, wzr
+    bl      k18_virtio_mmio_hw_write32
+    ASSERT_EQ x0, 1, .Lhw_model_reset_fail
+    HW_MODEL_READ_EXPECT K18_VMIO_REG_STATUS, MODEL_LIVE_STATUS
+    HW_MODEL_READ_EXPECT K18_VMIO_REG_QUEUE_READY, 1
+    HW_MODEL_WRITE K18_VMIO_REG_QUEUE_SEL, 1
+    HW_MODEL_READ_EXPECT K18_VMIO_REG_QUEUE_READY, 1
+
+    HW_MODEL_WRITE K18_VMIO_REG_STATUS, 0
+    HW_MODEL_READ_EXPECT K18_VMIO_REG_STATUS, 0
+    HW_MODEL_READ_EXPECT K18_VMIO_REG_QUEUE_READY, 0
+    HW_MODEL_WRITE K18_VMIO_REG_QUEUE_SEL, 0
+    HW_MODEL_READ_EXPECT K18_VMIO_REG_QUEUE_READY, 0
+    b       .Lhw_model_reset_done
+.Lhw_model_reset_fail:
+    mov     x0, #1
+.Lhw_model_reset_done:
+    ldr     x19, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
 
 test_transport_success:
     stp     x29, x30, [sp, #-16]!
@@ -1067,7 +1148,7 @@ test_reset_deadline_disables:
 test_runtime_reset:
     stp     x29, x30, [sp, #-32]!
     mov     x29, sp
-    str     x20, [sp, #16]
+    stp     x20, x21, [sp, #16]
     bl      queue_test_prepare
     cbnz    x0, .Lruntime_reset_fail
     adrp    x0, transport_state
@@ -1151,8 +1232,8 @@ test_runtime_reset:
     cmp     w10, #3
     b.ne    .Lruntime_reset_fail
 
-    // Allow the pre-reset status read, then hold status nonzero after the
-    // reset write so the runtime API exercises its bounded timeout path.
+    mov     w21, #K18_VMIO_ERR_TIMEOUT
+.Lruntime_reset_failure_case:
     bl      queue_test_prepare
     cbnz    x0, .Lruntime_reset_fail
     adrp    x0, transport_state
@@ -1164,24 +1245,39 @@ test_runtime_reset:
     cbnz    x0, .Lruntime_reset_fail
     adrp    x9, model_ctx
     add     x9, x9, :lo12:model_ctx
+    cmp     w21, #K18_VMIO_ERR_BACKEND
+    b.eq    .Lruntime_reset_reject_write
+    // Allow the initial status read, then hold status nonzero during polling.
     mov     w10, #1
     str     w10, [x9, #MODEL_CTRL_RESET_STUCK_LATE]
+    b       .Lruntime_reset_try_failure
+.Lruntime_reset_reject_write:
+    mov     w10, #K18_VMIO_REG_STATUS
+    str     w10, [x9, #MODEL_CTRL_FAIL_WRITE_REG]
+    str     wzr, [x9, #MODEL_CTRL_FAIL_WRITE_VALUE]
+.Lruntime_reset_try_failure:
     adrp    x0, transport_state
     add     x0, x0, :lo12:transport_state
     mov     x1, #3
     bl      k18_virtio_mmio_reset
-    cmp     x0, #K18_VMIO_ERR_TIMEOUT
+    cmp     w0, w21
     b.ne    .Lruntime_reset_fail
     adrp    x9, transport_state
     add     x9, x9, :lo12:transport_state
     ldr     w10, [x9, #K18_VMIO_STATE_ERROR]
-    cmp     w10, #K18_VMIO_ERR_TIMEOUT
+    cmp     w10, w21
     b.ne    .Lruntime_reset_fail
     ldr     w10, [x9, #K18_VMIO_STATE_STATUS]
     cmp     w10, #(K18_VMIO_STATUS_ACK | K18_VMIO_STATUS_DRIVER | K18_VMIO_STATUS_FEATURES_OK | K18_VMIO_STATUS_DRIVER_OK)
     b.ne    .Lruntime_reset_fail
     adrp    x9, model_ctx
     add     x9, x9, :lo12:model_ctx
+    ldr     w10, [x9, #K18_VMIO_REG_STATUS]
+    ASSERT_EQ w10, (K18_VMIO_STATUS_NEGOTIATING | K18_VMIO_STATUS_DRIVER_OK), .Lruntime_reset_fail
+    ldr     w10, [x9, #MODEL_CTRL_READY0]
+    ASSERT_EQ w10, 1, .Lruntime_reset_fail
+    ldr     w10, [x9, #MODEL_CTRL_READY1]
+    ASSERT_EQ w10, 1, .Lruntime_reset_fail
     ldr     w20, [x9, #MODEL_CTRL_WRITE_COUNT]
     adrp    x0, transport_state
     add     x0, x0, :lo12:transport_state
@@ -1196,12 +1292,15 @@ test_runtime_reset:
     ldr     w10, [x9, #MODEL_CTRL_WRITE_COUNT]
     cmp     w10, w20
     b.ne    .Lruntime_reset_fail
+    cmp     w21, #K18_VMIO_ERR_BACKEND
+    mov     w21, #K18_VMIO_ERR_BACKEND
+    b.ne    .Lruntime_reset_failure_case
     mov     x0, xzr
     b       .Lruntime_reset_done
 .Lruntime_reset_fail:
     mov     x0, #1
 .Lruntime_reset_done:
-    ldr     x20, [sp, #16]
+    ldp     x20, x21, [sp, #16]
     ldp     x29, x30, [sp], #32
     ret
 
@@ -2028,11 +2127,6 @@ fake_read32:
     b.ne    3f
     ldr     w10, [x9, #MODEL_CTRL_RESET_STUCK]
     cbnz    w10, 5f
-    ldr     w10, [x9, #MODEL_CTRL_RESET_STUCK_LATE]
-    cbz     w10, 3f
-    ldr     w10, [x9, #MODEL_CTRL_RESET_COUNT]
-    cmp     w10, #2
-    b.hs    5f
 3:  ldr     w0, [x9, x1]
     cmp     w1, #K18_VMIO_REG_STATUS
     b.ne    14f
@@ -2096,14 +2190,14 @@ fake_write32:
     ldr     w10, [x9, #MODEL_CTRL_RESET_COUNT]
     add     w10, w10, #1
     str     w10, [x9, #MODEL_CTRL_RESET_COUNT]
+    ldr     w10, [x9, #MODEL_CTRL_RESET_STUCK]
+    cbnz    w10, 9f
+    ldr     w10, [x9, #MODEL_CTRL_RESET_STUCK_LATE]
+    cbnz    w10, 9f
     str     wzr, [x9, #MODEL_CTRL_READY0]
     str     wzr, [x9, #MODEL_CTRL_READY1]
     str     wzr, [x9, #MODEL_CTRL_Q0_REG_MASK]
     str     wzr, [x9, #MODEL_CTRL_Q1_REG_MASK]
-    ldr     w10, [x9, #MODEL_CTRL_RESET_STUCK]
-    cbnz    w10, 7f
-    ldr     w10, [x9, #MODEL_CTRL_RESET_STUCK_LATE]
-    cbnz    w10, 7f
     str     wzr, [x9, #K18_VMIO_REG_STATUS]
     b       9f
 6:  cmp     w2, #(K18_VMIO_STATUS_ACK | K18_VMIO_STATUS_DRIVER | K18_VMIO_STATUS_FEATURES_OK | K18_VMIO_STATUS_DRIVER_OK)
@@ -2118,9 +2212,6 @@ fake_write32:
     b       9f
 22: mov     x0, #1
     ret
-7:  mov     w10, #1
-    str     w10, [x9, #K18_VMIO_REG_STATUS]
-    b       9f
 11: mov     w10, #(K18_VMIO_STATUS_ACK | K18_VMIO_STATUS_DRIVER)
     str     w10, [x9, #K18_VMIO_REG_STATUS]
     b       9f
@@ -2215,6 +2306,7 @@ msg_fail_queue_reject: .asciz "VNET_FAIL_QUEUE_REJECT\n"
 msg_fail_notify: .asciz "VNET_FAIL_NOTIFY\n"
 msg_fail_auth_gate: .asciz "VNET_FAIL_AUTH_GATE\n"
 msg_fail_reset_api: .asciz "VNET_FAIL_RESET_API\n"
+msg_fail_hw_model_reset: .asciz "VNET_FAIL_HW_MODEL_RESET\n"
 msg_debug_qprepare: .asciz "QPREP_FAIL\n"
 msg_debug_qarg: .asciz "QSETUP_ARGUMENT\n"
 msg_debug_qindex: .asciz "QSETUP_INDEX\n"
@@ -2244,7 +2336,11 @@ ops:
 .section .bss,"aw",%nobits
 .balign 16
 transport_state: .zero K18_VMIO_STATE_BYTES
+.global k18_platform_output
+k18_platform_output:
 platform_auth: .zero K18_PLATFORM_OUT_BYTES
+.global k18_mmu_output
+k18_mmu_output:
 mmu_auth: .zero K18_MMU_OUT_BYTES
 auth_ctx: .zero K18_VMIO_AUTH_BYTES
 queue_cfg: .zero (2 * K18_VMIO_QCFG_BYTES)
@@ -2269,6 +2365,12 @@ model_ctx: .zero 640
 .balign 4
 auth_gate_read_snapshot: .zero 4
 auth_gate_write_snapshot: .zero 4
+.global k18_vmio_hw_model_read_count
+k18_vmio_hw_model_read_count: .zero 4
+.global k18_vmio_hw_model_generation_reads
+k18_vmio_hw_model_generation_reads: .zero 4
+.global k18_vmio_hw_model_generation_after
+k18_vmio_hw_model_generation_after: .zero 4
 .balign 64
 .global k18_dma_state
 k18_dma_state: .zero K18_DMA_STATE_BYTES

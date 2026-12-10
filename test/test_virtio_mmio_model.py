@@ -17,6 +17,7 @@ QEMU = os.environ.get("QEMU", "qemu-system-aarch64")
 class VirtioMmioModelTests(unittest.TestCase):
     def test_transport_ram_model(self):
         for relative in ("src/arm64/virtio_mmio.S", "src/arm64/virtio_mmio_abi.inc",
+                         "src/arm64/virtio_mmio_hw.S",
                          "test/virtio_mmio_model.S", "test/virtio_mmio_model.ld"):
             self.assertTrue((ROOT / relative).is_file(), f"missing {relative}")
         with tempfile.TemporaryDirectory() as temporary:
@@ -28,9 +29,11 @@ class VirtioMmioModelTests(unittest.TestCase):
                 command = " ".join([
                     shlex.quote(CLANG),
                     "--target=aarch64-none-elf -fuse-ld=lld -nostdlib -Wl,--build-id=none",
+                    "-DK18_VMIO_HW_TEST_MODEL",
                     "-I" + shlex.quote(root + "/src/arm64"),
                     "-Wl,-T," + shlex.quote(root + "/test/virtio_mmio_model.ld"),
                     shlex.quote(root + "/src/arm64/virtio_mmio.S"),
+                    shlex.quote(root + "/src/arm64/virtio_mmio_hw.S"),
                     shlex.quote(root + "/test/virtio_mmio_model.S"),
                     "-o", shlex.quote(out + "/virtio-model.elf"),
                     "&&", shlex.quote(QEMU),
@@ -44,8 +47,9 @@ class VirtioMmioModelTests(unittest.TestCase):
                 image = Path(temporary) / "virtio-model.elf"
                 compiled = subprocess.run([
                     CLANG, "--target=aarch64-none-elf", "-fuse-ld=lld", "-nostdlib",
-                    "-Wl,--build-id=none", "-Isrc/arm64", "-Wl,-T,test/virtio_mmio_model.ld",
-                    "src/arm64/virtio_mmio.S", "test/virtio_mmio_model.S", "-o", str(image),
+                    "-Wl,--build-id=none", "-DK18_VMIO_HW_TEST_MODEL", "-Isrc/arm64",
+                    "-Wl,-T,test/virtio_mmio_model.ld", "src/arm64/virtio_mmio.S",
+                    "src/arm64/virtio_mmio_hw.S", "test/virtio_mmio_model.S", "-o", str(image),
                 ], cwd=ROOT, capture_output=True, text=True, timeout=30)
                 self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
                 result = subprocess.run([

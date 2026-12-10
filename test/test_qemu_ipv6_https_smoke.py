@@ -3,15 +3,59 @@
 
 from ipaddress import IPv6Address
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
 from tools import qemu_ipv6_https_smoke as smoke
 
 
+def guest_synack(source, destination, client_port):
+    tcp = struct.pack("!HHIIBBHHH", 443, client_port, 1, 2, 0x50, 0x12, 8192, 0, 0)
+    checksum = smoke.upper_checksum(source, destination, smoke.TCP, tcp)
+    tcp = tcp[:16] + struct.pack("!H", checksum) + tcp[18:]
+    header = struct.pack("!IHBB16s16s", 6 << 28, len(tcp), smoke.TCP, 64, source, destination)
+    return smoke.wire.TAP_MAC + smoke.wire.GUEST_MAC + smoke.ETH_IPV6 + header + tcp
+
+
 class Ipv6HarnessTests(unittest.TestCase):
+    def test_guest_ipv6_tcp_forwarding_records_exact_tuples(self):
+        guest = IPv6Address("2001:db8:1:2:1022:3344:5566:7788").packed
+        frames = (guest_synack(guest, smoke.HOST.packed, 50000),
+                  guest_synack(guest, smoke.OFF_LINK_HOST.packed, 50001))
+        with tempfile.TemporaryFile() as tap:
+            peer = smoke.Ipv6Peer(None, tap.fileno())
+            peer.dad_address = guest
+            for frame in frames:
+                self.assertIsNone(peer.guest_frame(frame))
+            tap.seek(0)
+            self.assertEqual(tap.read(), b"".join(frames))
+
+        self.assertEqual(
+            [(event["family"], event["direction"], event["source"], event["source_port"],
+              event["destination"], event["destination_port"], event["flags"])
+             for event in peer.tcp_trace.snapshot()],
+            [(6, "guest-to-tap", guest, 443, smoke.HOST.packed, 50000, 0x12),
+             (6, "guest-to-tap", guest, 443, smoke.OFF_LINK_HOST.packed, 50001, 0x12)],
+        )
+
+    def test_invalid_guest_ipv6_tcp_is_excluded_from_trace(self):
+        peer = smoke.Ipv6Peer(None, None)
+        peer.dad_address = IPv6Address("2001:db8:1:2:1022:3344:5566:7788").packed
+        frame = guest_synack(peer.dad_address, smoke.HOST.packed, 50000)
+        bad_checksum = frame[:-1] + bytes((frame[-1] ^ 1,))
+        with self.assertRaisesRegex(RuntimeError, "IPv6 Ethernet or payload length"):
+            peer.guest_frame(frame[:-1])
+        with self.assertRaisesRegex(RuntimeError, "TCP tuple or checksum"):
+            peer.guest_frame(bad_checksum)
+        peer.require_silent_tcp.set()
+        with self.assertRaisesRegex(RuntimeError, "malformed Neighbor Advertisement"):
+            peer.guest_frame(frame)
+        self.assertEqual(peer.tcp_trace.snapshot(), ())
+
     def test_wait_address_preserves_early_observation_and_checks_prefix(self):
         peer = smoke.Ipv6Peer(None, None)
         valid = IPv6Address("2001:db8:1:2:1022:3344:5566:7788")

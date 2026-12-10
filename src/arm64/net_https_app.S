@@ -59,7 +59,7 @@ k18_https_after_dhcp_ctx:
     mov     x23, x2
     mov     x24, x3
     bl      k18_rng_init
-    cbnz    x0, .Lhttps_return
+    cbnz    x0, .Lhttps_error_return
     bl      k18_clock_frequency
     cbz     x0, .Lhttps_error_return
     mov     x19, x0
@@ -380,6 +380,11 @@ k18_https_after_dhcp_ctx:
 .Lhttps_error_return:
     // Terminal failures park the product after this callback. Clear the TLS
     // connection, stream, request and response scratch before returning.
+    // Reset the DMA owner first; RX/TX pages remain device-owned until this
+    // bounded quiesce attempt completes, even when the visible TX slot is idle.
+    cbnz    x0, 1f
+    mov     x0, #K18_NETRT_ERR_STATE
+1:  bl      k18_net_runtime_quiesce
     mov     x0, x21
     // Peer reset can retain its generation and cursors. Terminal return also
     // discards these fields, including the pending wire action.

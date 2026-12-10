@@ -142,6 +142,7 @@ class Ipv6Peer(wire.WirePeer):
         if (destination == OFF_LINK_HOST.packed and self.router_block_after is not None
                 and sample >= self.router_block_after):
             raise RuntimeError("guest sent off-link TCP through an expired router")
+        self.tcp_trace.record(frame, "guest-to-tap", sample)
         os.write(self.tap_fd, frame)
         return None
 

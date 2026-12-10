@@ -118,7 +118,7 @@ def _verified_get(host, ca_file, *, timeout):
         raise
 
 
-def _diagnostic(peer, process):
+def _diagnostic(peer, process, directory=None, kernel=None):
     try:
         peer.events.check()
         peer_status = "peer=healthy"
@@ -126,7 +126,14 @@ def _diagnostic(peer, process):
         peer_status = f"peer_error={error!r}"
     tail = peer.tcp_trace.snapshot()[-24:]
     serial = tls_harness.read_available_serial(process.stdout)
-    return f"{peer_status}; tcp_trace_tail={tail!r}; serial_tail={serial[-2000:]!r}"
+    guest = "guest_state=unavailable"
+    if directory is not None and kernel is not None:
+        try:
+            guest = dhcp._boot_diagnostics(directory, kernel)
+        except (OSError, RuntimeError, ValueError) as error:
+            guest = f"guest_state_error={error!r}"
+    return (f"{peer_status}; tcp_trace_tail={tail!r}; "
+            f"{guest}; serial_tail={serial[-2000:]!r}")
 
 
 def run(strict_qemu, firmware_code, firmware_vars, *, openssl="openssl",
@@ -196,7 +203,7 @@ def run(strict_qemu, firmware_code, firmware_vars, *, openssl="openssl",
                     }
                 except (OSError, RuntimeError, TimeoutError, subprocess.TimeoutExpired) as error:
                     raise RuntimeError(f"HTTPS client lifecycle failed: {error}; "
-                                       f"{_diagnostic(peer, process)}") from error
+                                       f"{_diagnostic(peer, process, _directory, kernel)}") from error
     except (OSError, RuntimeError, TimeoutError, subprocess.TimeoutExpired, ValueError) as error:
         raise RuntimeError(f"K18 ARM client-lifecycle acceptance failed: {error}") from error
 

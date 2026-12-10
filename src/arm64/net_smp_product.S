@@ -33,8 +33,8 @@ k18_net_smp_product_init:
     bl      k18_net_client_table_init
     cbnz    x0, .Lsmp_product_init_error
 
-    adrp    x0, k18_https_product_state
-    add     x0, x0, :lo12:k18_https_product_state
+    adrp    x0, k18_net_client0_https_state
+    add     x0, x0, :lo12:k18_net_client0_https_state
     mov     x1, x19
     bl      k18_https_client_prepare_ctx
     cbnz    x0, .Lsmp_product_init_error
@@ -381,6 +381,18 @@ k18_net_smp_product_flush_synack:
     stp     x29, x30, [sp, #-16]!
     mov     x29, sp
     mov     x3, x0
+#if K18_IPV6_SERVICE
+    // CPU0 must first retire its recorded IPv6 descriptor. Generic submit can
+    // otherwise reap and replace it while the IPv6 owner metadata is live.
+    adrp    x11, k18_net_smp_product_pending_synack_len
+    add     x11, x11, :lo12:k18_net_smp_product_pending_synack_len
+    ldar    w12, [x11]
+    cbz     w12, .Lsmp_flush_ok
+    adrp    x9, k18_net_service_ipv6_state
+    add     x9, x9, :lo12:k18_net_service_ipv6_state
+    ldrb    w10, [x9, #K18_NET_SERVICE_IPV6_TX_KIND]
+    cbnz    w10, .Lsmp_flush_busy
+#endif
     adrp    x9, k18_net_smp_product_pending_synack_len
     add     x9, x9, :lo12:k18_net_smp_product_pending_synack_len
     ldar    w10, [x9]
@@ -420,6 +432,14 @@ k18_net_smp_product_drain_tx:
     stp     x19, x20, [sp, #16]
     stp     x21, x22, [sp, #32]
     mov     x19, x0
+#if K18_IPV6_SERVICE
+    // Keep the shared descriptor under the IPv6 path's recorded authority
+    // until net_service_ipv6 retires it on the next service turn.
+    adrp    x9, k18_net_service_ipv6_state
+    add     x9, x9, :lo12:k18_net_service_ipv6_state
+    ldrb    w10, [x9, #K18_NET_SERVICE_IPV6_TX_KIND]
+    cbnz    w10, .Lsmp_product_drain_done
+#endif
     adrp    x20, k18_net_smp_product_state
     add     x20, x20, :lo12:k18_net_smp_product_state
     ldr     w21, [x20, #K18_NET_SMP_PRODUCT_WORKERS_OFF]
@@ -439,7 +459,9 @@ k18_net_smp_product_drain_tx:
     b       4f
 2:  add     w22, w22, #1
     b       1b
-3:  mov     x0, #K18_NET_SMP_PRODUCT_OK
+3:
+.Lsmp_product_drain_done:
+    mov     x0, #K18_NET_SMP_PRODUCT_OK
 4:  ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #48

@@ -15,7 +15,7 @@
     mov     \reg, x28
 .endm
 .equ SVC6_FAMILY, 0
-.equ SVC6_TX_KIND, 1
+.equ SVC6_TX_KIND, K18_NET_SERVICE_IPV6_TX_KIND
 #endif
 
 .section .text.net_service,"ax"
@@ -1081,6 +1081,10 @@ k18_net_service_step_ctx:
     add     x0, x0, :lo12:k18_net_runtime_state
     bl      k18_net_runtime_rx_rearm
     cbnz    x0, .Lsvc_step_rearm_failed
+    // A broken route invariant must not leave the shared DMA descriptor active
+    // when the outer HTTPS callback wipes state and parks CPU0.
+    mov     x0, #K18_NETRT_ERR_STATE
+    bl      k18_net_runtime_quiesce
     b       .Lsvc_step_runtime_error
 #endif
 .Lsvc_step_window_ack_rearm:

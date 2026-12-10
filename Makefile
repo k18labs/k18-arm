@@ -42,7 +42,7 @@ PHASE2_MANIFESTS := mmio-probe fdt-test platform-test memory-test mmu-tables-tes
 	phase2-build-smp-state-test phase2-smp-state-reorder-check phase2-smp-fault-check phase2-smp-start-check phase2-smp-worker-assignment-check phase2-smp-queue-check phase2-smp-dispatch-check phase2-smp-bridge-check phase2-smp-demux-check \
 	phase2-build-arm-product phase2-product-check phase2-live-dhcp-check \
 	phase2-https-product-check phase2-ipv4-only-https-check phase2-dhcp-maintenance-check \
-	phase2-concurrent-https-product-check phase2-client-lifecycle-check \
+	phase2-concurrent-https-product-check phase2-concurrent-https-cpu-matrix-check phase2-client-lifecycle-check \
 	phase2-ipv6-https-check \
 	phase2-build-p256-test p256-test ipv6-neighbor-model-check net-client-model-check \
 	phase2-net-client-check phase2-net-service-worker-check \
@@ -120,6 +120,7 @@ qemu-handoff-reject-check: test-artifacts
 		--kernel "$(PHASE1_BUILD)/invalid-elf/KERNEL.ELF" --qemu "$(QEMU)" \
 		--firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
 	@set -e; for n in 2 3 4 5 6 7 8 9 10 11 12 13 20; do \
+		echo "QEMU invalid-FDT fixture $$n"; \
 		$(PYTHON) tools/qemu_handoff_reject.py --case invalid-fdt \
 			--efi "$(PHASE1_BUILD)/fdt-$$n/BOOTAA64.EFI" --kernel "$(KERNEL_ELF)" \
 			--qemu "$(QEMU)" --firmware-code "$(FIRMWARE_CODE)" \
@@ -211,6 +212,18 @@ phase2-concurrent-https-product-check:
 		--strict-qemu "$(STRICT_QEMU)" --strict-firmware-code "$(STRICT_FIRMWARE_CODE)" \
 		--firmware-vars "$(FIRMWARE_VARS)" --maintenance renew --lease 12,4,8 \
 		--smp-cpus 2 --concurrent-clients
+
+# Exercise overlapping client traffic with one and three worker CPUs. The
+# separate single-core HTTPS gate covers the no-worker single-client profile.
+# Use a longer synthetic lease here because creating two parallel OpenSSL
+# handshakes can consume the short 12-second DHCP T1 window at four vCPUs.
+phase2-concurrent-https-cpu-matrix-check:
+	@set -e; for cpus in 2 4; do \
+		K18_TEST_SCRATCH_ROOT=/tmp/k18-arm-test-scratch unshare --user --map-root-user --net $(PYTHON) tools/qemu_product_dhcp_smoke.py \
+			--strict-qemu "$(STRICT_QEMU)" --strict-firmware-code "$(STRICT_FIRMWARE_CODE)" \
+			--firmware-vars "$(FIRMWARE_VARS)" --maintenance renew --lease 30,10,20 \
+			--smp-cpus "$$cpus" --concurrent-clients; \
+	done
 
 # Prove a clean TLS/TCP close, client-row reap, and a third distinct verified
 # HTTPS lifetime on the strict two-CPU product.
@@ -369,7 +382,7 @@ phase2-qemu-check: phase2-mmio-check phase2-fdt-check phase2-platform-check \
 phase2-check: check phase2-product phase2-builds phase2-qemu-check \
 	phase2-https-product-check phase2-ipv4-only-https-check \
 	phase2-dhcp-maintenance-check phase2-ipv6-https-check \
-	phase2-concurrent-https-product-check phase2-client-lifecycle-check
+	phase2-concurrent-https-product-check phase2-concurrent-https-cpu-matrix-check phase2-client-lifecycle-check
 
 reproduce-check: product
 	@first=$$(sha256sum "$(EFI_IMAGE)" "$(KERNEL_ELF)"); \

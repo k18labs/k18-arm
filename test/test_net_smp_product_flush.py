@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Behavioral regression for the production SMP SYN-ACK flush routine."""
+"""Regressions for the product's CPU0 network ownership hooks."""
 
 import os
 from pathlib import Path
@@ -12,8 +12,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 CLANG = os.environ.get("CLANG", "clang")
 QEMU = os.environ.get("QEMU", "qemu-system-aarch64")
-FUNCTION_START = ".global k18_net_smp_product_flush_synack\n"
-FUNCTION_END = ".size k18_net_smp_product_flush_synack, .-k18_net_smp_product_flush_synack"
+
+
+def extract_function(source, name):
+    start = source.index(f".global {name}\n")
+    end_marker = f".size {name}, .-{name}"
+    end = source.index(end_marker, start) + len(end_marker)
+    return source[start:end]
 
 
 def run(argv, timeout):
@@ -29,9 +34,27 @@ def run(argv, timeout):
 
 class NetSmpProductFlushTests(unittest.TestCase):
     def test_nested_runtime_call_preserves_return_and_flush_statuses(self):
+        self.check_tx_hooks(ipv6=False)
+
+    def test_ipv6_authority_defers_both_tx_hooks_until_retired(self):
+        self.check_tx_hooks(ipv6=True)
+
+    def test_fatal_route_quiesces_after_rearming_rx(self):
+        source = (ROOT / "src/arm64/net_service.S").read_text(encoding="utf-8")
+        fatal = source.split(".Lsvc_step_product_route_fatal:\n", 1)[1].split("#endif", 1)[0]
+        self.assertRegex(
+            fatal,
+            r"bl\s+k18_net_runtime_rx_rearm\s+"
+            r"cbnz\s+x0, \.Lsvc_step_rearm_failed\s+"
+            r"(?://[^\n]*\n\s+)*"
+            r"mov\s+x0, #K18_NETRT_ERR_[A-Z_]+\s+"
+            r"bl\s+k18_net_runtime_quiesce\s+"
+            r"b\s+\.Lsvc_step_runtime_error",
+        )
+
+    def check_tx_hooks(self, *, ipv6):
         source = (ROOT / "src/arm64/net_smp_product.S").read_text(encoding="utf-8")
-        start = source.index(FUNCTION_START)
-        end = source.index(FUNCTION_END, start) + len(FUNCTION_END)
+        functions = ("k18_net_smp_product_flush_synack", "k18_net_smp_product_drain_tx")
         with tempfile.TemporaryDirectory() as temporary:
             function_source = Path(temporary) / "net_smp_product_flush.S"
             if os.name == "nt":
@@ -47,14 +70,16 @@ class NetSmpProductFlushTests(unittest.TestCase):
                 source_path = str(function_source)
             function_source.write_text(
                 '#include "net_smp_product_abi.inc"\n'
-                '#include "net_runtime_abi.inc"\n\n'
-                + source[start:end] + "\n",
+                '#include "net_service_abi.inc"\n'
+                '#include "net_smp_egress_abi.inc"\n\n'
+                + "\n".join(extract_function(source, name) for name in functions) + "\n",
                 encoding="ascii",
             )
             image = f"{output_dir}/net_smp_product_flush_model.elf"
             compiled = run([
                 *shlex.split(CLANG), "--target=aarch64-none-elf", "-fuse-ld=lld",
                 "-nostdlib", "-Wl,--build-id=none", "-Isrc/arm64",
+                f"-DK18_IPV6_SERVICE={int(ipv6)}",
                 "-Wl,-T,test/smp_queue_model.ld",
                 source_path, "test/net_smp_product_flush_model.S",
                 "-o", image,

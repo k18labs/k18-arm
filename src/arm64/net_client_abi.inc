@@ -16,7 +16,12 @@
 .equ K18_NET_CLIENT_HTTPS_BYTES,         K18_HTTPS_STATE_BYTES
 .equ K18_NET_CLIENT_IPV6_PRIVATE_BYTES,  544
 .equ K18_NET_CLIENT_SLOT1_BYTES,         (K18_NET_CLIENT_SERVICE_BYTES + K18_NET_CLIENT_HTTPS_BYTES + K18_NET_CLIENT_IPV6_PRIVATE_BYTES)
-.equ K18_NET_CLIENT_ADDED_BSS_BYTES,     (K18_NET_CLIENT_TABLE_BYTES + K18_NET_CLIENT_SERVICE_BYTES + K18_NET_CLIENT_SLOT1_BYTES)
+#if K18_IPV6_SERVICE
+.equ K18_NET_CLIENT_SLOT0_IPV6_BYTES,    K18_NET_CLIENT_IPV6_PRIVATE_BYTES
+#else
+.equ K18_NET_CLIENT_SLOT0_IPV6_BYTES,    0
+#endif
+.equ K18_NET_CLIENT_ADDED_BSS_BYTES,     (K18_NET_CLIENT_TABLE_BYTES + K18_NET_CLIENT_SERVICE_BYTES + K18_NET_CLIENT_HTTPS_BYTES + K18_NET_CLIENT_SLOT1_BYTES + K18_NET_CLIENT_SLOT0_IPV6_BYTES)
 
 .equ K18_NET_CLIENT_H_MAGIC,             0
 .equ K18_NET_CLIENT_H_VERSION,           8
@@ -66,8 +71,8 @@
 // state wipes occur only after a row has been atomically marked ALLOCATING or
 // REAPING. CPU0 remains the sole network/runtime/DMA owner until Task 7 routing
 // integration; the table is not a multi-client listener by itself.
-// Slot 1 adds 245,088 bytes of state; slot 0 adds its 3,520-byte worker
-// context alongside the existing singleton HTTPS context and metadata.
+// Each row owns its service and HTTPS state. Slot 0 also owns private IPv6
+// state, keeping it disjoint from the legacy CPU0 listener and DMA authority.
 
 // init() -> status. Initializes metadata and installs fixed context pointers.
 // acquire(x0=family,x1=local-address,x2=local-port,x3=remote-address,

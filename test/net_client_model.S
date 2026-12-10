@@ -27,7 +27,7 @@ _start:
     add     x11, x11, #8
     subs    x12, x12, #1
     b.ne    1b
-    ldr     x9, =k18_https_product_state
+    ldr     x9, =k18_net_client0_https_state
     ldr     x10, =0x1122334455667788
     ldr     x11, =HTTPS_TICK_HZ_VALUE
     str     x10, [x9, x11]
@@ -47,6 +47,13 @@ _start:
 
     bl      k18_net_client_table_init
     cbnz    x0, fail_table_init
+    // Worker context lookup uses the fixed two-entry service-state stride.
+    ldr     x9, =k18_net_client1_service_state
+    ldr     x10, =k18_net_client0_service_state
+    sub     x9, x9, x10
+    ldr     x10, =K18_NET_CLIENT_SERVICE_BYTES
+    cmp     x9, x10
+    b.ne    fail_memory_slot0_pointer
     ldr     x9, =k18_net_client_table
     ldr     x10, [x9, #K18_NET_CLIENT_H_MAGIC]
     ldr     x11, =K18_NET_CLIENT_MAGIC
@@ -55,6 +62,35 @@ _start:
     ldr     w10, [x9, #K18_NET_CLIENT_H_COUNT]
     cmp     w10, #2
     b.ne    fail_table_header
+#if K18_IPV6_SERVICE
+    add     x10, x9, #K18_NET_CLIENT_ROWS
+    ldr     x11, [x10, #K18_NET_CLIENT_R_IPV6_PRIVATE]
+    ldr     x12, =k18_net_client0_ipv6_private
+    cmp     x11, x12
+    b.ne    fail_memory_slot0_pointer
+    ldr     x11, [x10, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x12, =k18_net_client0_https_state
+    cmp     x11, x12
+    b.ne    fail_memory_slot0_pointer
+    ldr     x12, =k18_https_product_state
+    cmp     x11, x12
+    b.eq    fail_memory_slot0_alias
+    ldr     x12, =k18_net_service_ipv6_state
+    cmp     x11, x12
+    b.eq    fail_memory_slot0_alias
+    ldr     x11, [x10, #K18_NET_CLIENT_R_IPV6_CONTROL]
+    ldr     x12, =k18_net_service_ipv6_state
+    add     x12, x12, #K18_NET_CLIENT_IPV6_PRIVATE_BYTES
+    cmp     x11, x12
+    b.ne    fail_memory_control_pointer
+    // Row allocation must scrub its private area without overwriting CPU0's
+    // DAD/ND scratch and device-owned IPv6 transmit bookkeeping.
+    ldr     x11, =0x6a6a6a6a6a6a6a6a
+    ldr     x13, =k18_net_service_ipv6_state
+    str     x11, [x13]
+    str     x11, [x13, #K18_NET_CLIENT_IPV6_PRIVATE_BYTES-8]
+    str     x11, [x12]
+#endif
 
     // A held metadata lock reaches the fixed retry bound and fails closed.
     mov     w10, #1
@@ -86,6 +122,19 @@ _start:
     bl      k18_net_client_acquire
     cbnz    x0, fail_acquire4
     cbnz    x1, fail_acquire4
+#if K18_IPV6_SERVICE
+    ldr     x9, =k18_net_service_ipv6_state
+    ldr     x10, =0x6a6a6a6a6a6a6a6a
+    ldr     x11, [x9]
+    cmp     x11, x10
+    b.ne    fail_memory_scratch_first
+    ldr     x11, [x9, #K18_NET_CLIENT_IPV6_PRIVATE_BYTES-8]
+    cmp     x11, x10
+    b.ne    fail_memory_scratch_last
+    ldr     x9, =k18_net_client0_ipv6_private
+    ldr     x10, [x9]
+    cbnz    x10, fail_memory_private_scrub
+#endif
     cmp     x2, #1
     b.ne    fail_generation
     cbnz    x3, fail_worker
@@ -154,7 +203,7 @@ _start:
     ldr     x9, =k18_net_client0_service_state
     ldr     x10, [x9, #K18_NET_WORKER_ST_CONN]
     cbnz    x10, fail_service_wipe
-    ldr     x9, =k18_https_product_state
+    ldr     x9, =k18_net_client0_https_state
     addr_offset x10, x9, HTTPS_CONN
     ldr     x11, [x10]
     cbnz    x11, fail_https_wipe
@@ -230,7 +279,7 @@ _start:
     b.eq    fail_context_alias
     ldr     x11, [x10, #K18_NET_WORKER_ST_CONN]
     cbnz    x11, fail_service_wipe
-    ldr     x9, =k18_https_product_state
+    ldr     x9, =k18_net_client0_https_state
     ldr     x10, =k18_net_client1_https_state
     ldr     x11, =HTTPS_SITE_DESC
     add     x12, x9, x11
@@ -341,7 +390,7 @@ _start:
     ldr     x9, =k18_net_client0_service_state
     ldr     x10, =0xfeedfacecafebeef
     str     x10, [x9, #K18_NET_WORKER_ST_CONN]
-    ldr     x9, =k18_https_product_state
+    ldr     x9, =k18_net_client0_https_state
     mov     x10, #0x5a
     mov     x11, #0
     mov     x12, #15000
@@ -350,7 +399,7 @@ _start:
     subs    x12, x12, #1
     b.ne    3b
     // Restore preserved immutable fields after the deliberate dirty fill.
-    ldr     x9, =k18_https_product_state
+    ldr     x9, =k18_net_client0_https_state
     ldr     x10, =0x1122334455667788
     ldr     x11, =HTTPS_TICK_HZ_VALUE
     str     x10, [x9, x11]
@@ -385,7 +434,7 @@ _start:
     ldr     x11, =0xfeedfacecafebeef
     cmp     x10, x11
     b.ne    fail_service_wipe
-    ldr     x9, =k18_https_product_state
+    ldr     x9, =k18_net_client0_https_state
     addr_offset x10, x9, HTTPS_CONN
     ldr     x11, [x10]
     mov     x12, #0x5a
@@ -497,11 +546,12 @@ _start:
     cmp     x0, #K18_NET_CLIENT_CAPACITY
     b.ne    fail_full_table
 
-    // Added state: second service + HTTPS + IPv6-private area and metadata.
+    // Slot-one HTTPS follows the separate row-zero HTTPS allocation; its
+    // TCP context remains on the worker's fixed service-state stride.
     ldr     x9, =k18_net_client1_https_state
     ldr     x10, =k18_net_client1_service_state
     sub     x11, x9, x10
-    ldr     x12, =K18_NET_CLIENT_SERVICE_BYTES
+    ldr     x12, =(K18_NET_CLIENT_SERVICE_BYTES + K18_NET_CLIENT_HTTPS_BYTES)
     cmp     x11, x12
     b.ne    fail_memory
     ldr     x9, =k18_net_client1_ipv6_private
@@ -516,9 +566,9 @@ _start:
     cmp     x10, x11
     b.ne    fail_stack
     ldr     x9, =K18_NET_CLIENT_ADDED_BSS_BYTES
-    ldr     x10, =248928
+    ldr     x10, =490496
     cmp     x9, x10
-    b.ne    fail_memory
+    b.ne    fail_memory_total
 
     ldr     x0, =pass_message
     bl      semihost_write0
@@ -573,6 +623,13 @@ FAIL fail_invalid, msg_invalid
 FAIL fail_alias, msg_alias
 FAIL fail_full_table, msg_full_table
 FAIL fail_memory, msg_memory
+FAIL fail_memory_slot0_pointer, msg_memory_slot0_pointer
+FAIL fail_memory_slot0_alias, msg_memory_slot0_alias
+FAIL fail_memory_control_pointer, msg_memory_control_pointer
+FAIL fail_memory_scratch_first, msg_memory_scratch_first
+FAIL fail_memory_scratch_last, msg_memory_scratch_last
+FAIL fail_memory_total, msg_memory_total
+FAIL fail_memory_private_scrub, msg_memory_private_scrub
 FAIL fail_stack, msg_stack
 FAIL fail_lookup_hit, msg_lookup_hit
 FAIL fail_lookup_miss, msg_lookup_miss
@@ -621,6 +678,13 @@ msg_invalid: .asciz "NET_CLIENT_FAIL_INVALID\n"
 msg_alias: .asciz "NET_CLIENT_FAIL_ALIAS\n"
 msg_full_table: .asciz "NET_CLIENT_FAIL_FULL_TABLE\n"
 msg_memory: .asciz "NET_CLIENT_FAIL_MEMORY\n"
+msg_memory_slot0_pointer: .asciz "NET_CLIENT_FAIL_MEMORY_SLOT0_POINTER\n"
+msg_memory_slot0_alias: .asciz "NET_CLIENT_FAIL_MEMORY_SLOT0_ALIAS\n"
+msg_memory_control_pointer: .asciz "NET_CLIENT_FAIL_MEMORY_CONTROL_POINTER\n"
+msg_memory_scratch_first: .asciz "NET_CLIENT_FAIL_MEMORY_SCRATCH_FIRST\n"
+msg_memory_scratch_last: .asciz "NET_CLIENT_FAIL_MEMORY_SCRATCH_LAST\n"
+msg_memory_total: .asciz "NET_CLIENT_FAIL_MEMORY_TOTAL\n"
+msg_memory_private_scrub: .asciz "NET_CLIENT_FAIL_MEMORY_PRIVATE_SCRUB\n"
 msg_stack: .asciz "NET_CLIENT_FAIL_STACK\n"
 msg_lookup_hit: .asciz "NET_CLIENT_FAIL_LOOKUP_HIT\n"
 msg_lookup_miss: .asciz "NET_CLIENT_FAIL_LOOKUP_MISS\n"

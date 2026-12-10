@@ -149,6 +149,9 @@ _start:
     cmp     x19, #K18_DISPATCH_WORKER_SLOTS
     b.lo    .Lfill_ingress
     bl      reset_frame
+    ldr     x9, =model_release_busy
+    mov     w10, #2
+    str     w10, [x9]
     mov     x0, #0
     mov     x1, #MODEL_CLIENT_GEN
     bl      k18_net_smp_cpu0_dispatch_rx
@@ -161,6 +164,31 @@ _start:
     ldr     w10, [x9]
     cmp     w10, #2
     b.ne    fail_full_rearm
+
+    // If all synchronous retries are busy, retain one exact rollback.
+    // The next bridge turn must retire it before acquiring a new pin.
+    ldr     x9, =model_release_busy
+    mov     w10, #8
+    str     w10, [x9]
+    mov     x0, #0
+    mov     x1, #MODEL_CLIENT_GEN
+    ldr     x2, =model_source_frame
+    mov     x3, #MODEL_FRAME_BYTES
+    bl      k18_net_smp_cpu0_dispatch_borrowed
+    cmp     x0, #K18_NET_SMP_BRIDGE_CLIENT
+    b.ne    fail_lease_rollback
+    ldr     w9, model_client_leases
+    cmp     w9, #1
+    b.ne    fail_lease_rollback
+    mov     x0, #0
+    mov     x1, #MODEL_CLIENT_GEN
+    ldr     x2, =model_source_frame
+    mov     x3, #MODEL_FRAME_BYTES
+    bl      k18_net_smp_cpu0_dispatch_borrowed
+    cmp     x0, #K18_DISPATCH_FULL
+    b.ne    fail_lease_rollback
+    ldr     w9, model_client_leases
+    cbnz    w9, fail_lease_rollback
     mov     x19, #0
 .Ldrain_ingress:
     ldr     x0, =k18_smp_dispatch_state
@@ -255,6 +283,32 @@ _start:
     ldr     x9, =model_client_leases
     ldr     w10, [x9]
     cbnz    w10, fail_lease_complete
+
+    // A consumed malformed descriptor may release its pin only if the
+    // validated slab identity matches, including during transient BUSY.
+    mov     x0, #0
+    mov     x1, #MODEL_CLIENT_GEN
+    ldr     x2, =model_expected_frame
+    mov     x3, #MODEL_FRAME_BYTES
+    bl      k18_net_smp_cpu0_dispatch_borrowed
+    cbnz    x0, fail_borrowed
+    ldr     x9, =k18_smp_dispatch_ingress_queues
+    add     x9, x9, #K18_SMPQ_BYTES
+    ldr     w10, [x9, #K18_SMPQ_CONSUMER_OFF]
+    and     x10, x10, #K18_SMPQ_MASK
+    add     x9, x9, x10, lsl #6
+    str     wzr, [x9, #(K18_SMPQ_ENTRIES_OFF + K18_SMPQ_MSG_TYPE)]
+    ldr     x9, =model_release_busy
+    mov     w10, #2
+    str     w10, [x9]
+    ldr     x0, =k18_smp_dispatch_state
+    mov     x1, #1
+    mov     x2, #MODEL_QGEN
+    bl      k18_smp_dispatch_take_rx
+    cmp     x0, #K18_DISPATCH_INVALID
+    b.ne    fail_take_invalid
+    ldr     w9, model_client_leases
+    cbnz    w9, fail_lease_complete
 
     ldr     x0, =msg_pass
     bl      semihost_write0
@@ -398,6 +452,14 @@ k18_net_client_context_acquire:
 
 .global k18_net_client_context_release
 k18_net_client_context_release:
+    ldr     x9, =model_release_busy
+    ldr     w10, [x9]
+    cbz     w10, 2f
+    sub     w10, w10, #1
+    str     w10, [x9]
+    mov     x0, #K18_NET_CLIENT_BUSY
+    ret
+2:
     adrp    x9, model_client_leases
     add     x9, x9, :lo12:model_client_leases
     ldr     w10, [x9]
@@ -459,4 +521,5 @@ model_borrow_count: .zero 4
 model_rearm_count: .zero 4
 model_stale_client: .zero 4
 model_client_leases: .zero 4
+model_release_busy: .zero 4
 model_empty_rx: .zero 4

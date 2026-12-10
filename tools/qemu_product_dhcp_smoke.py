@@ -42,6 +42,8 @@ FAILURE_MARKERS = (
 )
 EXPECTED_MARKERS = harness.MARKERS[:3] + (READY_MARKER, LEASE_MARKER)
 SCENARIOS = ("renew", "rebind", "nak", "expiry", "expiry-pending")
+HTTPS_STREAM_OFFSET = 98368
+TLS13_STREAM_MAGIC = 0x31525453  # STR1; the initialized empty-stream marker.
 PAGE_BYTES = 4096
 SMP_MAGIC = 0x0031504D5338314B
 SMP_VERSION = 1
@@ -468,11 +470,20 @@ def _check_park(directory, kernel, scenario, lease_seconds, expected_cpu_count):
         if ((status, reason) != (2, 16 if scenario == "nak" else 15)
                 or any(runtime[72:104]) or any(runtime[872:880])):
             raise RuntimeError(f"guest retained a lease or failed for the wrong reason ({status}, {reason})")
-        state_pa = image_delta + elf_symbol(kernel, "k18_https_product_state")
+        state_pa = image_delta + elf_symbol(kernel, "k18_net_client0_https_state")
         # Read exactly the mutable portion and the immutable HTTPS tick Hz.
         state = qmp.read_physical(directory, state_pa, 240008, "https-wipe.bin")
-        if any(state[:240000]) or not any(state[240000:]):
-            raise RuntimeError("guest retained mutable HTTPS data or lost the counter frequency")
+        mutable = bytearray(state[:240000])
+        stream_magic, = struct.unpack_from("<I", mutable, HTTPS_STREAM_OFFSET)
+        mutable[HTTPS_STREAM_OFFSET:HTTPS_STREAM_OFFSET + 8] = bytes(8)
+        if any(mutable) or stream_magic != TLS13_STREAM_MAGIC or not any(state[240000:]):
+            retained = [index for index, value in enumerate(mutable) if value][:16]
+            tick_hz, = struct.unpack_from("<Q", state, 240000)
+            raise RuntimeError(
+                "guest retained mutable HTTPS data or lost the counter frequency "
+                f"(first_nonzero_offsets={retained}, stream_magic={stream_magic:#x}, "
+                f"tick_hz={tick_hz})"
+            )
         if scenario.startswith("expiry"):
             service_pa = image_delta + elf_symbol(kernel, "k18_net_service_state")
             # K18_NET_SERVICE_ST_NOW is the final service turn's timer sample.
@@ -585,16 +596,23 @@ def _boot_diagnostics(directory, kernel):
         worker_magic, = struct.unpack_from("<Q", worker_runtime)
         worker_version, worker_phase, worker_id = struct.unpack_from("<III", worker_runtime, 8)
         worker_client, worker_rx_slot = struct.unpack_from("<II", worker_runtime, 20)
+        worker_flags, = struct.unpack_from("<I", worker_runtime, 28)
         worker_diag_data = read_optional("k18_smp_worker_diag", 24)
         worker_diag = (struct.unpack("<6I", worker_diag_data)
                        if worker_diag_data is not None else None)
+        lifecycle_fatal_data = read_optional("k18_smp_worker_lifecycle_fatal_code", 4)
+        lifecycle_fatal = (struct.unpack("<I", lifecycle_fatal_data)[0]
+                           if lifecycle_fatal_data is not None else None)
+        lifecycle_https_data = read_optional("k18_smp_worker_lifecycle_https_status", 4)
+        lifecycle_https_status = (struct.unpack("<I", lifecycle_https_data)[0]
+                                  if lifecycle_https_data is not None else None)
         https_worker_diag_data = read_optional("k18_net_https_worker_diag", 16)
         https_worker_diag = (struct.unpack("<4I", https_worker_diag_data)
                              if https_worker_diag_data is not None else None)
         https_states = []
         tcp_states = []
         for label, https_symbol, service_symbol in (
-            ("client0", "k18_https_product_state", "k18_net_client0_service_state"),
+            ("client0", "k18_net_client0_https_state", "k18_net_client0_service_state"),
             ("client1", "k18_net_client1_https_state", "k18_net_client1_service_state"),
         ):
             https_header = read_at(https_symbol, 0, 64)
@@ -690,6 +708,7 @@ def _boot_diagnostics(directory, kernel):
         tx_avail_idx, = struct.unpack_from("<H", tx_avail, 2)
         tx_used_idx, = struct.unpack_from("<H", tx_used, 2)
         pending_synack, = struct.unpack("<Q", read("k18_net_smp_product_pending_synack_len", 8))
+        ipv6_tx_authority = read("k18_net_service_ipv6_state", 2)[1]
         route_calls = read_optional("k18_net_smp_product_diag_route_calls", 24)
         route_summary = ((struct.unpack_from("<Q", route_calls)[0],
                           struct.unpack_from("<I", route_calls, 8)[0],
@@ -725,6 +744,7 @@ def _boot_diagnostics(directory, kernel):
                 f"queues_in=({ingress_header},{ingress_state}) "
                 f"queues_out=({egress_header},{egress_state}) clients={client_rows} "
                 f"runtime_rx_tx=({rx_count},{tx_count}) pending_synack={pending_synack} "
+                f"ipv6_tx_authority={ipv6_tx_authority} "
                 f"rx_ring={rx_queue} avail_idx={rx_avail_idx} used_idx={rx_used_idx} "
                 f"rx_dma_owner={rx_dma_owner} rx_buffer={rx_buffer:#x} "
                 f"rx_desc0={rx_desc0} rx_used_entry={rx_used_entry} "
@@ -732,10 +752,12 @@ def _boot_diagnostics(directory, kernel):
                 f"tx_busy_diag={tx_busy} "
                 f"route_calls={route_summary} "
                 f"route_result={route_result} dispatch_result={dispatch_result} "
-                f"service_stage={service_stage} ethertype={service_ethertype:#x} "
+                f"service_stage={service_stage} ethertype={service_ethertype!r} "
                 f"service_status={service_status} "
                 f"worker=({worker_magic:#x},{worker_version},{worker_phase},{worker_id},"
-                f"client={worker_client},rx_slot={worker_rx_slot},diag={worker_diag}) "
+                f"client={worker_client},rx_slot={worker_rx_slot},flags={worker_flags:#x},"
+                f"diag={worker_diag},lifecycle_fatal={lifecycle_fatal},"
+                f"https_status={lifecycle_https_status}) "
                 f"https_worker_diag={https_worker_diag} "
                 f"https_clients={https_states} tcp_clients={tcp_states} "
                 f"platform_smp_flags={smp_flags:#x} "

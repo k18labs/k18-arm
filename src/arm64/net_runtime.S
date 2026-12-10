@@ -205,10 +205,9 @@ k18_net_runtime_init:
     b       .Lnet_init_error
 .Lnet_fail_auth:
     mov     x0, #K18_NETRT_ERR_AUTH
+    b       .Lnet_init_error
 .Lnet_attach_fail:
-    mov     w10, #K18_NETRT_DISABLED
-    str     w10, [x19, #K18_NETRT_ST_STATUS]
-    str     w0, [x19, #K18_NETRT_ST_ERROR]
+    bl      k18_net_runtime_quiesce
     b       .Lnet_init_return
 .Lnet_init_error:
     mov     x19, x0
@@ -737,9 +736,10 @@ k18_net_runtime_step:
     mov     x1, #K18_NETRT_RUNNING
     b       .Lnet_step_return
 .Lnet_step_fail:
-    mov     w10, #K18_NETRT_DISABLED
-    str     w10, [x19, #K18_NETRT_ST_STATUS]
-    str     w0, [x19, #K18_NETRT_ST_ERROR]
+    // A fatal queue/transport error can leave the posted RX buffer device-
+    // owned even when TX is idle. Use the same one-shot reset barrier as
+    // lease loss; quiesce stores and returns the original runtime error.
+    bl      k18_net_runtime_quiesce
     mov     x1, #K18_NETRT_DISABLED
 .Lnet_step_return:
     ldp     x21, x22, [sp, #32]
@@ -995,9 +995,7 @@ k18_net_runtime_maintenance:
 .Lnet_maintenance_packet:
     mov     x0, #K18_NETRT_ERR_PACKET
 .Lnet_maintenance_fail:
-    mov     w9, #K18_NETRT_DISABLED
-    str     w9, [x19, #K18_NETRT_ST_STATUS]
-    str     w0, [x19, #K18_NETRT_ST_ERROR]
+    bl      k18_net_runtime_quiesce
 .Lnet_maintenance_return:
     ldp     x23, x24, [sp, #48]
     ldp     x21, x22, [sp, #32]
@@ -1181,10 +1179,10 @@ k18_net_runtime_arp_input:
     ret
 .size k18_net_runtime_arp_input, .-k18_net_runtime_arp_input
 
-// Stop all future submissions on a terminal error. An outstanding TX still owns
-// its packet and descriptor, so only a successful whole-device reset can stop
-// device access; in either reset outcome this terminal runtime never reclaims
-// those records or restarts. w0=runtime error -> w0=runtime error.
+// Stop all future submissions on a terminal error. The RX descriptor remains
+// device-owned even when TX is idle, so every terminal stop requires a bounded
+// whole-device reset attempt. In either reset outcome this runtime never
+// reclaims DMA records or restarts. w0=runtime error -> w0=runtime error.
 .global k18_net_runtime_quiesce
 .hidden k18_net_runtime_quiesce
 .type k18_net_runtime_quiesce,%function
@@ -1203,8 +1201,6 @@ k18_net_runtime_quiesce:
     stp     xzr, xzr, [x19, #K18_NETRT_ST_LEASE + 16]
     str     xzr, [x19, #K18_NETRT_ST_LEASE_CUTOFF]
     str     wzr, [x19, #K18_NETRT_ST_QUIESCE_RESET_RESULT]
-    ldrh    w9, [x19, #K18_NETRT_ST_TX_QUEUE + K18_VMIO_Q_OUTSTANDING]
-    cbz     w9, .Lnet_quiesce_done
     mov     w9, #1
     str     w9, [x19, #K18_NETRT_ST_QUIESCE_RESET_ATTEMPTED]
     ldr     w10, [x19, #K18_NETRT_ST_TICK_HZ]
@@ -1620,18 +1616,12 @@ k18_net_runtime_rx_borrow:
     mov     x0, #K18_NETRT_ERR_PACKET
     b       .Lrx_borrow_ret
 .Lrx_borrow_queue:
-    mov     w9, #K18_NETRT_DISABLED
-    str     w9, [x19, #K18_NETRT_ST_STATUS]
-    mov     w9, #K18_NETRT_ERR_QUEUE
-    str     w9, [x19, #K18_NETRT_ST_ERROR]
     mov     x0, #K18_NETRT_ERR_QUEUE
+    bl      k18_net_runtime_quiesce
     b       .Lrx_borrow_ret
 .Lrx_borrow_dma:
-    mov     w9, #K18_NETRT_DISABLED
-    str     w9, [x19, #K18_NETRT_ST_STATUS]
-    mov     w9, #K18_NETRT_ERR_DMA
-    str     w9, [x19, #K18_NETRT_ST_ERROR]
     mov     x0, #K18_NETRT_ERR_DMA
+    bl      k18_net_runtime_quiesce
     b       .Lrx_borrow_ret
 .Lrx_borrow_busy:
     mov     x0, #K18_NETRT_ERR_BUSY
@@ -1858,18 +1848,12 @@ k18_net_runtime_rx_rearm:
     mov     x1, xzr
     mov     x2, #K18_DMA_PAGE_BYTES
     bl      k18_dma_for_cpu_read
-    mov     w9, #K18_NETRT_DISABLED
-    str     w9, [x19, #K18_NETRT_ST_STATUS]
-    mov     w9, #K18_NETRT_ERR_QUEUE
-    str     w9, [x19, #K18_NETRT_ST_ERROR]
     mov     x0, #K18_NETRT_ERR_QUEUE
+    bl      k18_net_runtime_quiesce
     b       .Lrx_rearm_ret
 .Lrx_rearm_fail_closed:
-    mov     w9, #K18_NETRT_DISABLED
-    str     w9, [x19, #K18_NETRT_ST_STATUS]
-    mov     w9, #K18_NETRT_ERR_QUEUE
-    str     w9, [x19, #K18_NETRT_ST_ERROR]
     mov     x0, #K18_NETRT_ERR_QUEUE
+    bl      k18_net_runtime_quiesce
     b       .Lrx_rearm_ret
 .Lrx_rearm_busy:
     mov     x0, #K18_NETRT_ERR_BUSY
@@ -2039,11 +2023,8 @@ k18_net_runtime_tx_submit:
 .Ltx_submit_rollback:
     mov     x0, x24
     bl      k18_dma_device_read_done
-    mov     w9, #K18_NETRT_DISABLED
-    str     w9, [x19, #K18_NETRT_ST_STATUS]
-    mov     w9, #K18_NETRT_ERR_QUEUE
-    str     w9, [x19, #K18_NETRT_ST_ERROR]
     mov     x0, #K18_NETRT_ERR_QUEUE
+    bl      k18_net_runtime_quiesce
     b       .Ltx_submit_ret
 .Ltx_submit_deadline:
     // Guarded submit has restored the ring slot and software queue owner.
@@ -2058,38 +2039,26 @@ k18_net_runtime_tx_submit:
     cbnz    x0, .Ltx_submit_ret
     ldr     x9, [sp, #64]
     cbnz    x9, .Ltx_submit_phase_elapsed
-    mov     w9, #K18_NETRT_DISABLED
-    str     w9, [x19, #K18_NETRT_ST_STATUS]
-    mov     w9, #K18_NETRT_ERR_TIMEOUT
-    str     w9, [x19, #K18_NETRT_ST_ERROR]
     mov     x0, #K18_NETRT_ERR_TIMEOUT
+    bl      k18_net_runtime_quiesce
     b       .Ltx_submit_ret
 .Ltx_submit_phase_elapsed:
     mov     x0, #K18_NETRT_TX_DEFERRED
     b       .Ltx_submit_ret
 .Ltx_submit_fail_closed:
-    mov     w9, #K18_NETRT_DISABLED
-    str     w9, [x19, #K18_NETRT_ST_STATUS]
-    mov     w9, #K18_NETRT_ERR_QUEUE
-    str     w9, [x19, #K18_NETRT_ST_ERROR]
     mov     x0, #K18_NETRT_ERR_QUEUE
+    bl      k18_net_runtime_quiesce
     b       .Ltx_submit_ret
 .Ltx_submit_busy:
     mov     x0, #K18_NETRT_ERR_BUSY
     b       .Ltx_submit_ret
 .Ltx_submit_queue:
-    mov     w9, #K18_NETRT_DISABLED
-    str     w9, [x19, #K18_NETRT_ST_STATUS]
-    mov     w9, #K18_NETRT_ERR_QUEUE
-    str     w9, [x19, #K18_NETRT_ST_ERROR]
     mov     x0, #K18_NETRT_ERR_QUEUE
+    bl      k18_net_runtime_quiesce
     b       .Ltx_submit_ret
 .Ltx_submit_dma:
-    mov     w9, #K18_NETRT_DISABLED
-    str     w9, [x19, #K18_NETRT_ST_STATUS]
-    mov     w9, #K18_NETRT_ERR_DMA
-    str     w9, [x19, #K18_NETRT_ST_ERROR]
     mov     x0, #K18_NETRT_ERR_DMA
+    bl      k18_net_runtime_quiesce
     b       .Ltx_submit_ret
 .Ltx_submit_arg:
     mov     x0, #K18_NETRT_ERR_ARGUMENT

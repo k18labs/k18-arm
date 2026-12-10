@@ -61,8 +61,10 @@
 
 // k18_net_runtime_lease_check(runtime, now) uses the later of now and a fresh
 // physical counter sample, refreshes the lease snapshot, and
-// quiesces networking one tick_hz second before expiry. If TX is outstanding,
-// it attempts one bounded device reset and never reclaims/restarts DMA state.
+// quiesces networking one tick_hz second before expiry. Every terminal
+// network-service failure attempts one bounded whole-device reset because RX
+// remains device-owned even when TX is idle. DMA state is never reclaimed or
+// restarted after that reset attempt.
 // k18_net_runtime_tx_submit(runtime, frame, bytes, now) rejects output at the
 // same cutoff; the queue publication guard uses the refreshed absolute cutoff.
 // k18_net_runtime_dhcp_input(runtime, payload, bytes, now, source) consumes a

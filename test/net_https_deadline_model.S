@@ -3,6 +3,11 @@
 // Exercise the HTTPS request assembler at its authenticated input boundary.
 #include "../src/arm64/net_https_app.S"
 
+.section .text.test_stubs,"ax"
+.global k18_net_runtime_quiesce
+k18_net_runtime_quiesce:
+    ret
+
 .section .text.start,"ax"
 .global _start
 _start:

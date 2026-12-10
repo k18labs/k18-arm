@@ -430,7 +430,13 @@ k18_kernel_after_mmu:
     adr     x1, .Lproduct_lease_marker
     mov     x2, #(.Lproduct_lease_end-.Lproduct_lease_marker)
     bl      write_qemu_line
-    cbnz    x0, .Lpark
+    cbz     x0, .Lproduct_lease_reported
+    // A diagnostic UART failure is terminal after DHCP has posted RX DMA.
+    // Quiesce the whole device before parking even though TCP has not started.
+    mov     x0, #K18_NETRT_ERR_STATE
+    bl      k18_net_runtime_quiesce
+    b       .Lpark
+.Lproduct_lease_reported:
 #if defined(K18_TLS_TCP_TEST)
     bl      k18_tls_tcp_test_after_dhcp
     b       .Lpark

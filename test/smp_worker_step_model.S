@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "smp_worker_abi.inc"
 #include "net_client_abi.inc"
+#include "net_https_worker_abi.inc"
 
 .equ PSCI_CPU_ON64, 0xc4000003
 
@@ -249,6 +250,114 @@ _start:
     ldr     w10, [x9]
     cbnz    w10, fail
 
+    // Each terminal timer path after context_acquire must retire its row pin.
+    adrp    x9, k18_net_client_table
+    add     x9, x9, :lo12:k18_net_client_table
+    add     x9, x9, #K18_NET_CLIENT_ROWS
+    mov     w10, #K18_NET_CLIENT_ACTIVE
+    stlr    w10, [x9, #K18_NET_CLIENT_R_STATUS]
+    ldr     x9, =client_contexts
+    mov     w10, #K18_TCP_CONN_ESTABLISHED
+    str     w10, [x9, #(K18_NET_WORKER_ST_CONN + K18_TCP_CONN_ST_MODE)]
+
+    // HTTPS timer poll error.
+    ldr     x9, =timer_https_mode
+    mov     w10, #1
+    str     w10, [x9]
+    ldr     x0, =worker_runtime
+    mov     x1, #1
+    mov     x2, #0x123
+    ldr     x3, =client_contexts
+    bl      k18_smp_worker_init
+    ldr     x9, =client_release_busy
+    mov     w10, #1
+    str     w10, [x9]
+    ldr     x0, =worker_runtime
+    ldr     x1, =k18_smp_dispatch_state
+    mov     x2, #110
+    bl      k18_smp_worker_step
+    cmp     x0, #K18_SMP_WORKER_WORK
+    b.ne    fail
+    ldr     w9, client_lease_count
+    cmp     w9, #1
+    b.ne    fail
+    ldr     x9, =timer_https_mode
+    str     wzr, [x9]                 // A retry must release, never rerun HTTPS.
+    ldr     x0, =worker_runtime
+    ldr     x1, =k18_smp_dispatch_state
+    mov     x2, #110
+    bl      k18_smp_worker_step
+    cmp     x0, #K18_SMP_WORKER_FATAL
+    b.ne    fail
+    bl      assert_no_timer_client_lease
+
+    // TCP close status error.
+    ldr     x9, =timer_https_mode
+    str     wzr, [x9]
+    ldr     x9, =timer_close_mode
+    mov     w10, #1
+    str     w10, [x9]
+    ldr     x0, =worker_runtime
+    mov     x1, #1
+    mov     x2, #0x123
+    ldr     x3, =client_contexts
+    bl      k18_smp_worker_init
+    ldr     x9, =worker_runtime
+    mov     w10, #HTTPS_AFTER_TCP_CLOSE
+    str     w10, [x9, #K18_SMP_WORKER_ST_TERMINAL_MAP]
+    mov     x10, #0x456
+    str     x10, [x9, #K18_SMP_WORKER_ST_TERMINAL_GEN0]
+    ldr     x0, =worker_runtime
+    ldr     x1, =k18_smp_dispatch_state
+    mov     x2, #111
+    bl      k18_smp_worker_step
+    cmp     x0, #K18_SMP_WORKER_FATAL
+    b.ne    fail
+    bl      assert_no_timer_client_lease
+
+    // TCP close returned success with no output frame.
+    ldr     x9, =timer_close_mode
+    mov     w10, #2
+    str     w10, [x9]
+    ldr     x0, =worker_runtime
+    mov     x1, #1
+    mov     x2, #0x123
+    ldr     x3, =client_contexts
+    bl      k18_smp_worker_init
+    ldr     x9, =worker_runtime
+    mov     w10, #HTTPS_AFTER_TCP_CLOSE
+    str     w10, [x9, #K18_SMP_WORKER_ST_TERMINAL_MAP]
+    mov     x10, #0x456
+    str     x10, [x9, #K18_SMP_WORKER_ST_TERMINAL_GEN0]
+    ldr     x0, =worker_runtime
+    ldr     x1, =k18_smp_dispatch_state
+    mov     x2, #112
+    bl      k18_smp_worker_step
+    cmp     x0, #K18_SMP_WORKER_FATAL
+    b.ne    fail
+    bl      assert_no_timer_client_lease
+
+    // Oversized output returned by the HTTPS worker.
+    ldr     x9, =timer_close_mode
+    str     wzr, [x9]
+    ldr     x9, =timer_https_mode
+    mov     w10, #2
+    str     w10, [x9]
+    ldr     x0, =worker_runtime
+    mov     x1, #1
+    mov     x2, #0x123
+    ldr     x3, =client_contexts
+    bl      k18_smp_worker_init
+    ldr     x0, =worker_runtime
+    ldr     x1, =k18_smp_dispatch_state
+    mov     x2, #113
+    bl      k18_smp_worker_step
+    cmp     x0, #K18_SMP_WORKER_FATAL
+    b.ne    fail
+    bl      assert_no_timer_client_lease
+    ldr     x9, =timer_https_mode
+    str     wzr, [x9]
+
     // TIME_WAIT expiration is observed only by the timer poll. CLOSED moves
     // the row to DRAINING while its timer pin is held, retires that pin, and
     // publishes no TX descriptor during the wait.
@@ -359,6 +468,14 @@ k18_net_client_context_acquire:
     ret
 .global k18_net_client_context_release
 k18_net_client_context_release:
+    ldr     x9, =client_release_busy
+    ldr     w10, [x9]
+    cbz     w10, 2f
+    sub     w10, w10, #1
+    str     w10, [x9]
+    mov     x0, #K18_NET_CLIENT_BUSY
+    ret
+2:
     ldr     x9, =client_lease_count
     ldr     w10, [x9]
     cbz     w10, 1f
@@ -391,6 +508,12 @@ k18_net_https_worker_step:
     str     w10, [x9]
     ldr     x9, =timer_poll_mode
     ldr     w10, [x9]
+    ldr     x9, =timer_https_mode
+    ldr     w11, [x9]
+    cmp     w11, #1
+    b.eq    3f
+    cmp     w11, #2
+    b.eq    4f
     cbz     w10, 2f
     mov     w9, #0xa5
     strb    w9, [x6]
@@ -400,6 +523,14 @@ k18_net_https_worker_step:
     ret
 2:  mov     x0, #1
     mov     x1, xzr
+    mov     x2, xzr
+    ret
+3:  mov     x0, #K18_HTTPS_WORKER_TLS
+    mov     x1, xzr
+    mov     x2, xzr
+    ret
+4:  mov     x0, #K18_HTTPS_WORKER_OK
+    mov     x1, #(K18_DISPATCH_MAX_FRAME_BYTES+1)
     mov     x2, xzr
     ret
 1:
@@ -434,6 +565,12 @@ k18_net_service_worker_close:
     ldr     w10, [x9]
     add     w10, w10, #1
     str     w10, [x9]
+    ldr     x9, =timer_close_mode
+    ldr     w10, [x9]
+    cmp     w10, #1
+    b.eq    2f
+    cmp     w10, #2
+    b.eq    3f
     ldr     x9, =timer_close_busy_count
     ldr     w10, [x9]
     cbz     w10, 1f
@@ -447,6 +584,12 @@ k18_net_service_worker_close:
     mov     x0, #K18_NET_WORKER_OK
     mov     x1, #64
     ret
+2:  mov     x0, #K18_NET_WORKER_DROP
+    mov     x1, xzr
+    ret
+3:  mov     x0, #K18_NET_WORKER_OK
+    mov     x1, xzr
+    ret
 
 .section .text.boot,"ax"
 fail:
@@ -455,6 +598,11 @@ fail:
     mov     x0, #0x18
     mov     x1, #1
     hlt     #0xf000
+assert_no_timer_client_lease:
+    ldr     x9, =client_lease_count
+    ldr     w10, [x9]
+    cbnz    w10, fail
+    ret
 semihost_write0:
     mov     x1, x0
     mov     x0, #4
@@ -487,7 +635,10 @@ client_lease_count: .zero 4
 timer_poll_count: .zero 4
 timer_poll_mode: .zero 4
 timer_close_busy_count: .zero 4
+client_release_busy: .zero 4
 timer_close_count: .zero 4
+timer_https_mode: .zero 4
+timer_close_mode: .zero 4
 .balign 16
 cpu0_stack: .zero 4096
 cpu0_stack_top:

@@ -1020,7 +1020,7 @@ test_product_net_start:
     adrp    x11, test_clock_script
     add     x11, x11, :lo12:test_clock_script
     ldr     w10, [x11, #4]
-    cmp     w10, #4                  // Includes pre-submit and post-expiry lease checks.
+    cmp     w10, #5                  // Four lease samples plus the bounded reset start tick.
     b.ne    .Ltx_deadline_clock_fail
     str     wzr, [x11]
     ldr     w9, [x19, #K18_NETRT_ST_STATUS]
@@ -1051,7 +1051,13 @@ test_product_net_start:
     cmp     w13, w14
     b.ne    .Ltx_deadline_notify_fail
 
-    // Restore the synthetic runtime for later RX fail-closed vectors.
+    // Terminal quiesce resets the whole device even though TX was idle,
+    // because RX still owned a posted descriptor. Rebuild queues before the
+    // later synthetic RX vectors instead of only restoring software flags.
+    bl      .Lreset_queues_and_init
+    cbnz    x0, .Lproduct_start_fail
+    adrp    x19, k18_net_runtime_state
+    add     x19, x19, :lo12:k18_net_runtime_state
     mov     w9, #K18_NETRT_LEASE_BOUND
     str     w9, [x19, #K18_NETRT_ST_STATUS]
     str     wzr, [x19, #K18_NETRT_ST_ERROR]
@@ -1249,6 +1255,20 @@ test_tx_rejects_written_bytes:
     ldr     w9, [x10, #K18_DMA_REC_OWNER]
     cmp     w9, #K18_DMA_OWNER_DEVICE_READ
     b.ne    .Ltx_len_fail
+    ldr     w9, [x19, #K18_NETRT_ST_QUIESCE_RESET_ATTEMPTED]
+    cmp     w9, #1
+    b.ne    .Ltx_len_fail
+    ldrh    w9, [x19, #K18_NETRT_ST_RX_QUEUE + K18_VMIO_Q_OUTSTANDING]
+    cmp     w9, #1
+    b.ne    .Ltx_len_fail
+    ldr     x10, [x19, #K18_NETRT_ST_DMA_RECORDS + 48]
+    ldr     w9, [x10, #K18_DMA_REC_OWNER]
+    cmp     w9, #K18_DMA_OWNER_DEVICE_WRITE
+    b.ne    .Ltx_len_fail
+    adrp    x10, k18_vmio_hw_transport_state
+    add     x10, x10, :lo12:k18_vmio_hw_transport_state
+    ldr     w9, [x10, #K18_VMIO_STATE_STATUS]
+    cbnz    w9, .Ltx_len_fail
     mov     x0, xzr
     b       .Ltx_len_return
 .Ltx_len_fail:
@@ -1310,7 +1330,8 @@ test_runtime_lease_guard:
     cbnz    x0, .Llease_guard_fail
 
     // Retire the setup DHCP TX through the production poll path so this
-    // cutoff submission covers the zero-outstanding quiesce branch.
+    // cutoff submission covers quiesce with no TX in flight while the RX
+    // descriptor remains device-owned.
     add     x9, x19, #K18_NETRT_ST_TX_QUEUE
     ldrh    w10, [x9, #K18_VMIO_Q_LAST_USED]
     and     w11, w10, #7
@@ -1366,11 +1387,23 @@ test_runtime_lease_guard:
     cmp     w9, #K18_NETRT_DISABLED
     b.ne    .Llease_guard_fail
     ldr     w9, [x19, #K18_NETRT_ST_QUIESCE_RESET_ATTEMPTED]
-    cbnz    w9, .Llease_guard_fail
+    cmp     w9, #1
+    b.ne    .Llease_guard_fail
     ldr     w9, [x19, #K18_NETRT_ST_QUIESCE_RESET_RESULT]
     cbnz    w9, .Llease_guard_fail
     ldrh    w9, [x19, #K18_NETRT_ST_TX_QUEUE + K18_VMIO_Q_OUTSTANDING]
     cbnz    w9, .Llease_guard_fail
+    ldrh    w9, [x19, #K18_NETRT_ST_RX_QUEUE + K18_VMIO_Q_OUTSTANDING]
+    cmp     w9, #1
+    b.ne    .Llease_guard_fail
+    adrp    x9, k18_vmio_hw_transport_state
+    add     x9, x9, :lo12:k18_vmio_hw_transport_state
+    ldr     w10, [x9, #K18_VMIO_STATE_STATUS]
+    cbnz    w10, .Llease_guard_fail
+    ldr     x9, [x19, #K18_NETRT_ST_DMA_RECORDS + 48]
+    ldr     w10, [x9, #K18_DMA_REC_OWNER]
+    cmp     w10, #K18_DMA_OWNER_DEVICE_WRITE
+    b.ne    .Llease_guard_fail
     ldr     w9, [x21]
     ldr     w10, [x22]
     cmp     w9, w10

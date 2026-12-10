@@ -1112,9 +1112,22 @@ test_runtime_reset:
     cmp     w10, w20
     b.ne    .Lruntime_reset_fail
 
-    // A fresh init plus fresh DMA records can bring the device back after the
-    // reset. The old queue records are deliberately not reclaimed by reset.
-    bl      queue_test_prepare
+    // Reinitialize this same fake device with new DMA records. The old ring
+    // allocations remain pinned because reset deliberately does not reclaim
+    // their ownership. Do not reset MODEL_CTX here: that would hide whether
+    // device reset really returned the original device to an init-able state.
+    bl      queue_test_prepare_new_dma
+    cbnz    x0, .Lruntime_reset_fail
+    adrp    x0, transport_state
+    add     x0, x0, :lo12:transport_state
+    adrp    x1, ops
+    add     x1, x1, :lo12:ops
+    mov     x2, #K18_VMIO_APERTURE_MIN
+    mov     x3, xzr
+    mov     x4, xzr
+    mov     x5, #32
+    LOAD_AUTH_CONTEXT
+    bl      k18_virtio_mmio_init
     cbnz    x0, .Lruntime_reset_fail
     adrp    x0, transport_state
     add     x0, x0, :lo12:transport_state
@@ -1123,6 +1136,20 @@ test_runtime_reset:
     mov     x2, #2
     bl      k18_virtio_queue_activate
     cbnz    x0, .Lruntime_reset_fail
+    adrp    x9, model_ctx
+    add     x9, x9, :lo12:model_ctx
+    ldr     w10, [x9, #K18_VMIO_REG_STATUS]
+    cmp     w10, #(K18_VMIO_STATUS_ACK | K18_VMIO_STATUS_DRIVER | K18_VMIO_STATUS_FEATURES_OK | K18_VMIO_STATUS_DRIVER_OK)
+    b.ne    .Lruntime_reset_fail
+    ldr     w10, [x9, #MODEL_CTRL_READY0]
+    cmp     w10, #1
+    b.ne    .Lruntime_reset_fail
+    ldr     w10, [x9, #MODEL_CTRL_READY1]
+    cmp     w10, #1
+    b.ne    .Lruntime_reset_fail
+    ldr     w10, [x9, #MODEL_CTRL_RESET_COUNT]
+    cmp     w10, #3
+    b.ne    .Lruntime_reset_fail
 
     // Allow the pre-reset status read, then hold status nonzero after the
     // reset write so the runtime API exercises its bounded timeout path.
@@ -1175,6 +1202,77 @@ test_runtime_reset:
     mov     x0, #1
 .Lruntime_reset_done:
     ldr     x20, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+
+// After a successful device reset, create fresh test-only DMA records and
+// queue configs without touching the device model or the old records.
+queue_test_prepare_new_dma:
+    stp     x29, x30, [sp, #-32]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    adrp    x19, k18_dma_state
+    add     x19, x19, :lo12:k18_dma_state
+    add     x20, x19, #K18_DMA_RECORDS_OFFSET
+    mov     w12, #6
+.Lqprep_new_dma_record:
+    add     x13, x20, x12, lsl #6
+    ldr     x14, =K18_DMA_MAGIC
+    str     x14, [x13, #K18_DMA_REC_MAGIC]
+    mov     w14, #K18_DMA_VERSION
+    str     w14, [x13, #K18_DMA_REC_VERSION]
+    str     wzr, [x13, #K18_DMA_REC_STATUS]
+    lsl     x14, x12, #12
+    add     x14, x14, #0x100000
+    str     x14, [x13, #K18_DMA_REC_BASE]
+    mov     x14, #0x1000
+    str     x14, [x13, #K18_DMA_REC_BYTES]
+    mov     w14, #1
+    str     w14, [x13, #K18_DMA_REC_PAGES]
+    str     w14, [x13, #K18_DMA_REC_ALIGN_PAGES]
+    mov     w14, #K18_DMA_OWNER_DEVICE_READ_SHARED_WRITE
+    mov     w15, #K18_DMA_OWNER_DEVICE_WRITE_SHARED_READ
+    cmp     w12, #8
+    csel    w14, w15, w14, eq
+    cmp     w12, #11
+    csel    w14, w15, w14, eq
+    str     w14, [x13, #K18_DMA_REC_OWNER]
+    mov     w14, #64
+    str     w14, [x13, #K18_DMA_REC_LINE_BYTES]
+    mov     w14, #K18_DMA_REC_ACTIVE
+    str     w14, [x13, #K18_DMA_REC_FLAGS]
+    ldr     x14, =0x0000008000000000
+    str     x14, [x13, #K18_DMA_REC_MAX_PA]
+    add     w12, w12, #1
+    cmp     w12, #12
+    b.lo    .Lqprep_new_dma_record
+    mov     w9, #12
+    str     w9, [x19, #K18_DMA_STATE_COUNT]
+    adrp    x10, queue_cfg
+    add     x10, x10, :lo12:queue_cfg
+    add     x11, x19, #K18_DMA_RECORDS_OFFSET + (6 * K18_DMA_RECORD_BYTES)
+    mov     w12, #0
+    str     w12, [x10, #K18_VMIO_QCFG_INDEX]
+    mov     w12, #8
+    str     w12, [x10, #K18_VMIO_QCFG_SIZE]
+    str     x11, [x10, #K18_VMIO_QCFG_DESC_REC]
+    add     x12, x11, #K18_DMA_RECORD_BYTES
+    str     x12, [x10, #K18_VMIO_QCFG_AVAIL_REC]
+    add     x12, x12, #K18_DMA_RECORD_BYTES
+    str     x12, [x10, #K18_VMIO_QCFG_USED_REC]
+    add     x10, x10, #K18_VMIO_QCFG_BYTES
+    mov     w12, #1
+    str     w12, [x10, #K18_VMIO_QCFG_INDEX]
+    mov     w12, #8
+    str     w12, [x10, #K18_VMIO_QCFG_SIZE]
+    add     x12, x11, #(3 * K18_DMA_RECORD_BYTES)
+    str     x12, [x10, #K18_VMIO_QCFG_DESC_REC]
+    add     x12, x12, #K18_DMA_RECORD_BYTES
+    str     x12, [x10, #K18_VMIO_QCFG_AVAIL_REC]
+    add     x12, x12, #K18_DMA_RECORD_BYTES
+    str     x12, [x10, #K18_VMIO_QCFG_USED_REC]
+    mov     x0, xzr
+    ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #32
     ret
 

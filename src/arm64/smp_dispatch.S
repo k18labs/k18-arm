@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Modified to bind leases to exact queue heads, bound transitions, and signal wakes.
 #include "smp_dispatch_abi.inc"
+#ifdef K18_DISPATCH_CLIENT_LEASES
+#include "net_client_abi.inc"
+#endif
 
 #ifndef K18_SMP_DISPATCH_TX_NOTIFY
 #define K18_SMP_DISPATCH_TX_NOTIFY sev
@@ -656,7 +659,23 @@ k18_smp_dispatch_take_tx:
     b.hi    .Lreclaim_done
     mov     x25, x10
     ldr     x26, [x23, #K18_DISPATCH_META_CLIENT_GEN]
-    mov     w27, w9
+    cbz     w9, .Lreclaim_wipe
+#ifdef K18_DISPATCH_CLIENT_LEASES
+    // The malformed head has already been consumed. Retry its pin locally
+    // while the exact identity is still available, with a fixed upper bound.
+    mov     w27, #8
+.Lreclaim_release:
+    mov     x0, x25
+    mov     x1, x26
+    bl      k18_net_client_context_release
+    cbz     x0, .Lreclaim_wipe
+    cmp     x0, #K18_NET_CLIENT_BUSY
+    b.ne    .Lreclaim_done
+    subs    w27, w27, #1
+    b.ne    .Lreclaim_release
+    b       .Lreclaim_done
+#endif
+.Lreclaim_wipe:
     // The sole consumer owns transitions from this exact QUEUED lease.
     mov     w11, #K18_DISPATCH_OWNER_FILLING
     stlr    w11, [x23]
@@ -668,13 +687,6 @@ k18_smp_dispatch_take_tx:
     stp     xzr, xzr, [x23, #K18_DISPATCH_META_CLIENT_SLOT]
     str     wzr, [x23, #K18_DISPATCH_META_FLAGS]
     stlr    wzr, [x23, #K18_DISPATCH_META_STATE]
-    cbz     w27, 5f
-#ifdef K18_DISPATCH_CLIENT_LEASES
-    mov     x0, x25
-    mov     x1, x26
-    bl      k18_net_client_context_release
-#endif
-5:
     cbz     x20, .Lreclaim_done
     // A malformed egress head can free the only slot a worker needs.
     dsb     ishst
@@ -793,7 +805,6 @@ k18_smp_dispatch_release_tx:
     stp     x23, x24, [sp, #48]
     stp     x25, x26, [sp, #64]
     str     x27, [sp, #80]
-    str     wzr, [sp, #96]
     mov     x19, x0
     mov     x20, x1
     mov     x21, x2
@@ -838,7 +849,6 @@ k18_smp_dispatch_release_tx:
     ldr     w9, [x25, #K18_DISPATCH_META_FLAGS]
     cmp     w9, #K18_DISPATCH_META_FLAG_CLIENT_LEASE
     b.hi    .Lrelease_invalid
-    str     w9, [sp, #96]
     ldr     w27, [x25, #K18_DISPATCH_META_LENGTH]
     cmp     w27, #K18_DISPATCH_MAX_FRAME_BYTES
     b.hi    .Lrelease_invalid
@@ -851,6 +861,19 @@ k18_smp_dispatch_release_tx:
     ldar    w9, [x25]
     cmp     w9, w10
     b.ne    .Lrelease_busy
+#ifdef K18_DISPATCH_CLIENT_LEASES
+    ldr     w9, [x25, #K18_DISPATCH_META_FLAGS]
+    cbz     w9, .Lrelease_wipe
+    // Keep the slab and its metadata intact while the row lock is busy.
+    // After the pin drops, only this consumer can publish the slab FREE.
+    ldr     x0, [sp, #88]
+    mov     x1, x23
+    bl      k18_net_client_context_release
+    cmp     x0, #K18_NET_CLIENT_BUSY
+    b.eq    .Lrelease_busy
+    cbnz    x0, .Lrelease_state
+.Lrelease_wipe:
+#endif
     mov     w10, #K18_DISPATCH_OWNER_FILLING
     stlr    w10, [x25]
     mov     x0, x26
@@ -862,19 +885,9 @@ k18_smp_dispatch_release_tx:
     str     wzr, [x25, #K18_DISPATCH_META_FLAGS]
     stlr    wzr, [x25, #K18_DISPATCH_META_STATE]
     mov     x0, #K18_DISPATCH_OK
-    cbz     x24, .Lrelease_client_ref
+    cbz     x24, .Lrelease_return
     dsb     ishst
     K18_SMP_DISPATCH_WORKER_NOTIFY
-.Lrelease_client_ref:
-    ldr     w9, [sp, #96]
-    cbz     w9, .Lrelease_return
-#ifdef K18_DISPATCH_CLIENT_LEASES
-    ldr     x0, [sp, #88]
-    mov     x1, x23
-    bl      k18_net_client_context_release
-    cbnz    x0, .Lrelease_return
-    mov     x0, #K18_DISPATCH_OK
-#endif
     b       .Lrelease_return
 .Lrelease_stale:
     mov     x0, #K18_DISPATCH_STALE
@@ -884,6 +897,9 @@ k18_smp_dispatch_release_tx:
     b       .Lrelease_return
 .Lrelease_invalid:
     mov     x0, #K18_DISPATCH_INVALID
+    b       .Lrelease_return
+.Lrelease_state:
+    mov     x0, #K18_DISPATCH_STATE
 .Lrelease_return:
     ldr     x27, [sp, #80]
     ldp     x25, x26, [sp, #64]

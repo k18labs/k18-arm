@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Boot one negative loader fixture and check its final firmware diagnostic."""
 
 import argparse
@@ -51,7 +52,11 @@ def check_output(case, output):
             raise RuntimeError(f"unexpected {case} diagnostic: {line!r}")
         position += 1
     if position != len(expected):
-        raise RuntimeError(f"missing {case} rejection: {expected[position:]!r}")
+        tail = TERMINAL_ESCAPE.sub(b"", output)[-2048:]
+        raise RuntimeError(
+            f"missing {case} rejection: {expected[position:]!r}; "
+            f"captured_bytes={len(output)} serial_tail={tail!r}"
+        )
     if not returned:
         raise RuntimeError(f"missing firmware return evidence after {case} rejection")
     if not fallback:

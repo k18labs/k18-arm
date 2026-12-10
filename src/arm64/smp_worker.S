@@ -511,8 +511,23 @@ k18_smp_worker_step:
     cmp     x0, #K18_NET_CLIENT_BUSY
     b.eq    .Lworker_step_work
     cbnz    x0, .Lworker_step_tx_lease_fatal
+#ifdef K18_SMP_CLIENT_TIMER_POLL
+    ldr     w9, [x19, #K18_SMP_WORKER_ST_FLAGS]
+    tbnz    w9, #0, .Lworker_step_timer_released_fatal
+#endif
     bl      .Lworker_step_clear_pending
     b       .Lworker_step_idle
+#ifdef K18_SMP_CLIENT_TIMER_POLL
+.Lworker_step_timer_released_fatal:
+#ifdef K18_LIFECYCLE_DIAG
+    ldr     w9, [x19, #K18_SMP_WORKER_ST_RX_SLOT]
+    adrp    x10, k18_smp_worker_lifecycle_fatal_code
+    add     x10, x10, :lo12:k18_smp_worker_lifecycle_fatal_code
+    stlr    w9, [x10]
+#endif
+    bl      .Lworker_step_clear_pending
+    b       .Lworker_step_fatal
+#endif
 
 .Lworker_step_idle:
 #ifdef K18_SMP_CLIENT_TIMER_POLL
@@ -558,13 +573,13 @@ k18_smp_worker_step:
     ldr     x9, [x23, #K18_NET_CLIENT_H_MAGIC]
     ldr     x10, =K18_NET_CLIENT_MAGIC
     cmp     x9, x10
-    b.ne    .Lworker_timer_fatal
+    b.ne    .Lworker_timer_header_fatal
     ldr     w9, [x23, #K18_NET_CLIENT_H_VERSION]
     cmp     w9, #K18_NET_CLIENT_VERSION
-    b.ne    .Lworker_timer_fatal
+    b.ne    .Lworker_timer_header_fatal
     ldr     w9, [x23, #K18_NET_CLIENT_H_COUNT]
     cmp     w9, #K18_NET_CLIENT_MAX
-    b.ne    .Lworker_timer_fatal
+    b.ne    .Lworker_timer_header_fatal
     mov     x22, xzr
 .Lworker_timer_scan:
     cmp     x22, #K18_NET_CLIENT_MAX
@@ -576,7 +591,7 @@ k18_smp_worker_step:
     cmp     w9, #K18_NET_CLIENT_ACTIVE
     b.ne    .Lworker_timer_next
     ldr     x25, [x24, #K18_NET_CLIENT_R_GENERATION]
-    cbz     x25, .Lworker_timer_fatal
+    cbz     x25, .Lworker_timer_generation_fatal
     mov     x0, x22
     mov     x1, x25
     bl      k18_net_client_context_acquire
@@ -584,7 +599,7 @@ k18_smp_worker_step:
     b.eq    .Lworker_timer_next
     cmp     x0, #K18_NET_CLIENT_BUSY
     b.eq    .Lworker_timer_next
-    cbnz    x0, .Lworker_timer_fatal
+    cbnz    x0, .Lworker_timer_acquire_fatal
     mov     x26, x1                  // TCP context
     mov     x24, x2                  // HTTPS context
     ldr     w9, [x19, #K18_SMP_WORKER_ST_WORKER]
@@ -658,7 +673,7 @@ k18_smp_worker_step:
     cmp     x0, #K18_HTTPS_WORKER_OK
     b.eq    .Lworker_timer_maybe_close
     cmp     x0, #K18_HTTPS_WORKER_BUSY
-    b.ne    .Lworker_timer_release_fatal
+    b.ne    .Lworker_timer_https_fatal
 .Lworker_timer_maybe_close:
     // Retry the ACK-gated TCP FIN from timer polls as well as RX turns. A
     // close_notify disposition survives until SND_UNA catches SND_NXT.
@@ -695,8 +710,8 @@ k18_smp_worker_step:
     bl      k18_net_service_worker_close
     cmp     x0, #K18_NET_WORKER_BUSY
     b.eq    .Lworker_timer_close_busy
-    cbnz    x0, .Lworker_timer_release_fatal
-    cbz     x1, .Lworker_timer_release_fatal
+    cbnz    x0, .Lworker_timer_close_status_fatal
+    cbz     x1, .Lworker_timer_close_empty_fatal
 #ifdef K18_LIFECYCLE_DIAG
     mov     w27, w1
     adr     x1, .Lworker_life_close_ok
@@ -743,7 +758,7 @@ k18_smp_worker_step:
     str     w9, [x19, #K18_SMP_WORKER_ST_FLAGS]
 1:
     cmp     x1, #K18_DISPATCH_MAX_FRAME_BYTES
-    b.hi    .Lworker_timer_release_fatal
+    b.hi    .Lworker_timer_frame_length_fatal
     cbz     x1, .Lworker_timer_release_continue
     str     w1, [x19, #K18_SMP_WORKER_ST_TX_LEN]
     mov     w9, #K18_SMP_WORKER_PHASE_TX_PENDING
@@ -751,16 +766,45 @@ k18_smp_worker_step:
     mov     x0, #K18_SMP_WORKER_WORK
     b       .Lworker_timer_return
 .Lworker_timer_release_fatal:
+    mov     w9, #107
+    b       .Lworker_timer_release_diag_fatal
+.Lworker_timer_release_status_fatal:
+    mov     w9, #104
+    b       .Lworker_timer_diag_fatal
+.Lworker_timer_https_fatal:
+#ifdef K18_LIFECYCLE_DIAG
+    adrp    x10, k18_smp_worker_lifecycle_https_status
+    add     x10, x10, :lo12:k18_smp_worker_lifecycle_https_status
+    stlr    w0, [x10]
+#endif
+    mov     w9, #108
+    b       .Lworker_timer_release_diag_fatal
+.Lworker_timer_close_status_fatal:
+    mov     w9, #109
+    b       .Lworker_timer_release_diag_fatal
+.Lworker_timer_close_empty_fatal:
+    mov     w9, #110
+    b       .Lworker_timer_release_diag_fatal
+.Lworker_timer_frame_length_fatal:
+    mov     w9, #111
+.Lworker_timer_release_diag_fatal:
+    // Timer releases have no RX slot. Save the diagnostic there so a
+    // later worker turn can retire the pin without rerunning TCP or TLS.
+    mov     w27, w9
+    str     w9, [x19, #K18_SMP_WORKER_ST_RX_SLOT]
     mov     w9, #K18_SMP_WORKER_PHASE_TIMER_RELEASE
     str     w9, [x19, #K18_SMP_WORKER_ST_PHASE]
-    mov     w9, #K18_SMP_WORKER_FLAG_CLIENT_LEASE
+    mov     w9, #(K18_SMP_WORKER_FLAG_CLIENT_LEASE | K18_SMP_WORKER_FLAG_FATAL)
     str     w9, [x19, #K18_SMP_WORKER_ST_FLAGS]
     mov     x0, x22
     ldr     x1, [x19, #K18_SMP_WORKER_ST_CLIENT_GEN]
     bl      k18_net_client_context_release
-    cbnz    x0, .Lworker_timer_fatal
+    cmp     x0, #K18_NET_CLIENT_BUSY
+    b.eq    .Lworker_timer_work
+    cbnz    x0, .Lworker_timer_release_status_fatal
     bl      .Lworker_step_clear_pending
-    b       .Lworker_timer_fatal
+    mov     w9, w27
+    b       .Lworker_timer_diag_fatal
 .Lworker_timer_release_skip:
     // A worker scans the fixed global rows but may mutate only its sticky
     // owner. Drop the speculative pin and keep scanning other rows.
@@ -776,7 +820,7 @@ k18_smp_worker_step:
     mov     w9, #K18_SMP_WORKER_PHASE_TIMER_RELEASE
     str     w9, [x19, #K18_SMP_WORKER_ST_PHASE]
     b       .Lworker_timer_work
-1:  cbnz    x0, .Lworker_timer_fatal
+1:  cbnz    x0, .Lworker_timer_release_skip_fatal
     add     x22, x22, #1
     b       .Lworker_timer_scan
 .Lworker_timer_release_continue:
@@ -787,7 +831,7 @@ k18_smp_worker_step:
     bl      k18_net_client_context_release
     cmp     x0, #K18_NET_CLIENT_BUSY
     b.eq    .Lworker_timer_work
-    cbnz    x0, .Lworker_timer_fatal
+    cbnz    x0, .Lworker_timer_release_continue_fatal
     bl      .Lworker_step_clear_pending
     add     x22, x22, #1
     b       .Lworker_timer_scan
@@ -800,6 +844,28 @@ k18_smp_worker_step:
 .Lworker_timer_work:
     mov     x0, #K18_SMP_WORKER_WORK
     b       .Lworker_timer_return
+.Lworker_timer_header_fatal:
+    mov     w9, #101
+    b       .Lworker_timer_diag_fatal
+.Lworker_timer_generation_fatal:
+    mov     w9, #102
+    b       .Lworker_timer_diag_fatal
+.Lworker_timer_acquire_fatal:
+    mov     w9, #103
+    b       .Lworker_timer_diag_fatal
+.Lworker_timer_release_skip_fatal:
+    mov     w9, #105
+    b       .Lworker_timer_diag_fatal
+.Lworker_timer_release_continue_fatal:
+    mov     w9, #106
+    b       .Lworker_timer_diag_fatal
+.Lworker_timer_diag_fatal:
+#ifdef K18_LIFECYCLE_DIAG
+    adrp    x10, k18_smp_worker_lifecycle_fatal_code
+    add     x10, x10, :lo12:k18_smp_worker_lifecycle_fatal_code
+    stlr    w9, [x10]
+#endif
+    b       .Lworker_timer_fatal
 .Lworker_timer_fatal:
 #ifdef K18_LIFECYCLE_DIAG
     adr     x1, .Lworker_life_worker_fatal
@@ -807,6 +873,7 @@ k18_smp_worker_step:
     bl      write_qemu_line
 #endif
     mov     x0, #K18_SMP_WORKER_FATAL
+.Lworker_timer_fatal_common:
 .Lworker_timer_return:
     ldp     x27, x28, [sp, #80]
     ldp     x25, x26, [sp, #64]
@@ -883,6 +950,12 @@ k18_smp_worker_step:
 .Lworker_life_worker_fatal_end:
 .section .bss.smp_worker,"aw",%nobits
 .balign 4
+.global k18_smp_worker_lifecycle_fatal_code
+k18_smp_worker_lifecycle_fatal_code:
+    .zero 4
+.global k18_smp_worker_lifecycle_https_status
+k18_smp_worker_lifecycle_https_status:
+    .zero 4
 .Lworker_life_poll_once:
     .zero 4
 .section .text.smp_worker,"ax"

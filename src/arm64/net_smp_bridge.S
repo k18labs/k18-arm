@@ -47,6 +47,8 @@ k18_net_smp_cpu0_dispatch_rx:
     b.ne    .Lbridge_not_cpu0
 
     // Resolve the manager-owned sticky assignment and independent qgen.
+    bl      .Lbridge_flush_pin
+    cbnz    x0, .Lbridge_client_error
     mov     x0, x19
     mov     x1, x20
     bl      k18_net_client_context_acquire
@@ -91,11 +93,8 @@ k18_net_smp_cpu0_dispatch_rx:
     mov     x6, x19                  // client slot in slab metadata
     bl      k18_smp_dispatch_submit_rx_leased
     mov     x26, x0
-    cbnz    x26, .Lbridge_release_rx_lease
+    cbnz    x26, .Lbridge_rearm_rx
     mov     x27, xzr                  // ownership transferred to ingress slab
-    b       .Lbridge_rearm_rx
-.Lbridge_release_rx_lease:
-    bl      .Lbridge_release_pin
 .Lbridge_rearm_rx:
 
     // The RX borrow ends only after the copied-frame submit attempt. Full or
@@ -110,25 +109,13 @@ k18_net_smp_cpu0_dispatch_rx:
     // A malformed borrow cannot be sent to a worker, but must still be
     // retired on CPU0. Report the dispatch argument error after rearm.
     mov     x26, #K18_DISPATCH_INVALID
-    bl      .Lbridge_release_pin
-    adrp    x0, k18_net_runtime_state
-    add     x0, x0, :lo12:k18_net_runtime_state
-    bl      k18_net_runtime_rx_rearm
-    cbnz    x0, .Lbridge_return
-    mov     x0, x26
-    b       .Lbridge_return
+    b       .Lbridge_rearm_rx
 .Lbridge_rearm_consumed_packet:
     // ERR_PACKET means the used entry was consumed and DMA ownership returned
     // to CPU without creating an active borrow. Runtime rearm supports this
     // exact no-active-borrow state; other DMA/queue errors fail closed above.
     mov     x26, #K18_NETRT_ERR_PACKET
-    bl      .Lbridge_release_pin
-    adrp    x0, k18_net_runtime_state
-    add     x0, x0, :lo12:k18_net_runtime_state
-    bl      k18_net_runtime_rx_rearm
-    cbnz    x0, .Lbridge_return
-    mov     x0, x26
-    b       .Lbridge_return
+    b       .Lbridge_rearm_rx
 .Lbridge_not_cpu0:
     mov     x0, #K18_NET_SMP_BRIDGE_NOT_CPU0
     b       .Lbridge_return
@@ -136,8 +123,10 @@ k18_net_smp_cpu0_dispatch_rx:
     mov     x0, #K18_NET_SMP_BRIDGE_CLIENT
 .Lbridge_return:
     mov     x26, x0
-    bl      .Lbridge_release_pin
+    cbz     x27, .Lbridge_original_status
+    bl      .Lbridge_release_or_retain
     cbnz    x0, .Lbridge_release_error
+.Lbridge_original_status:
     mov     x0, x26
     b       .Lbridge_return_epilogue
 .Lbridge_release_error:
@@ -152,22 +141,54 @@ k18_net_smp_cpu0_dispatch_rx:
     ret
 .size k18_net_smp_cpu0_dispatch_rx, .-k18_net_smp_cpu0_dispatch_rx
 
-.type .Lbridge_release_pin,%function
-.Lbridge_release_pin:
-    // This helper may call the lease manager, so preserve the bridge's LR.
-    str     x30, [sp, #88]
-    cbz     x27, 1f
+.type .Lbridge_release_pin_bounded,%function
+.Lbridge_release_pin_bounded:
+    // The caller owns a local pin with x19=slot and x20=generation.
+    // A failed rollback leaves the row pinned and returns a bridge error.
+    stp     x21, x30, [sp, #-16]!
+    mov     w21, #8
+.Lbridge_release_retry:
     mov     x0, x19
     mov     x1, x20
     bl      k18_net_client_context_release
-    cbnz    x0, 2f
-    mov     x27, xzr
-1:  mov     x0, xzr
-    ldr     x30, [sp, #88]
+    cmp     x0, #K18_NET_CLIENT_BUSY
+    b.ne    .Lbridge_release_done
+    subs    w21, w21, #1
+    b.ne    .Lbridge_release_retry
+.Lbridge_release_done:
+    ldp     x21, x30, [sp], #16
     ret
-2:  mov     x27, xzr
-    mov     x0, #K18_NET_SMP_BRIDGE_CLIENT
-    ldr     x30, [sp, #88]
+
+.type .Lbridge_release_or_retain,%function
+.Lbridge_release_or_retain:
+    stp     x29, x30, [sp, #-16]!
+    bl      .Lbridge_release_pin_bounded
+    cbz     x0, .Lbridge_release_or_retain_done
+    // A call cannot acquire another pin until this exact rollback succeeds.
+    adrp    x9, .Lbridge_pending_pin
+    add     x9, x9, :lo12:.Lbridge_pending_pin
+    stp     x19, x20, [x9]
+.Lbridge_release_or_retain_done:
+    ldp     x29, x30, [sp], #16
+    ret
+
+.type .Lbridge_flush_pin,%function
+.Lbridge_flush_pin:
+    // Both entry points are serialized on authenticated CPU0. A pending
+    // generation means the stored slot still carries the bridge's one pin.
+    adrp    x9, .Lbridge_pending_pin
+    add     x9, x9, :lo12:.Lbridge_pending_pin
+    ldr     x0, [x9, #8]
+    cbz     x0, .Lbridge_flush_done
+    stp     x19, x20, [sp, #-32]!
+    stp     x9, x30, [sp, #16]
+    ldp     x19, x20, [x9]
+    bl      .Lbridge_release_pin_bounded
+    ldp     x9, x30, [sp, #16]
+    ldp     x19, x20, [sp], #32
+    cbnz    x0, .Lbridge_flush_done
+    stp     xzr, xzr, [x9]
+.Lbridge_flush_done:
     ret
 
 // Enqueue a frame borrowed by an existing CPU0 service turn. This entry point
@@ -225,6 +246,8 @@ k18_net_smp_cpu0_dispatch_borrowed:
     cmp     x9, x10
     b.ne    .Lborrowed_not_cpu0
 
+    bl      .Lbridge_flush_pin
+    cbnz    x0, .Lborrowed_client_unpinned
     mov     x0, x19
     mov     x1, x20
     bl      k18_net_client_context_acquire
@@ -252,13 +275,7 @@ k18_net_smp_cpu0_dispatch_borrowed:
     b       .Lborrowed_return
 .Lborrowed_release_pin:
     mov     x26, x0
-    mov     x0, x19
-    mov     x1, x20
-    bl      k18_net_client_context_release
-    cbnz    x0, .Lborrowed_lease_error
-    mov     x25, xzr
-    mov     x0, x26
-    b       .Lborrowed_return
+    b       .Lborrowed_rollback
 .Lborrowed_argument:
     mov     x0, #K18_NET_SMP_BRIDGE_CLIENT
     b       .Lborrowed_return
@@ -268,11 +285,9 @@ k18_net_smp_cpu0_dispatch_borrowed:
 .Lborrowed_client:
     cbz     x25, .Lborrowed_client_unpinned
     mov     x26, #K18_NET_SMP_BRIDGE_CLIENT
-    mov     x0, x19
-    mov     x1, x20
-    bl      k18_net_client_context_release
+.Lborrowed_rollback:
+    bl      .Lbridge_release_or_retain
     cbnz    x0, .Lborrowed_lease_error
-    mov     x25, xzr
     mov     x0, x26
     b       .Lborrowed_return
 .Lborrowed_client_unpinned:
@@ -289,3 +304,8 @@ k18_net_smp_cpu0_dispatch_borrowed:
     mov     x0, #K18_NET_SMP_BRIDGE_CLIENT
     b       .Lborrowed_return
 .size k18_net_smp_cpu0_dispatch_borrowed, .-k18_net_smp_cpu0_dispatch_borrowed
+
+.section .bss.net_smp_bridge,"aw",%nobits
+.balign 16
+.Lbridge_pending_pin:
+    .zero 16

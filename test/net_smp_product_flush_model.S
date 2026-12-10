@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Isolated behavioral model for the production SYN-ACK flush routine.
+// Isolated behavioral model for the product's CPU0 TX hooks.
 #include "net_smp_product_abi.inc"
-#include "net_runtime_abi.inc"
+#include "net_service_abi.inc"
+#include "net_smp_egress_abi.inc"
 
 .section .text.boot,"ax"
 .balign 4
@@ -65,6 +66,64 @@ _start:
     cmp     w10, #3
     b.ne    fail_fatal_calls
 
+#if K18_IPV6_SERVICE
+    // Even if the device completed its IPv6 descriptor, the service has
+    // exclusive authority until its next turn retires the recorded owner.
+    ldr     x9, =k18_net_service_ipv6_state
+    mov     w10, #1
+    strb    w10, [x9, #K18_NET_SERVICE_IPV6_TX_KIND]
+    ldr     x9, =runtime_status
+    str     wzr, [x9]
+    ldr     x9, =k18_net_smp_product_state
+    str     w10, [x9, #K18_NET_SMP_PRODUCT_WORKERS_OFF]
+    mov     x0, #400
+    bl      k18_net_smp_product_flush_synack
+    cmp     x0, #K18_NET_SMP_PRODUCT_BUSY
+    b.ne    fail_ipv6_authority
+    ldr     x9, =k18_net_smp_product_pending_synack_len
+    ldr     x10, [x9]
+    cmp     x10, #64
+    b.ne    fail_ipv6_authority
+    mov     x0, #400
+    bl      k18_net_smp_product_drain_tx
+    cbnz    x0, fail_ipv6_authority
+    ldr     x9, =runtime_calls
+    ldr     w10, [x9]
+    cmp     w10, #3
+    b.ne    fail_ipv6_authority
+    ldr     x9, =drain_calls
+    ldr     w10, [x9]
+    cbnz    w10, fail_ipv6_authority
+
+    ldr     x9, =k18_net_service_ipv6_state
+    strb    wzr, [x9, #K18_NET_SERVICE_IPV6_TX_KIND]
+    mov     x0, #500
+    bl      k18_net_smp_product_flush_synack
+    cbnz    x0, fail_ipv6_resume
+    ldr     x9, =k18_net_smp_product_pending_synack_len
+    ldr     x10, [x9]
+    cbnz    x10, fail_ipv6_resume
+    ldr     x9, =runtime_calls
+    ldr     w10, [x9]
+    cmp     w10, #4
+    b.ne    fail_ipv6_resume
+    mov     x0, #500
+    bl      k18_net_smp_product_drain_tx
+    cbnz    x0, fail_ipv6_resume
+    ldr     x9, =drain_calls
+    ldr     w10, [x9]
+    cmp     w10, #1
+    b.ne    fail_ipv6_resume
+
+    // An empty pending queue must still allow a CPU0 RX/ND turn.
+    ldr     x9, =k18_net_service_ipv6_state
+    mov     w10, #1
+    strb    w10, [x9, #K18_NET_SERVICE_IPV6_TX_KIND]
+    mov     x0, #600
+    bl      k18_net_smp_product_flush_synack
+    cbnz    x0, fail_ipv6_authority
+#endif
+
     ldr     x0, =pass_message
     bl      semihost_write0
     ldr     x1, =exit_success
@@ -86,6 +145,8 @@ FAIL fail_busy_calls, msg_busy_calls
 FAIL fail_fatal_status, msg_fatal_status
 FAIL fail_fatal_pending, msg_fatal_pending
 FAIL fail_fatal_calls, msg_fatal_calls
+FAIL fail_ipv6_authority, msg_ipv6_authority
+FAIL fail_ipv6_resume, msg_ipv6_resume
 
 semihost_write0:
     mov     x1, x0
@@ -106,6 +167,15 @@ k18_net_runtime_tx_submit:
     ldr     w0, [x9]
     ret
 
+.global k18_net_smp_cpu0_drain_tx
+k18_net_smp_cpu0_drain_tx:
+    ldr     x9, =drain_calls
+    ldr     w10, [x9]
+    add     w10, w10, #1
+    str     w10, [x9]
+    mov     x0, #K18_NET_SMP_EGRESS_OK
+    ret
+
 .section .rodata,"a"
 pass_message: .asciz "NET_SMP_PRODUCT_FLUSH_MODEL_PASS"
 msg_success_status: .asciz "successful flush did not return OK"
@@ -117,6 +187,8 @@ msg_busy_calls: .asciz "BUSY flush runtime call count is wrong"
 msg_fatal_status: .asciz "terminal flush did not return FATAL"
 msg_fatal_pending: .asciz "terminal flush changed pending SYN-ACK"
 msg_fatal_calls: .asciz "terminal flush runtime call count is wrong"
+msg_ipv6_authority: .asciz "IPv6 authority did not preserve pending SMP TX"
+msg_ipv6_resume: .asciz "SMP TX did not resume after IPv6 authority retired"
 exit_success: .word 0x20026
 exit_failure: .word 0x20023
 
@@ -128,8 +200,13 @@ k18_net_smp_product_pending_synack_len: .quad 0
 k18_net_runtime_state: .zero 928
 .global k18_net_smp_product_route_frame
 k18_net_smp_product_route_frame: .zero 1536
+.global k18_net_smp_product_state
+k18_net_smp_product_state: .zero K18_NET_SMP_PRODUCT_STATE_BYTES
+.global k18_net_service_ipv6_state
+k18_net_service_ipv6_state: .zero 16
 runtime_status: .word 0
 runtime_calls: .word 0
+drain_calls: .word 0
 
 .section .bss,"aw",%nobits
 .balign 16

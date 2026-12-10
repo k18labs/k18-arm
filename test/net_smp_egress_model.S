@@ -20,8 +20,31 @@ _start:
 
     bl      submit_frame
     cbnz    x0, fail_submit
+    ldr     x9, =mock_release_busy
+    mov     w10, #2
+    str     w10, [x9]
     ldr     x9, =mock_status
     str     wzr, [x9]
+    mov     x19, #2
+.Lsent_release_busy:
+    mov     x0, #0
+    mov     x1, #0x99
+    mov     x2, #99
+    bl      k18_net_smp_cpu0_drain_tx
+    cmp     x0, #K18_NET_SMP_EGRESS_BUSY
+    b.ne    fail_busy_drain
+    ldr     w9, mock_calls
+    cmp     w9, #1
+    b.ne    fail_runtime_calls
+    ldr     w9, client_lease_count
+    cmp     w9, #1
+    b.ne    fail_lease_count
+    ldr     x9, mock_last_slab
+    ldrb    w9, [x9]
+    cmp     w9, #0x5a
+    b.ne    fail_retry_slab
+    subs    x19, x19, #1
+    b.ne    .Lsent_release_busy
     mov     x0, #0
     mov     x1, #0x99
     mov     x2, #100
@@ -137,9 +160,21 @@ _start:
     mov     w9, #K18_NETRT_ERR_TIMEOUT
     ldr     x10, =mock_status
     str     w9, [x10]
+    ldr     x9, =mock_release_busy
+    mov     w10, #1
+    str     w10, [x9]
     mov     x0, #0
     mov     x1, #0x99
     mov     x2, #300
+    bl      k18_net_smp_cpu0_drain_tx
+    cmp     x0, #K18_NET_SMP_EGRESS_BUSY
+    b.ne    fail_terminal_drain
+    ldr     w9, client_lease_count
+    cmp     w9, #1
+    b.ne    fail_lease_count
+    mov     x0, #0
+    mov     x1, #0x99
+    mov     x2, #301
     bl      k18_net_smp_cpu0_drain_tx
     cmp     x0, #K18_NET_SMP_EGRESS_RUNTIME
     b.ne    fail_terminal_drain
@@ -313,6 +348,14 @@ k18_net_client_context_acquire:
 
 .global k18_net_client_context_release
 k18_net_client_context_release:
+    ldr     x9, =mock_release_busy
+    ldr     w10, [x9]
+    cbz     w10, 1f
+    sub     w10, w10, #1
+    str     w10, [x9]
+    mov     x0, #K18_NET_CLIENT_BUSY
+    ret
+1:
     ldr     x9, =client_lease_count
     ldr     w10, [x9]
     cbz     w10, fail_lease_count
@@ -347,6 +390,7 @@ exit_failure: .word 0x20023
 source_frame:
     .fill 64, 1, 0x5a
 mock_status: .word 0
+mock_release_busy: .word 0
 mock_calls: .word 0
 .balign 8
 mock_last_slab: .quad 0

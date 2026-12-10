@@ -3,6 +3,12 @@
 // CPU0-only dispatcher egress drain with retained TX backpressure.
 #include "net_smp_egress_abi.inc"
 
+.equ K18_NET_SMP_EGRESS_PENDING_RESULT, 48
+.equ K18_NET_SMP_EGRESS_RELEASE_PENDING, 2
+.if K18_NET_SMP_EGRESS_PENDING_RESULT + 4 > K18_NET_SMP_EGRESS_PENDING_BYTES
+.error "egress pending record does not cover its terminal result"
+.endif
+
 .section .text.net_smp_egress,"ax"
 .balign 4
 
@@ -71,7 +77,11 @@ k18_net_smp_cpu0_drain_tx:
     ldr     w9, [x23, #K18_NET_SMP_EGRESS_PENDING_POISON]
     cbnz    w9, .Legress_state_error
     ldr     w9, [x23, #K18_NET_SMP_EGRESS_PENDING_VALID]
-    cbnz    w9, .Legress_validate_pending
+    cmp     w9, #1
+    b.eq    .Legress_validate_pending
+    cmp     w9, #K18_NET_SMP_EGRESS_RELEASE_PENDING
+    b.eq    .Legress_validate_pending
+    cbnz    w9, .Legress_state_error
 
     mov     x0, x22
     mov     x1, x19
@@ -126,6 +136,9 @@ k18_net_smp_cpu0_drain_tx:
     ldr     x7, [x23, #K18_NET_SMP_EGRESS_PENDING_SLAB]
     bl      k18_smp_dispatch_validate_tx_lease
     cbnz    x0, .Legress_state_error
+    ldr     w9, [x23, #K18_NET_SMP_EGRESS_PENDING_VALID]
+    cmp     w9, #K18_NET_SMP_EGRESS_RELEASE_PENDING
+    b.eq    .Legress_resume_release
     ldr     w0, [x23, #K18_NET_SMP_EGRESS_PENDING_CLIENT_SLOT]
     ldr     x1, [x23, #K18_NET_SMP_EGRESS_PENDING_CLIENT_GEN]
     mov     x2, x20
@@ -143,15 +156,31 @@ k18_net_smp_cpu0_drain_tx:
     bl      k18_net_runtime_tx_submit
     cmp     x0, #K18_NETRT_ERR_BUSY
     b.eq    .Legress_busy
-    mov     x24, x0                 // terminal runtime status
-    b       .Legress_release
+    cmp     x0, #K18_NETRT_OK
+    mov     w9, #K18_NET_SMP_EGRESS_RUNTIME
+    csel    w24, wzr, w9, eq
+    b       .Legress_save_result
 .Legress_drop_stale:
     mov     x24, #K18_NET_SMP_EGRESS_STALE
-    b       .Legress_release
+    b       .Legress_save_result
 .Legress_drop_client_error:
     mov     x24, #K18_NET_SMP_EGRESS_STATE
+.Legress_save_result:
+    // Once copied or dropped, the retained slab is only eligible for release.
+    str     w24, [x23, #K18_NET_SMP_EGRESS_PENDING_RESULT]
+    mov     w9, #K18_NET_SMP_EGRESS_RELEASE_PENDING
+    str     w9, [x23, #K18_NET_SMP_EGRESS_PENDING_VALID]
+    b       .Legress_release
+.Legress_resume_release:
+    ldr     w24, [x23, #K18_NET_SMP_EGRESS_PENDING_RESULT]
+    cbz     w24, .Legress_release
+    cmp     w24, #K18_NET_SMP_EGRESS_STATE
+    b.eq    .Legress_release
+    cmp     w24, #K18_NET_SMP_EGRESS_RUNTIME
+    b.eq    .Legress_release
+    cmp     w24, #K18_NET_SMP_EGRESS_STALE
+    b.ne    .Legress_poison
 .Legress_release:
-
     mov     x0, x22
     mov     x1, x19
     mov     x2, x20
@@ -162,14 +191,12 @@ k18_net_smp_cpu0_drain_tx:
     mov     x5, #K18_DISPATCH_RELEASE_DROPPED
 1:  ldr     w7, [x23, #K18_NET_SMP_EGRESS_PENDING_CLIENT_SLOT]
     bl      k18_smp_dispatch_release_tx
+    cmp     x0, #K18_DISPATCH_BUSY
+    b.eq    .Legress_busy
     cbnz    x0, .Legress_poison
+    str     wzr, [x23, #K18_NET_SMP_EGRESS_PENDING_RESULT]
     stlr    wzr, [x23, #K18_NET_SMP_EGRESS_PENDING_VALID]
-    cbz     x24, .Legress_ok
-    cmp     x24, #K18_NET_SMP_EGRESS_STALE
-    b.eq    .Legress_stale
-    cmp     x24, #K18_NET_SMP_EGRESS_STATE
-    b.eq    .Legress_state_error
-    mov     x0, #K18_NET_SMP_EGRESS_RUNTIME
+    mov     x0, x24
     b       .Legress_return
 .Legress_busy:
     mov     x0, #K18_NET_SMP_EGRESS_BUSY
@@ -177,14 +204,8 @@ k18_net_smp_cpu0_drain_tx:
 .Legress_empty:
     mov     x0, #K18_NET_SMP_EGRESS_EMPTY
     b       .Legress_return
-.Legress_ok:
-    mov     x0, #K18_NET_SMP_EGRESS_OK
-    b       .Legress_return
 .Legress_dispatch_error:
     mov     x0, #K18_NET_SMP_EGRESS_DISPATCH
-    b       .Legress_return
-.Legress_stale:
-    mov     x0, #K18_NET_SMP_EGRESS_STALE
     b       .Legress_return
 .Legress_poison:
     // TX outcome is already terminal; never submit it again after a failed

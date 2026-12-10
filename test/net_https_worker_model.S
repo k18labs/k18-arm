@@ -2,6 +2,11 @@
 // Interleave two caller-owned TCP/TLS workers through a complete HTTPS request.
 #include "net_https_worker_abi.inc"
 
+.section .text.test_stubs,"ax"
+.global k18_net_runtime_quiesce
+k18_net_runtime_quiesce:
+    ret
+
 .macro STEP_A frame, length, tick
     ldr     x0, =worker_a
     ldr     x1, =https_a

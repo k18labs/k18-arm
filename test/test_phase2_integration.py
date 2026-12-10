@@ -55,6 +55,7 @@ class Phase2IntegrationTests(unittest.TestCase):
             "phase2-https-product-check", "phase2-ipv4-only-https-check",
             "phase2-dhcp-maintenance-check", "phase2-ipv6-https-check",
             "phase2-concurrent-https-product-check",
+            "phase2-concurrent-https-cpu-matrix-check",
             "phase2-client-lifecycle-check",
         ):
             with self.subTest(target=target):

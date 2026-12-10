@@ -70,6 +70,7 @@
 .equ LOSS_BORROW_QUEUE, 8
 .equ LOSS_BORROW_DMA, 9
 .equ LOSS_BORROW_BUSY, 10
+.equ LOSS_LISTEN_MARKER, 11
 .equ LOSS_NOTIFY_FAILURE, 16
 
 .Lassert_https_wiped:
@@ -124,8 +125,10 @@ test_https_lease_loss:
     mov     x1, #1
     bl      k18_net_runtime_lease_check
     cbnz    x0, .Lloss_setup_failed
-    // The initial Discover remains device-owned except in the no-TX case.
-    cbnz    w21, 1f
+    // The initial Discover remains device-owned except in the no-TX cases.
+    cmp     w21, #LOSS_IDLE_EXPIRY
+    ccmp    w21, #LOSS_LISTEN_MARKER, #4, ne
+    b.ne    1f
     ldr     x9, [x19, #K18_NETRT_ST_DMA_RECORDS + 40]
     ldr     x9, [x9, #K18_DMA_REC_BASE]
     stp     wzr, wzr, [x9, #4]
@@ -193,7 +196,12 @@ test_https_lease_loss:
     b.ne    .Lloss_state_failed
     ldr     x9, =k18_net_service_state
     ldr     w10, [x9, #K18_NET_SERVICE_ST_STATUS]
-    cmp     w10, #K18_NET_SERVICE_FAILED
+    // The listening marker can fail before the first service turn.
+    cmp     w21, #LOSS_LISTEN_MARKER
+    mov     w11, #K18_NET_SERVICE_READY
+    mov     w12, #K18_NET_SERVICE_FAILED
+    csel    w11, w11, w12, eq
+    cmp     w10, w11
     b.ne    .Lloss_state_failed
     cmp     w21, #LOSS_STALE_EXPIRY
     b.ne    1f
@@ -213,6 +221,9 @@ test_https_lease_loss:
     mov     w11, #K18_NETRT_ERR_BUSY
     cmp     w21, #LOSS_BORROW_BUSY
     csel    w10, w11, w10, eq
+    mov     w11, #K18_NETRT_ERR_STATE
+    cmp     w21, #LOSS_LISTEN_MARKER
+    csel    w10, w11, w10, eq
     cmp     w9, w10
     b.ne    .Lloss_state_failed
     ldr     w9, [x19, #K18_NETRT_ST_DHCP_CLIENT + K18_DHCPC_ST_MODE]
@@ -222,6 +233,8 @@ test_https_lease_loss:
 2:
     cmp     w21, #LOSS_LATE_ACK
     b.lo    1f
+    ldr     w11, [x20, #8]
+    cbnz    w11, 6f                // Earlier transport failure wins over cutoff.
     ldr     w9, [x19, #K18_NETRT_ST_ERROR]
     cmp     w9, #K18_NETRT_ERR_TIMEOUT
     b.ne    .Lloss_state_failed
@@ -232,10 +245,23 @@ test_https_lease_loss:
     mov     x2, #K18_DHCPC_STATE_BYTES
     bl      .Lsame_bytes
     cbnz    x0, .Lloss_state_failed
+    b       1f
+6:  ldr     w9, [x19, #K18_NETRT_ST_ERROR]
+    cmp     w9, #K18_NETRT_ERR_QUEUE
+    b.ne    .Lloss_state_failed
 1:  cmp     w21, #LOSS_NAK
     b.ne    5f
+    ldr     w11, [x20, #8]
+    cbnz    w11, 6f                // Earlier transport failure wins over NAK.
     ldr     w9, [x19, #K18_NETRT_ST_ERROR]
     cmp     w9, #K18_NETRT_ERR_DHCP
+    b.ne    .Lloss_state_failed
+    ldr     w9, [x19, #K18_NETRT_ST_DHCP_CLIENT + K18_DHCPC_ST_MODE]
+    cmp     w9, #K18_DHCPC_FAILED
+    b.ne    .Lloss_state_failed
+    b       5f
+6:  ldr     w9, [x19, #K18_NETRT_ST_ERROR]
+    cmp     w9, #K18_NETRT_ERR_QUEUE
     b.ne    .Lloss_state_failed
     ldr     w9, [x19, #K18_NETRT_ST_DHCP_CLIENT + K18_DHCPC_ST_MODE]
     cmp     w9, #K18_DHCPC_FAILED
@@ -270,13 +296,9 @@ test_https_lease_loss:
     ldr     w9, [x9, #K18_DMA_REC_OWNER]
     cmp     w9, #K18_DMA_OWNER_DEVICE_WRITE
     b.ne    .Lloss_state_failed
-    cmp     w21, #LOSS_IDLE_EXPIRY
-    cset    w10, ne
     ldr     w9, [x19, #K18_NETRT_ST_QUIESCE_RESET_ATTEMPTED]
-    cmp     w9, w10
+    cmp     w9, #1                 // RX remains device-owned in every case.
     b.ne    .Lloss_reset_failed
-    cmp     w21, #LOSS_BORROW_QUEUE
-    b.lo    2f
     ldr     x9, =test_reset_calls
     ldr     w9, [x9]
     cmp     w9, #1
@@ -317,12 +339,18 @@ test_https_lease_loss:
     csel    w10, w10, wzr, eq
     cmp     w9, w10
     b.ne    .Lloss_reset_failed
-    cbz     w21, 4f
+    cmp     w21, #LOSS_IDLE_EXPIRY
+    ccmp    w21, #LOSS_LISTEN_MARKER, #4, ne
+    b.eq    4f
     bl      .Lassert_pending_tx_preserved
     cbnz    x0, .Lloss_reset_failed
 4:  mov     x0, #1
     bl      k18_net_service_step
-    cmp     x0, #K18_NET_SERVICE_STATE
+    cmp     w21, #LOSS_LISTEN_MARKER
+    mov     w9, #K18_NET_SERVICE_RUNTIME
+    mov     w10, #K18_NET_SERVICE_STATE
+    csel    w9, w9, w10, eq
+    cmp     w0, w9
     b.ne    .Lloss_output_failed
     ldr     x0, =net_test_tx_frame
     mov     x1, #1
@@ -371,6 +399,8 @@ write_qemu_line:
     ldr     x9, =test_loss_case
     ldr     w10, [x9]
     ldr     x19, =k18_net_runtime_state
+    cmp     w10, #LOSS_LISTEN_MARKER
+    b.eq    .Lloss_reject_listen_marker
     cmp     w10, #LOSS_NAK
     b.hs    .Lloss_post_packet
     ldr     x9, =k18_net_service_state
@@ -495,6 +525,10 @@ write_qemu_line:
 .Lloss_uart_done:
     mov     x0, #0
     ret
+.Lloss_reject_listen_marker:
+    ldp     x19, x30, [sp], #16
+    mov     x0, #K18_NETRT_ERR_STATE
+    ret
 .Lloss_failure_marker:
     stp     x29, x30, [sp, #-16]!
     cmp     x2, #(loss_failure_line_end - loss_failure_line)
@@ -504,6 +538,13 @@ write_qemu_line:
     bl      .Lsame_bytes
     cbnz    x0, .Lloss_wrong_marker
     bl      .Lassert_https_wiped
+    cbnz    x0, 1f
+    // The error marker must follow the reset attempt, not precede it.
+    ldr     x9, =test_reset_calls
+    ldr     w9, [x9]
+    cmp     w9, #1
+    cset    w0, ne
+1:
     ldp     x29, x30, [sp], #16
     cbz     x0, .Lloss_uart_done
     ldr     x0, =loss_wipe_msg
@@ -552,7 +593,7 @@ loss_scenarios:
     .byte LOSS_NAK, LOSS_LATE_ACK, LOSS_ACK_AT_COMMIT
     .byte (LOSS_NAK | LOSS_NOTIFY_FAILURE), (LOSS_LATE_ACK | LOSS_NOTIFY_FAILURE)
     .byte (LOSS_RX_ERROR | LOSS_NOTIFY_FAILURE), (LOSS_RX_ERROR_RESET_TIMEOUT | LOSS_NOTIFY_FAILURE)
-    .byte LOSS_BORROW_QUEUE, LOSS_BORROW_DMA, LOSS_BORROW_BUSY
+    .byte LOSS_BORROW_QUEUE, LOSS_BORROW_DMA, LOSS_BORROW_BUSY, LOSS_LISTEN_MARKER
 loss_scenarios_end:
 test_http_request: .ascii "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
 test_http_request_end:

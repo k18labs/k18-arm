@@ -15,6 +15,9 @@ _start:
     ldr     x9, =worker_command
     stp     xzr, xzr, [x9]
     stp     xzr, xzr, [x9, #8]
+    ldr     x9, =k18_https_product_state
+    ldr     x10, =0x4c4547414359544c
+    str     x10, [x9]
     bl      k18_net_client_table_init
     cbnz    x0, fail_init
 
@@ -147,7 +150,7 @@ _start:
 
     // Seed mutable TLS/private IPv6 bytes and verify their secure scrub while
     // preserving the immutable site timing/configuration and shared IPv6 data.
-    ldr     x9, =k18_https_product_state
+    ldr     x9, =k18_net_client0_https_state
     ldr     x10, =0x76543210
     ldr     x11, =HTTPS_CONN
     add     x11, x9, x11
@@ -164,6 +167,8 @@ _start:
     mov     w10, #0x6a
     strb    w10, [x9]
     strb    w10, [x9, #K18_NET_CLIENT_IPV6_PRIVATE_BYTES]
+    ldr     x9, =k18_net_client0_ipv6_private
+    strb    w10, [x9]
     ldr     x9, =k18_net_client_table
     ldr     w10, [x9, #(K18_NET_CLIENT_ROWS + K18_NET_CLIENT_R_STATUS)]
     cmp     w10, #K18_NET_CLIENT_DRAINING
@@ -198,29 +203,29 @@ _start:
     mov     x1, #K18_NET_CLIENT_SERVICE_BYTES
     mov     x26, #1
     bl      assert_zero
-    ldr     x0, =k18_https_product_state
+    ldr     x0, =k18_net_client0_https_state
     ldr     x1, =HTTPS_TICK_HZ_VALUE
     mov     x26, #2
     bl      assert_zero
-    ldr     x0, =k18_https_product_state
+    ldr     x0, =k18_net_client0_https_state
     ldr     x9, =HTTPS_TICK_HZ_VALUE + 8
     add     x0, x0, x9
     mov     x1, #8
     mov     x26, #3
     bl      assert_zero
-    ldr     x0, =k18_https_product_state
+    ldr     x0, =k18_net_client0_https_state
     ldr     x9, =HTTPS_SITE_DESC + K18_HTTP_SITE_DESC_BYTES
     add     x0, x0, x9
     mov     x1, #8
     mov     x26, #4
     bl      assert_zero
-    ldr     x0, =k18_https_product_state
+    ldr     x0, =k18_net_client0_https_state
     ldr     x9, =HTTPS_SITE_DESC + K18_HTTP_SITE_DESC_BYTES + 8
     add     x0, x0, x9
     ldr     x1, =K18_NET_CLIENT_HTTPS_BYTES - HTTPS_SITE_DESC - K18_HTTP_SITE_DESC_BYTES - 8
     mov     x26, #5
     bl      assert_zero
-    ldr     x9, =k18_https_product_state
+    ldr     x9, =k18_net_client0_https_state
     ldr     x11, =HTTPS_TICK_HZ_VALUE
     add     x11, x9, x11
     ldr     x10, [x11]
@@ -232,14 +237,24 @@ _start:
     ldrb    w10, [x11]
     cmp     w10, #0x5a
     b.ne    fail_https_config
-    ldr     x0, =k18_net_service_ipv6_state
+    ldr     x0, =k18_net_client0_ipv6_private
     mov     x1, #K18_NET_CLIENT_IPV6_PRIVATE_BYTES
     mov     x26, #6
     bl      assert_zero
     ldr     x9, =k18_net_service_ipv6_state
+    ldrb    w10, [x9]
+    cmp     w10, #0x6a
+    b.ne    fail_ipv6_control
+    ldr     x9, =k18_net_service_ipv6_state
     ldrb    w10, [x9, #K18_NET_CLIENT_IPV6_PRIVATE_BYTES]
     cmp     w10, #0x6a
     b.ne    fail_ipv6_control
+    // Row-zero reap must preserve CPU0's independent legacy IPv6 TLS state.
+    ldr     x9, =k18_https_product_state
+    ldr     x10, [x9]
+    ldr     x11, =0x4c4547414359544c
+    cmp     x10, x11
+    b.ne    fail_legacy_https_state
 
     // Reserve a third distinct tuple in the reclaimed slot with a new gen.
     mov     x0, #K18_NET_CLIENT_IPV4
@@ -506,6 +521,7 @@ fail_second_pin:         FAIL msg_fail_second_pin
 fail_second_count:      FAIL msg_fail_second_count
 fail_main_row_status:   FAIL msg_fail_main_row_status
 fail_lease_saturation:  FAIL msg_fail_lease_saturation
+fail_legacy_https_state: FAIL msg_fail_legacy_https_state
 
 .section .rodata
 msg_fail_init: .asciz "NET_CLIENT_LEASE_FAIL_INIT\n"
@@ -562,6 +578,7 @@ msg_fail_second_pin: .asciz "NET_CLIENT_LEASE_FAIL_SECOND_PIN\n"
 msg_fail_second_count: .asciz "NET_CLIENT_LEASE_FAIL_SECOND_COUNT\n"
 msg_fail_main_row_status: .asciz "NET_CLIENT_LEASE_FAIL_MAIN_ROW_STATUS\n"
 msg_fail_lease_saturation: .asciz "NET_CLIENT_LEASE_FAIL_SATURATION\n"
+msg_fail_legacy_https_state: .asciz "NET_CLIENT_LEASE_FAIL_LEGACY_HTTPS_STATE\n"
 pass_message: .asciz "NET_CLIENT_LEASE_MODEL_PASS\n"
 
 .section .data
@@ -579,6 +596,7 @@ k18_net_service_ipv6_state: .zero (K18_NET_CLIENT_IPV6_PRIVATE_BYTES + K18_IPV6_
 .global k18_smp_worker_sched_states
 k18_smp_worker_sched_states: .zero (K18_SMP_WORKER_SCHED_COUNT*K18_SMP_WORKER_SCHED_BYTES)
 .balign 8
+.balign 16
 .global k18_https_product_state
 k18_https_product_state: .zero K18_NET_CLIENT_HTTPS_BYTES
 client_generation: .xword 0

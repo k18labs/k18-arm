@@ -33,13 +33,15 @@ k18_net_client_table_init:
     adrp    x11, k18_net_client0_service_state
     add     x11, x11, :lo12:k18_net_client0_service_state
     str     x11, [x10, #K18_NET_CLIENT_R_SERVICE_STATE]
-    adrp    x11, k18_https_product_state
-    add     x11, x11, :lo12:k18_https_product_state
+    adrp    x11, k18_net_client0_https_state
+    add     x11, x11, :lo12:k18_net_client0_https_state
     str     x11, [x10, #K18_NET_CLIENT_R_HTTPS_STATE]
 #if K18_IPV6_SERVICE
+    adrp    x11, k18_net_client0_ipv6_private
+    add     x11, x11, :lo12:k18_net_client0_ipv6_private
+    str     x11, [x10, #K18_NET_CLIENT_R_IPV6_PRIVATE]
     adrp    x11, k18_net_service_ipv6_state
     add     x11, x11, :lo12:k18_net_service_ipv6_state
-    str     x11, [x10, #K18_NET_CLIENT_R_IPV6_PRIVATE]
     add     x11, x11, #K18_NET_CLIENT_IPV6_PRIVATE_BYTES
     str     x11, [x10, #K18_NET_CLIENT_R_IPV6_CONTROL]
 #endif
@@ -1051,13 +1053,20 @@ k18_net_client0_service_state:
 k18_net_client1_service_state:
     .zero K18_NET_CLIENT_SERVICE_BYTES
 .balign 16
+.global k18_net_client0_https_state
+k18_net_client0_https_state:
+    .zero K18_NET_CLIENT_HTTPS_BYTES
+.balign 16
 .global k18_net_client1_https_state
 k18_net_client1_https_state:
     .zero K18_NET_CLIENT_HTTPS_BYTES
 #if K18_IPV6_SERVICE
-.balign 16
 .global k18_net_client1_ipv6_private
 k18_net_client1_ipv6_private:
+    .zero K18_NET_CLIENT_IPV6_PRIVATE_BYTES
+.balign 16
+.global k18_net_client0_ipv6_private
+k18_net_client0_ipv6_private:
     .zero K18_NET_CLIENT_IPV6_PRIVATE_BYTES
 #endif
 

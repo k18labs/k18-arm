@@ -34,6 +34,7 @@ class NetClientLeaseTests(unittest.TestCase):
                     shlex.quote(root + "/test/net_client_lease_model.S"),
                     "-o", shlex.quote(image), "&&",
                     *[shlex.quote(arg) for arg in shlex.split(QEMU)],
+                    "-accel tcg,thread=single",
                     "-machine virt -cpu cortex-a57 -smp 2 -m 128M -nographic",
                     "-semihosting-config enable=on,target=native",
                     "-device loader,file=" + shlex.quote(image + ",cpu-num=0"),
@@ -55,6 +56,7 @@ class NetClientLeaseTests(unittest.TestCase):
                 self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
                 result = subprocess.run([
                     *shlex.split(QEMU), "-machine", "virt", "-cpu", "cortex-a57",
+                    "-accel", "tcg,thread=single",
                     "-smp", "2", "-m", "128M", "-nographic",
                     "-semihosting-config", "enable=on,target=native",
                     "-device", f"loader,file={image},cpu-num=0",

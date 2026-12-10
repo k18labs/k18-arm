@@ -1334,8 +1334,9 @@ k18_net_runtime_quiesce:
     ldp     x29, x30, [sp], #64
     ret
 
-// RX completions are initially fail-closed until validated DHCP parsing is
-// enabled below; this helper still proves bounded acquire and ledger checks.
+// During DHCP acquisition the shared Ethernet link can carry unrelated or
+// stale frames. Drop those only after the used-ring entry and DMA ownership
+// have been validated, then rearm the sole RX descriptor exactly once.
 .Lnet_step_poll_rx:
     stp     x29, x30, [sp, #-240]!
     mov     x29, sp
@@ -1382,7 +1383,7 @@ k18_net_runtime_quiesce:
     cmp     x25, #12
     b.ls    .Lnet_poll_rx_packet_fail
     ldr     x9, [x26, #K18_DMA_REC_BASE]
-    ldrb    w10, [x9, #10]           // num_buffers must be exactly one.
+    ldrh    w10, [x9, #10]           // Full little-endian num_buffers field.
     cmp     w10, #1
     b.ne    .Lnet_poll_rx_packet_fail
     ldrb    w10, [x9]
@@ -1428,7 +1429,11 @@ k18_net_runtime_quiesce:
     ldr     x2, [x22, #K18_UDP_OUT_PAYLOAD_LEN]
     ldr     x3, [x19, #K18_NETRT_ST_NOW]
     bl      k18_dhcp_client_input
-    cbnz    x0, .Lnet_poll_rx_dhcp_fail
+    cbz     x0, .Lnet_poll_rx_dhcp_ok
+    cmp     x0, #K18_DHCPC_PACKET
+    b.eq    .Lnet_poll_rx_rearm      // Stale/unmatched replies are ordinary drops.
+    b       .Lnet_poll_rx_dhcp_fail
+.Lnet_poll_rx_dhcp_ok:
     add     x0, x19, #K18_NETRT_ST_DHCP_CLIENT
     ldr     w10, [x0, #K18_DHCPC_ST_MODE]
     cmp     w10, #K18_DHCPC_BOUND
@@ -1483,8 +1488,7 @@ k18_net_runtime_quiesce:
     mov     x0, #K18_NETRT_ERR_QUEUE
     b       .Lnet_poll_rx_return
 .Lnet_poll_rx_packet_fail:
-    mov     x0, #K18_NETRT_ERR_PACKET
-    b       .Lnet_poll_rx_return
+    b       .Lnet_poll_rx_rearm
 .Lnet_poll_rx_dhcp_fail:
     mov     x0, #K18_NETRT_ERR_DHCP
     b       .Lnet_poll_rx_return

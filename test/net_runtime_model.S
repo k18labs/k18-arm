@@ -1154,6 +1154,11 @@ test_dhcp_used_ring_wrap:
     mov     w9, #0xffff
     strh    w9, [x19, #K18_NETRT_ST_TX_QUEUE + K18_VMIO_Q_LAST_USED]
     strh    w9, [x19, #K18_NETRT_ST_RX_QUEUE + K18_VMIO_Q_LAST_USED]
+    // Arrange a valid one-entry outstanding relation across 16-bit wrap.
+    strh    wzr, [x19, #K18_NETRT_ST_RX_QUEUE + K18_VMIO_Q_NEXT_AVAIL]
+    ldr     x9, [x19, #K18_NETRT_ST_DMA_RECORDS + 8]
+    ldr     x9, [x9, #K18_DMA_REC_BASE]
+    strh    wzr, [x9, #2]
     ldr     x10, [x19, #K18_NETRT_ST_DMA_RECORDS + 40]
     ldr     x10, [x10, #K18_DMA_REC_BASE]
     ldr     x11, [x19, #K18_NETRT_ST_DMA_RECORDS + 16]
@@ -1178,7 +1183,9 @@ test_dhcp_used_ring_wrap:
     mov     x27, #0x2727
     mov     x28, #0x2828
     bl      k18_net_runtime_step
-    cmp     x0, #K18_NETRT_ERR_PACKET // Both completions retire before RX parsing.
+    cmp     x0, #K18_NETRT_OK       // Unrelated Ethernet is dropped and RX rearmed.
+    b.ne    .Lwrap_fail
+    cmp     x1, #K18_NETRT_RUNNING
     b.ne    .Lwrap_fail
     ldrh    w9, [x19, #K18_NETRT_ST_TX_QUEUE + K18_VMIO_Q_LAST_USED]
     cbnz    w9, .Lwrap_fail
@@ -1187,7 +1194,8 @@ test_dhcp_used_ring_wrap:
     ldrh    w9, [x19, #K18_NETRT_ST_TX_QUEUE + K18_VMIO_Q_OUTSTANDING]
     cbnz    w9, .Lwrap_fail
     ldrh    w9, [x19, #K18_NETRT_ST_RX_QUEUE + K18_VMIO_Q_OUTSTANDING]
-    cbnz    w9, .Lwrap_fail
+    cmp     w9, #1                  // The completed RX descriptor was reposted.
+    b.ne    .Lwrap_fail
     mov     x9, #0x2626
     cmp     x26, x9
     b.ne    .Lwrap_fail
@@ -1196,6 +1204,34 @@ test_dhcp_used_ring_wrap:
     b.ne    .Lwrap_fail
     mov     x9, #0x2828
     cmp     x28, x9
+    b.ne    .Lwrap_fail
+    // The net header's num_buffers is a full LE16 field. An upper-byte bit
+    // must reject this frame but still return the safely owned page to RX.
+    ldr     x10, [x19, #K18_NETRT_ST_DMA_RECORDS + 48]
+    ldr     x10, [x10, #K18_DMA_REC_BASE]
+    mov     w9, #0x101
+    strh    w9, [x10, #10]
+    ldr     x11, [x19, #K18_NETRT_ST_DMA_RECORDS + 16]
+    ldr     x11, [x11, #K18_DMA_REC_BASE]
+    stp     wzr, wzr, [x11, #4]     // Used slot zero: descriptor ID 0.
+    mov     w9, #66
+    str     w9, [x11, #8]
+    mov     w9, #1
+    strh    w9, [x11, #2]
+    dmb     oshst
+    mov     x0, x19
+    mov     x1, #3
+    mov     x2, #2
+    bl      k18_net_runtime_step
+    cbnz    x0, .Lwrap_fail
+    cmp     x1, #K18_NETRT_RUNNING
+    b.ne    .Lwrap_fail
+    ldrh    w9, [x19, #K18_NETRT_ST_RX_QUEUE + K18_VMIO_Q_OUTSTANDING]
+    cmp     w9, #1
+    b.ne    .Lwrap_fail
+    ldr     x10, [x19, #K18_NETRT_ST_DMA_RECORDS + 48]
+    ldr     w9, [x10, #K18_DMA_REC_OWNER]
+    cmp     w9, #K18_DMA_OWNER_DEVICE_WRITE
     b.ne    .Lwrap_fail
     mov     x0, xzr
     b       .Lwrap_return

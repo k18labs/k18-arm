@@ -9,6 +9,8 @@
 .equ K18_SMP_WORKER_SCHED_ENABLED,     0 // u32, CPU0 release-publishes once
 .equ K18_SMP_WORKER_SCHED_LAST,        4 // u32, sole owner release-publishes worker result
 .equ K18_SMP_WORKER_SCHED_DISPATCH,    8 // pointer, immutable after enable
+.equ K18_SMP_WORKER_SCHED_PAUSE_REQUEST,16 // u64 exact queue-generation token
+.equ K18_SMP_WORKER_SCHED_PAUSE_ACK,   24 // u64 release-published by assigned PE
 .equ K18_SMP_WORKER_SCHED_RUNTIME,    64 // embedded k18_smp_worker state
 .equ K18_SMP_WORKER_SCHED_BYTES,      (((K18_SMP_WORKER_SCHED_RUNTIME + K18_SMP_WORKER_STATE_BYTES + K18_SMP_WORKER_SCHED_ALIGN - 1) / K18_SMP_WORKER_SCHED_ALIGN) * K18_SMP_WORKER_SCHED_ALIGN)
 .equ K18_SMP_WORKER_SCHED_DISABLED,   4 // scheduler-only step result
@@ -21,6 +23,12 @@
 .equ K18_SMP_WORKER_ASSIGN_BUSY,      5
 .equ K18_SMP_WORKER_ASSIGN_TAG_MASK,  0xfffffffc
 .equ K18_SMP_WORKER_ASSIGN_TAG_VALUE, 0x4b180000
+.equ K18_SMP_WORKER_PAUSE_OK,         0
+.equ K18_SMP_WORKER_PAUSE_ARGUMENT,   1
+.equ K18_SMP_WORKER_PAUSE_CPU,        2
+.equ K18_SMP_WORKER_PAUSE_STATE,      3
+.equ K18_SMP_WORKER_PAUSE_BUSY,       4
+.equ K18_SMP_WORKER_PAUSE_STALE,      5
 
 // One initially zeroed, aligned object per logical dispatcher worker. CPU0
 // initializes it once. The object, dispatcher and client contexts must all
@@ -55,6 +63,17 @@
 // and initialized scheduler binding before opening the scheduler gate. The
 // secondary supplies only statically linked k18_clock_read as its tick source;
 // unassigned online CPUs remain parked.
+// pause_request(x0=CPU slot,x1=exact qgen) -> PAUSE status. CPU0-only,
+//   release-publishes a nonzero queue-generation token and wakes that worker.
+//   The secondary acknowledges only after an IDLE turn with zero flags,
+//   output length, and terminal disposition; it then remains parked until
+//   pause_cancel for the same token. The coordinator must call between worker
+//   service turns, after closing ingress. Pause is a request, not proof.
+// pause_poll(x0=CPU slot,x1=exact qgen) -> PAUSE status. OK requires the
+//   matching acquire-read ACK and a fresh clean-runtime check. BUSY means no
+//   ACK yet; stale or mismatched tokens never prove quiescence.
+// pause_cancel(x0=CPU slot,x1=exact qgen) -> PAUSE status. CPU0-only release
+//   for an aborted pause; it clears only the matching token and wakes worker.
 .if (K18_SMP_WORKER_SCHED_BYTES & (K18_SMP_WORKER_SCHED_ALIGN - 1)) != 0
 .error "scheduler records must preserve alignment in an array"
 .endif

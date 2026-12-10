@@ -98,6 +98,13 @@
 //   Call only after TX submit copied the bytes or the frame was terminally
 //   dropped. On TX_BUSY, retain the CPU-owned slab and retry the same frame.
 //   A successful release or validated malformed TX recovery wakes the worker.
+// Product-candidate recovery API (dispatcher-owned proof only):
+// validate_quiescent(x0=expected nonzero qgen) -> status. CPU0-only; requires
+// product and dispatcher ingress closed. OK proves all four queue streams are
+// empty with matching endpoint ledgers, all 32 slabs are FREE with cleared
+// lease metadata, and both egress pending records are empty/nonpoisoned. It
+// does not prove worker runtime or client-table quiescence. BUSY means an
+// owner/queue/pending disposition remains; STATE means damaged metadata.
 // validate_tx_lease(x0=&state,x1=worker,x2=qgen,x3=slot,x4=clientgen,
 //                   x5=client_slot,x6=length,x7=slab) -> status.
 //   Read-only validation for CPU0 before runtime submission; checks exact

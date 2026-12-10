@@ -44,10 +44,11 @@
 
 **Files:** `src/arm64/smp_worker_sched.S`, `src/arm64/smp_worker_sched_abi.inc`, `src/arm64/net_smp_product.S`, `src/arm64/net_smp_route.S`, `src/arm64/net_smp_bridge.S`, dispatcher/client APIs, SMP model tests.
 
-- [ ] Add tests proving pause request closes new assignment and workers acknowledge only after active step, row lease, queue lease, and TX disposition are returned.
-- [ ] Add a bounded CPU0 admission-close API that prevents new route, bridge, and dispatcher ingress publication. Keep already staged SYN-ACK state explicitly generation-bound until a later quiesce phase disposes it.
-- [ ] Add a public CPU0 bridge-pin retry operation; prove admission close cannot report the retained-pin portion complete until the exact saved generation pin is released.
-- [ ] Add a bounded two-phase pause request/poll API. Workers finish their cooperative turn and acknowledge only with IDLE phase; CPU0 retries a retained bridge client pin, settles or cancels the exact staged SYN-ACK reservation, drops/releases old egress leases, and checks both ingress queues, egress queues, slabs, and every client lease count before global pause success.
+- [x] Add a failing-valid-SYN regression proving the listener gate closes both dual-stack and bootstrap-only TCP admission; direct route, both bridge APIs, and both dispatcher ingress submit APIs reject while closed.
+- [x] Add a public CPU0 bridge-pin retry operation that releases only the saved slot/client-generation/qgen identity; retain the pin on bounded failure.
+- [x] Add a generation-bound scheduler pause request/poll/cancel protocol. It requires both ingress gates closed, exact queue generation, and clean worker runtime; the secondary ACKs only after a completed idle turn and remains parked.
+- [x] Add dispatcher-owned read-only quiescence validation for all four queue streams, endpoint sequences/indexes, all 32 slabs, and both egress pending records.
+- [ ] Integrate those proofs into a bounded recovery coordinator that settles staged SYN-ACK and bridge pin, drops/releases old queue dispositions, and verifies every client lease before global pause success.
 - [ ] Add recovery-only batch client abort after global quiescence. Validate exact fixed service/HTTPS/IPv6 pointer bindings and statuses under the client lock, require zero leases and old queue generation, prevent timer reaping, scrub all mutable row state, and preserve global/client generation counters and immutable site/timing configuration.
 - [ ] Add a dispatcher rekey API that requires all queue directions empty, all slabs FREE, and product proof of zero client leases; advance a nonzero monotonic queue epoch without wrap and publish it to all endpoints.
 - [ ] Add resume API that requires the exact paused token and dispatcher generation, then rebinds worker runtime state before reopening assignments; reject stale acknowledgements and generations.

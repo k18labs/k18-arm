@@ -2,7 +2,9 @@
 // Test-only sticky event register for the secondary's WFE/SEV protocol.
 #define K18_SMP_SCHED_MODEL_EVENTS 1
 #define K18_SMP_SCHED_WAIT(site) model_event_wait site
+#ifndef K18_SMP_SCHED_NOTIFY
 #define K18_SMP_SCHED_NOTIFY model_event_notify
+#endif
 #define K18_SMP_DISPATCH_WORKER_NOTIFY model_event_notify
 #define K18_SMP_DISPATCH_TX_NOTIFY model_tx_notify
 

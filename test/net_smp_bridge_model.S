@@ -2,6 +2,7 @@
 // Modified by K18 ARM contributors in 2026.
 #include "net_smp_bridge_abi.inc"
 #include "net_smp_product_abi.inc"
+#include "net_smp_egress_abi.inc"
 
 .equ MODEL_FRAME_BYTES, 64
 .equ MODEL_QGEN,        0x123
@@ -662,6 +663,9 @@ k18_smp_state: .zero K18_SMP_STATE_BYTES
 .balign 8
 .global k18_net_smp_product_state
 k18_net_smp_product_state: .zero K18_NET_SMP_PRODUCT_STATE_BYTES
+.balign 64
+.global k18_net_smp_egress_pending
+k18_net_smp_egress_pending: .zero (K18_DISPATCH_MAX_WORKERS*K18_NET_SMP_EGRESS_PENDING_BYTES)
 model_borrow_count: .zero 4
 model_rearm_count: .zero 4
 model_stale_client: .zero 4

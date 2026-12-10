@@ -3,6 +3,8 @@
 #include "smp_dispatch_abi.inc"
 #if defined(K18_SMP_PRODUCT_CANDIDATE) || defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE)
 #include "net_smp_product_abi.inc"
+#include "net_smp_egress_abi.inc"
+#include "smp_abi.inc"
 #endif
 #ifdef K18_DISPATCH_CLIENT_LEASES
 #include "net_client_abi.inc"
@@ -138,6 +140,194 @@ k18_smp_dispatch_init:
 .Ldispatch_invalid:
     mov     x0, #K18_DISPATCH_INVALID
     ret
+
+#if defined(K18_SMP_PRODUCT_CANDIDATE) || defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE)
+// Dispatcher-owned read-only recovery proof. This proves queue/slab/egress
+// ownership only; the recovery coordinator must separately prove workers and
+// client leases quiescent before treating the whole product as paused.
+.global k18_smp_dispatch_validate_quiescent
+.type k18_smp_dispatch_validate_quiescent, %function
+k18_smp_dispatch_validate_quiescent:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0                 // expected generation
+    cbz     x19, .Lquiescent_invalid
+    k18_require_cpu0 .Lquiescent_invalid
+    adrp    x20, k18_smp_dispatch_state
+    add     x20, x20, :lo12:k18_smp_dispatch_state
+    mov     x0, x20
+    mov     x1, x19
+    mov     x2, xzr
+    bl      .Ldispatch_validate
+    cbnz    x0, .Lquiescent_return
+
+    // Both gates must be closed before this read-only snapshot is meaningful.
+    adrp    x21, k18_net_smp_product_state
+    add     x21, x21, :lo12:k18_net_smp_product_state
+    ldr     x9, [x21, #K18_NET_SMP_PRODUCT_MAGIC_OFF]
+    ldr     x10, =K18_NET_SMP_PRODUCT_MAGIC
+    cmp     x9, x10
+    b.ne    .Lquiescent_state
+    ldr     w9, [x21, #K18_NET_SMP_PRODUCT_VERSION_OFF]
+    cmp     w9, #K18_NET_SMP_PRODUCT_VERSION
+    b.ne    .Lquiescent_state
+    ldr     x9, [x21, #K18_NET_SMP_PRODUCT_QGEN_OFF]
+    cmp     x9, x19
+    b.ne    .Lquiescent_stale
+    add     x9, x21, #K18_NET_SMP_PRODUCT_CLOSED_OFF
+    ldar    w9, [x9]
+    cmp     w9, #1
+    b.ne    .Lquiescent_busy
+    add     x9, x20, #K18_DISPATCH_INGRESS_CLOSED_OFF
+    ldar    w9, [x9]
+    cmp     w9, #1
+    b.ne    .Lquiescent_busy
+
+    // Every queue, including the unused worker's streams, has one exact empty
+    // index and matching successful producer/consumer sequence.
+    adrp    x21, k18_smp_dispatch_ingress_queues
+    add     x21, x21, :lo12:k18_smp_dispatch_ingress_queues
+    mov     x22, #K18_DISPATCH_MAX_WORKERS
+.Lquiescent_check_ingress:
+    ldar    x9, [x21]
+    ldr     x10, =K18_SMPQ_MAGIC
+    cmp     x9, x10
+    b.ne    .Lquiescent_state
+    ldr     w9, [x21, #K18_SMPQ_VERSION_OFF]
+    cmp     w9, #K18_SMPQ_VERSION
+    b.ne    .Lquiescent_state
+    ldr     w9, [x21, #K18_SMPQ_CAPACITY_OFF]
+    cmp     w9, #K18_SMPQ_CAPACITY
+    b.ne    .Lquiescent_state
+    ldr     x9, [x21, #K18_SMPQ_GENERATION_OFF]
+    cmp     x9, x19
+    b.ne    .Lquiescent_stale
+    ldr     w9, [x21, #K18_SMPQ_PRODUCER_OFF]
+    ldr     w10, [x21, #K18_SMPQ_CONSUMER_OFF]
+    cmp     w9, w10
+    b.ne    .Lquiescent_busy
+    mov     w11, w9
+    mov     w12, w10
+    ldr     x9, [x21, #K18_DISPATCH_PRODUCER_SEQUENCE]
+    ldr     x10, [x21, #K18_DISPATCH_CONSUMER_SEQUENCE]
+    cmp     x9, x10
+    b.ne    .Lquiescent_busy
+    cmp     w9, w11
+    b.ne    .Lquiescent_state
+    cmp     w10, w12
+    b.ne    .Lquiescent_state
+    add     x21, x21, #K18_SMPQ_BYTES
+    subs    x22, x22, #1
+    b.ne    .Lquiescent_check_ingress
+
+    adrp    x21, k18_smp_dispatch_egress_queues
+    add     x21, x21, :lo12:k18_smp_dispatch_egress_queues
+    mov     x22, #K18_DISPATCH_MAX_WORKERS
+.Lquiescent_check_egress:
+    ldar    x9, [x21]
+    ldr     x10, =K18_SMPQ_MAGIC
+    cmp     x9, x10
+    b.ne    .Lquiescent_state
+    ldr     w9, [x21, #K18_SMPQ_VERSION_OFF]
+    cmp     w9, #K18_SMPQ_VERSION
+    b.ne    .Lquiescent_state
+    ldr     w9, [x21, #K18_SMPQ_CAPACITY_OFF]
+    cmp     w9, #K18_SMPQ_CAPACITY
+    b.ne    .Lquiescent_state
+    ldr     x9, [x21, #K18_SMPQ_GENERATION_OFF]
+    cmp     x9, x19
+    b.ne    .Lquiescent_stale
+    ldr     w9, [x21, #K18_SMPQ_PRODUCER_OFF]
+    ldr     w10, [x21, #K18_SMPQ_CONSUMER_OFF]
+    cmp     w9, w10
+    b.ne    .Lquiescent_busy
+    mov     w11, w9
+    mov     w12, w10
+    ldr     x9, [x21, #K18_DISPATCH_PRODUCER_SEQUENCE]
+    ldr     x10, [x21, #K18_DISPATCH_CONSUMER_SEQUENCE]
+    cmp     x9, x10
+    b.ne    .Lquiescent_busy
+    cmp     w9, w11
+    b.ne    .Lquiescent_state
+    cmp     w10, w12
+    b.ne    .Lquiescent_state
+    add     x21, x21, #K18_SMPQ_BYTES
+    subs    x22, x22, #1
+    b.ne    .Lquiescent_check_egress
+
+    // Owner FREE alone is insufficient: all lease identity must be cleared.
+    adrp    x23, k18_smp_dispatch_ingress_meta
+    add     x23, x23, :lo12:k18_smp_dispatch_ingress_meta
+    mov     x24, #K18_DISPATCH_MAX_WORKERS
+    bl      .Lquiescent_check_slabs
+    adrp    x23, k18_smp_dispatch_egress_meta
+    add     x23, x23, :lo12:k18_smp_dispatch_egress_meta
+    mov     x24, #K18_DISPATCH_MAX_WORKERS
+    bl      .Lquiescent_check_slabs
+
+    // Runtime egress may retain a CPU-owned slab after its queue is empty.
+    adrp    x23, k18_net_smp_egress_pending
+    add     x23, x23, :lo12:k18_net_smp_egress_pending
+    mov     x24, #K18_DISPATCH_MAX_WORKERS
+.Lquiescent_check_pending:
+    add     x9, x23, #K18_NET_SMP_EGRESS_PENDING_VALID
+    ldar    w9, [x9]
+    cbnz    w9, .Lquiescent_busy
+    ldr     w9, [x23, #K18_NET_SMP_EGRESS_PENDING_POISON]
+    cbnz    w9, .Lquiescent_busy
+    add     x23, x23, #K18_NET_SMP_EGRESS_PENDING_BYTES
+    subs    x24, x24, #1
+    b.ne    .Lquiescent_check_pending
+    mov     x0, #K18_DISPATCH_OK
+    b       .Lquiescent_return
+
+.Lquiescent_check_slabs:
+.Lquiescent_check_slab_worker:
+    mov     x25, #K18_DISPATCH_WORKER_SLOTS
+.Lquiescent_slab_loop:
+    ldar    w9, [x23]
+    cmp     w9, #K18_DISPATCH_OWNER_FREE
+    b.ne    .Lquiescent_busy
+    ldr     w9, [x23, #K18_DISPATCH_META_LENGTH]
+    cbnz    w9, .Lquiescent_state
+    ldr     x9, [x23, #K18_DISPATCH_META_CLIENT_GEN]
+    cbnz    x9, .Lquiescent_state
+    ldr     x9, [x23, #K18_DISPATCH_META_CLIENT_SLOT]
+    cbnz    x9, .Lquiescent_state
+    ldr     w9, [x23, #K18_DISPATCH_META_FLAGS]
+    cbnz    w9, .Lquiescent_state
+    add     x23, x23, #K18_DISPATCH_META_BYTES
+    subs    x25, x25, #1
+    b.ne    .Lquiescent_slab_loop
+    subs    x24, x24, #1
+    b.ne    .Lquiescent_check_slab_worker
+    ret
+.Lquiescent_busy:
+    mov     x0, #K18_DISPATCH_BUSY
+    b       .Lquiescent_return
+.Lquiescent_stale:
+    mov     x0, #K18_DISPATCH_STALE
+    b       .Lquiescent_return
+.Lquiescent_state:
+    mov     x0, #K18_DISPATCH_STATE
+    b       .Lquiescent_return
+.Lquiescent_invalid:
+    mov     x0, #K18_DISPATCH_INVALID
+.Lquiescent_return:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+.size k18_smp_dispatch_validate_quiescent, .-k18_smp_dispatch_validate_quiescent
+#endif
 
 // Input x0=worker,x1=slot,x2=direction (0 ingress, 1 egress).
 // Return x0=metadata pointer,x1=frame slab pointer.

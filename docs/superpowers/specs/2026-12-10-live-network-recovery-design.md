@@ -15,6 +15,8 @@ Recover the product network after a proof-validated virtio device reset or bound
 - Quiesce all worker and dispatcher ownership before resetting or clearing client/TLS state.
 - Close CPU0 product routing/assignment admission before requesting worker pause. Settle the staged SYN-ACK path and retry any bridge-held client pin from CPU0 before declaring global quiescence.
 - Require zero client-row leases and no bridge rollback pin in addition to worker acknowledgements, empty ingress/egress queues, and free dispatcher slabs.
+- After those proofs, batch-abort the old client epoch only after validating the exact manager-bound service/HTTPS/IPv6 pointers, legal row statuses, old queue generations, and zero leases; preserve table-global and product configuration generations while wiping all per-client mutable bytes.
+- Suppress timer-driven client reaping during admission closure through completion of the batch-abort/rebind phase.
 - Keep every prior DMA record pinned forever for the rest of the boot. Allocate fresh ring and packet pages for each recovery epoch, with a fixed maximum number of epochs and a fixed total memory budget.
 - Reinitialize all queue ledgers and ring memory from zero, bind the same authorized candidate, and post fresh RX storage before transmitting.
 - Generate a fresh nonzero DHCP XID per epoch. Ignore malformed, stale-XID, and unrelated replies without stopping acquisition; accept only a valid matching ACK.
@@ -39,8 +41,9 @@ Recover the product network after a proof-validated virtio device reset or bound
 - CPU0 remains the only owner of virtio MMIO and DMA rings/buffers.
 - Worker pause acknowledgement is release-published only after no row lease, mutable context access, or pending TX disposition remains for that worker.
 - Queue generation is monotonic and never wraps; every old message/completion fails generation validation.
-- Client state is not wiped until its leases are zero and dispatcher ownership is proven quiescent.
+- Client state is not wiped until its leases are zero and dispatcher ownership is proven quiescent; normal reaping remains bound to TCP CLOSED.
 - A global pause cannot report success while CPU0 has a staged SYN-ACK, a pending bridge rollback pin, a row lease, or an egress disposition to release.
+- Recovery-only batch abort must validate exact service, HTTPS, private-IPv6, and shared-control pointer bindings; corrupted or mid-reap rows remain quarantined and block recovery.
 - A confirmed device reset ends device access to old buffers only when the backend's documented status says zero; software still retains old allocations to avoid relying on reuse assumptions.
 - Every loop, wait, retry, allocation, and recovery epoch has a fixed upper bound.
 - Apache-2.0 remains the project license; new sources and tests carry SPDX identifiers.

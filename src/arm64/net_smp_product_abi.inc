@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 // Candidate product-side ownership bootstrap for the SMP HTTPS path.
 .ifndef K18_NET_SMP_PRODUCT_ABI_INC
 .equ K18_NET_SMP_PRODUCT_ABI_INC, 1
@@ -9,13 +10,23 @@
 .equ K18_NET_SMP_PRODUCT_CONFIG_BYTES, 48
 .equ K18_NET_SMP_PRODUCT_ROUTE_FRAME_BYTES, 1536
 .equ K18_NET_SMP_PRODUCT_MAGIC,       0x3150534d38314b
-.equ K18_NET_SMP_PRODUCT_VERSION,     1
+.equ K18_NET_SMP_PRODUCT_VERSION,     2
 .equ K18_NET_SMP_PRODUCT_MAGIC_OFF,   0
 .equ K18_NET_SMP_PRODUCT_VERSION_OFF, 8
 .equ K18_NET_SMP_PRODUCT_WORKERS_OFF, 12
 .equ K18_NET_SMP_PRODUCT_QGEN_OFF,    16
 .equ K18_NET_SMP_PRODUCT_SLOT0_OFF,   24
 .equ K18_NET_SMP_PRODUCT_SLOT1_OFF,   28
+
+.equ K18_NET_SMP_PRODUCT_CLOSED_OFF,  32 // u32; zero while accepting TCP
+// CPU0 publishes this record at k18_net_smp_product_pending_synack_len.
+// A nonzero length identifies a staged frame and its exact published route.
+.equ K18_NET_SMP_SYNACK_LEN,          0
+.equ K18_NET_SMP_SYNACK_SLOT,         8
+.equ K18_NET_SMP_SYNACK_CLIENT_GEN,   16
+.equ K18_NET_SMP_SYNACK_WORKER,       24
+.equ K18_NET_SMP_SYNACK_QGEN,         32
+.equ K18_NET_SMP_SYNACK_BYTES,        40
 
 .equ K18_NET_SMP_PRODUCT_OK,          0
 .equ K18_NET_SMP_PRODUCT_NO_WORKERS,  1
@@ -35,6 +46,13 @@
 // ONLINE/TLS-capable secondary CPUs. It does not access runtime RX/TX or alter
 // the singleton service loop; candidate callers must keep route/egress dark
 // until their ownership integration is separately selected and tested.
+// close_admission(x0=exact product and dispatcher queue generation) -> status.
+// The CPU0 coordinator calls this between service turns, after its route,
+// bridge, TX flush and dispatcher callbacks have returned. Exception handlers
+// must defer the request to that coordinator. Publish product CLOSED first,
+// then dispatcher CLOSED. Every product ingress publisher checks the former.
+// Authenticated CPU0 closes both ingress gates idempotently. OK describes
+// admission only. Existing workers, pins, slabs and staged TX remain owned.
 // Candidate-only service seam:
 // route_borrowed(x0=already-validated borrowed frame,x1=len,x2=now,
 //                x3=preferred worker 0 or 1,x4=parsed TCP flags,
@@ -43,6 +61,8 @@
 //      worker is available and the caller should retain the singleton path,
 //      FATAL on an internal ownership/configuration failure.
 // flush_synack(x0=now) -> OK/BUSY/FATAL. Call before borrowing another frame;
-// a BUSY return must preserve the pending SYN-ACK and pause RX for this turn.
+// BUSY preserves the pending SYN-ACK and pauses RX. A closed gate preserves
+// a staged reply for later disposition. The ordinary flush checks its saved
+// client slot/generation, worker and queue generation before TX.
 // drain_tx(x0=now) -> OK/BUSY/FATAL. CPU0 drains at most one frame per worker.
 .endif

@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "net_smp_route_abi.inc"
+#include "net_smp_product_abi.inc"
+.section .bss,"aw",%nobits
+.balign 8
+.global k18_net_smp_product_state
+k18_net_smp_product_state: .zero K18_NET_SMP_PRODUCT_STATE_BYTES
 
 .section .text.boot,"ax"
 .balign 4
@@ -41,6 +47,17 @@ _start:
     b.ne    fail_cpu_guard
     ldr     x9, =K18_SMP_BINDING_TAG
     msr     TPIDR_EL1, x9
+    ldr     x19, =k18_net_smp_product_state
+    mov     w9, #1
+    str     w9, [x19, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    ldr     x0, =route_good_syn
+    bl      .Lcall_route
+    cmp     x0, #K18_NET_SMP_ROUTE_DROP
+    b.ne    fail_valid_syn
+    bl      .Lassert_empty
+    cbnz    x0, fail_valid_syn
+    ldr     x19, =k18_net_smp_product_state
+    str     wzr, [x19, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
     // Both IP and TCP checksums must be validated before any row is reserved.
     ldr     x0, =route_bad_ip_checksum
     bl      .Lcall_route

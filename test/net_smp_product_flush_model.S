@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 // Isolated behavioral model for the product's CPU0 TX hooks.
 #include "net_smp_product_abi.inc"
 #include "net_service_abi.inc"
@@ -11,11 +12,80 @@ _start:
     ldr     x9, =stack_top
     mov     sp, x9
 
+    ldr     x20, =k18_net_smp_product_state
+    ldr     x9, =K18_NET_SMP_PRODUCT_MAGIC
+    str     x9, [x20, #K18_NET_SMP_PRODUCT_MAGIC_OFF]
+    mov     w9, #2
+    str     w9, [x20, #K18_NET_SMP_PRODUCT_WORKERS_OFF]
+    mov     x9, #0x77
+    str     x9, [x20, #K18_NET_SMP_PRODUCT_QGEN_OFF]
+    ldr     x9, =K18_SMP_BINDING_TAG
+    msr     TPIDR_EL1, x9
+    ldr     x9, =k18_smp_state
+    ldr     x10, =K18_SMP_MAGIC
+    str     x10, [x9, #K18_SMP_MAGIC_OFFSET]
+    mov     w10, #K18_SMP_VERSION
+    str     w10, [x9, #K18_SMP_VERSION_OFFSET]
+    bl      stage_synack
+    ldr     x19, =k18_net_smp_product_pending_synack_len
+    ldp     x9, x10, [x19, #K18_NET_SMP_SYNACK_SLOT]
+    cmp     x9, #1
+    ccmp    x10, #7, #0, eq
+    b.ne    fail_token
+    ldp     x9, x10, [x19, #K18_NET_SMP_SYNACK_WORKER]
+    cmp     x9, #1
+    mov     x11, #0x77
+    ccmp    x10, x11, #0, eq
+    b.ne    fail_token
+
+    // Stale generations and mismatched slots cannot authorize TX.
+    mov     x9, #8
+    str     x9, [x19, #K18_NET_SMP_SYNACK_CLIENT_GEN]
+    bl      k18_net_smp_product_flush_synack
+    cmp     x0, #K18_NET_SMP_PRODUCT_FATAL
+    b.ne    fail_token
+    mov     x9, #7
+    str     x9, [x19, #K18_NET_SMP_SYNACK_CLIENT_GEN]
+    str     xzr, [x19, #K18_NET_SMP_SYNACK_SLOT]
+    bl      k18_net_smp_product_flush_synack
+    cmp     x0, #K18_NET_SMP_PRODUCT_FATAL
+    b.ne    fail_token
+    mov     x9, #1
+    str     x9, [x19, #K18_NET_SMP_SYNACK_SLOT]
+    // Same exact row and epoch, different sticky worker. Keep the frame.
+    str     xzr, [x19, #K18_NET_SMP_SYNACK_WORKER]
+    mov     x0, #90
+    bl      k18_net_smp_product_flush_synack
+    cmp     x0, #K18_NET_SMP_PRODUCT_FATAL
+    b.ne    fail_token
+    mov     x9, #1
+    str     x9, [x19, #K18_NET_SMP_SYNACK_WORKER]
+    str     xzr, [x19, #K18_NET_SMP_SYNACK_QGEN]
+    mov     x0, #91
+    bl      k18_net_smp_product_flush_synack
+    cmp     x0, #K18_NET_SMP_PRODUCT_FATAL
+    b.ne    fail_token
+    mov     x9, #0x77
+    str     x9, [x19, #K18_NET_SMP_SYNACK_QGEN]
+    mov     w9, #1
+    str     w9, [x20, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    str     wzr, [x20, #K18_NET_SMP_PRODUCT_WORKERS_OFF]
+    mov     x0, #92
+    bl      k18_net_smp_product_flush_synack
+    cmp     x0, #K18_NET_SMP_PRODUCT_BUSY
+    b.ne    fail_token
+    bl      stage_synack             // closed even on singleton fallback
+    ldr     x9, [x19, #K18_NET_SMP_SYNACK_LEN]
+    cmp     x9, #54
+    b.ne    fail_token
+    ldr     w9, runtime_calls
+    cbnz    w9, fail_token
+    str     wzr, [x20, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    mov     w9, #2
+    str     w9, [x20, #K18_NET_SMP_PRODUCT_WORKERS_OFF]
+
     // Successful runtime submission must return to this call site exactly
     // once and clear the pending SYN-ACK.
-    ldr     x9, =k18_net_smp_product_pending_synack_len
-    mov     x10, #54
-    str     x10, [x9]
     ldr     x9, =runtime_status
     str     wzr, [x9]
     mov     x0, #100
@@ -29,10 +99,8 @@ _start:
     cmp     w10, #1
     b.ne    fail_success_calls
 
+    bl      stage_synack
     // BUSY retains the same SYN-ACK for a later bounded retry.
-    ldr     x9, =k18_net_smp_product_pending_synack_len
-    mov     x10, #64
-    str     x10, [x9]
     ldr     x9, =runtime_status
     mov     w10, #K18_NETRT_ERR_BUSY
     str     w10, [x9]
@@ -42,7 +110,7 @@ _start:
     b.ne    fail_busy_status
     ldr     x9, =k18_net_smp_product_pending_synack_len
     ldr     x10, [x9]
-    cmp     x10, #64
+    cmp     x10, #54
     b.ne    fail_busy_pending
     ldr     x9, =runtime_calls
     ldr     w10, [x9]
@@ -59,7 +127,7 @@ _start:
     b.ne    fail_fatal_status
     ldr     x9, =k18_net_smp_product_pending_synack_len
     ldr     x10, [x9]
-    cmp     x10, #64
+    cmp     x10, #54
     b.ne    fail_fatal_pending
     ldr     x9, =runtime_calls
     ldr     w10, [x9]
@@ -82,7 +150,7 @@ _start:
     b.ne    fail_ipv6_authority
     ldr     x9, =k18_net_smp_product_pending_synack_len
     ldr     x10, [x9]
-    cmp     x10, #64
+    cmp     x10, #54
     b.ne    fail_ipv6_authority
     mov     x0, #400
     bl      k18_net_smp_product_drain_tx
@@ -136,6 +204,7 @@ _start:
     ldr     x1, =exit_failure
     b       semihost_exit
 .endm
+FAIL fail_token, msg_token
 FAIL fail_success_status, msg_success_status
 FAIL fail_success_pending, msg_success_pending
 FAIL fail_success_calls, msg_success_calls
@@ -147,6 +216,47 @@ FAIL fail_fatal_pending, msg_fatal_pending
 FAIL fail_fatal_calls, msg_fatal_calls
 FAIL fail_ipv6_authority, msg_ipv6_authority
 FAIL fail_ipv6_resume, msg_ipv6_resume
+
+stage_synack:
+    str     x30, [sp, #-16]!
+    // Route fixture returns a new published client. Its worker ID differs
+    // from the caller's preferred worker and its qgen from the row generation.
+    mov     x3, xzr
+    mov     x4, #K18_TCP_FLAG_SYN
+    mov     x5, xzr
+    bl      k18_net_smp_product_route_borrowed
+    cbnz    x0, fail_token
+    ldr     x30, [sp], #16
+    ret
+.global k18_net_smp_route_ipv4
+k18_net_smp_route_ipv4:
+    mov     x0, xzr
+    mov     x1, #54
+    mov     x2, #1
+    mov     x3, #7
+    mov     x4, #1
+    mov     x5, #0x77
+    ret
+.global k18_net_smp_cpu0_dispatch_borrowed
+k18_net_smp_cpu0_dispatch_borrowed:
+    b       fail_token
+.global k18_random_bytes
+k18_random_bytes:
+    mov     w9, #5
+    str     w9, [x0]
+    mov     x0, xzr
+    ret
+.global k18_net_client_context
+k18_net_client_context:
+    cmp     x0, #1
+    ccmp    x1, #7, #0, eq
+    b.ne    1f
+    mov     x5, #1
+    mov     x6, #0x77
+    mov     x0, #K18_NET_CLIENT_OK
+    ret
+1:  mov     x0, #K18_NET_CLIENT_STALE
+    ret
 
 semihost_write0:
     mov     x1, x0
@@ -178,6 +288,7 @@ k18_net_smp_cpu0_drain_tx:
 
 .section .rodata,"a"
 pass_message: .asciz "NET_SMP_PRODUCT_FLUSH_MODEL_PASS"
+msg_token: .asciz "staged SYN-ACK token or admission changed"
 msg_success_status: .asciz "successful flush did not return OK"
 msg_success_pending: .asciz "successful flush retained pending SYN-ACK"
 msg_success_calls: .asciz "successful flush called runtime more than once"
@@ -195,7 +306,15 @@ exit_failure: .word 0x20023
 .section .data,"aw"
 .balign 8
 .global k18_net_smp_product_pending_synack_len
-k18_net_smp_product_pending_synack_len: .quad 0
+k18_net_smp_product_pending_synack_len: .zero K18_NET_SMP_SYNACK_BYTES
+.global k18_net_smp_product_config
+k18_net_smp_product_config: .zero K18_NET_SMP_PRODUCT_CONFIG_BYTES
+.global k18_net_smp_product_iss_scratch
+k18_net_smp_product_iss_scratch: .zero 16
+.global k18_net_service_state
+k18_net_service_state: .zero K18_NET_SERVICE_STATE_BYTES
+.global k18_smp_state
+k18_smp_state: .zero K18_SMP_STATE_BYTES
 .global k18_net_runtime_state
 k18_net_runtime_state: .zero 928
 .global k18_net_smp_product_route_frame

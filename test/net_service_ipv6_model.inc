@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 .macro service_call time
     mov     x0, #\time
     ldr     x9, =test_ipv6_clock
@@ -135,6 +136,24 @@ test_ipv6_service:
     b.ne    .Ltest_ipv6_fail
     tx_complete
     service_input na, 2107
+#if defined(K18_SMP_PRODUCT_CANDIDATE) || defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE)
+    // With a confirmed neighbor both SYNs would open the singleton.
+    ldr     x19, =k18_net_smp_product_state
+    mov     w10, #1
+    str     w10, [x19, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    service_input syn_ipv4, 2107
+    tx_count 3
+    service_input syn, 2107
+    tx_count 3
+    ldr     x0, =test_connection_info
+    bl      k18_net_service_connection_info
+    cbnz    x0, .Ltest_ipv6_fail
+    ldr     x9, =test_connection_info
+    ldr     w10, [x9, #K18_NET_SERVICE_INFO_LIFECYCLE]
+    cmp     w10, #K18_NET_SERVICE_LIFE_IDLE
+    b.ne    .Ltest_ipv6_fail
+    str     wzr, [x19, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+#endif
     service_input syn, 2108
     tx_count 4
     ldr     x9, =test_tx_frame

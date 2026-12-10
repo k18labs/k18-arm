@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 // CPU0-only, IPv4 TCP tuple routing for copied Ethernet frames.
 .ifndef K18_NET_SMP_ROUTE_ABI_INC
 .equ K18_NET_SMP_ROUTE_ABI_INC, 1
@@ -47,5 +48,6 @@
 // serialized on CPU0 because validation uses fixed private scratch. The entry
 // verifies the CPU0 TPIDR binding and boot MPIDR against k18_smp_state before
 // touching that scratch; invalid callers receive ROUTE_CPU. This
-// module performs no DMA/runtime operations.
+// module performs no DMA/runtime operations. Closed product admission returns
+// ROUTE_DROP before either lookup or reserve, including direct calls.
 .endif

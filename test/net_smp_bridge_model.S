@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "net_smp_bridge_abi.inc"
+#include "net_smp_product_abi.inc"
 
 .equ MODEL_FRAME_BYTES, 64
 .equ MODEL_QGEN,        0x123
@@ -12,6 +14,19 @@
     bl      semihost_write0
     mov     x0, #1
     b       exit
+.endm
+
+.macro closed_submit name
+    ldr     x0, =k18_smp_dispatch_state
+    mov     x1, #1
+    mov     x2, #MODEL_QGEN
+    mov     x3, #MODEL_CLIENT_GEN
+    ldr     x4, =model_expected_frame
+    mov     x5, #MODEL_FRAME_BYTES
+    mov     x6, #0
+    bl      \name
+    cmp     x0, #K18_DISPATCH_CLOSED
+    b.ne    fail_gate
 .endm
 
 .section .text.boot,"ax"
@@ -31,6 +46,8 @@ _start:
     add     x9, x9, :lo12:k18_smp_state
     ldr     x10, =K18_SMP_MAGIC
     str     x10, [x9, #K18_SMP_MAGIC_OFFSET]
+    mov     w10, #K18_SMP_VERSION
+    str     w10, [x9, #K18_SMP_VERSION_OFFSET]
     mrs     x10, MPIDR_EL1
     ldr     x11, =K18_MPIDR_AFFINITY_MASK
     and     x10, x10, x11
@@ -310,11 +327,130 @@ _start:
     ldr     w9, model_client_leases
     cbnz    w9, fail_lease_complete
 
+    // Leave a published frame and create a separate local rollback pin by
+    // forcing a failed runtime borrow with a temporarily busy client lock.
+    mov     x0, #0
+    mov     x1, #MODEL_CLIENT_GEN
+    ldr     x2, =model_expected_frame
+    mov     x3, #MODEL_FRAME_BYTES
+    bl      k18_net_smp_cpu0_dispatch_borrowed
+    cbnz    x0, fail_gate
+    ldr     x9, =model_release_busy
+    mov     w10, #8
+    str     w10, [x9]
+    mov     x0, #0
+    mov     x1, #MODEL_CLIENT_GEN
+    bl      k18_net_smp_cpu0_dispatch_rx
+    cmp     x0, #K18_NET_SMP_BRIDGE_CLIENT
+    b.ne    fail_gate
+    ldr     w9, model_client_leases
+    cmp     w9, #2
+    b.ne    fail_gate
+    ldr     w21, model_borrow_count
+    ldr     x19, =k18_net_smp_product_state
+    ldr     x9, =K18_NET_SMP_PRODUCT_MAGIC
+    str     x9, [x19, #K18_NET_SMP_PRODUCT_MAGIC_OFF]
+    mov     w9, #K18_NET_SMP_PRODUCT_VERSION
+    str     w9, [x19, #K18_NET_SMP_PRODUCT_VERSION_OFF]
+    mov     x9, #MODEL_QGEN
+    str     x9, [x19, #K18_NET_SMP_PRODUCT_QGEN_OFF]
+    mrs     x20, TPIDR_EL1
+    msr     TPIDR_EL1, xzr
+    mov     x0, #MODEL_QGEN
+    bl      k18_net_smp_product_close_admission
+    cbz     x0, fail_gate
+    msr     TPIDR_EL1, x20
+    mov     x0, #(MODEL_QGEN+1)
+    bl      k18_net_smp_product_close_admission
+    cbz     x0, fail_gate
+    ldr     w9, [x19, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    cbnz    w9, fail_gate
+    // Exercise each ingress entry in the interval between the release stores.
+    ldr     x9, =k18_smp_dispatch_state
+    ldr     w10, [x9, #K18_DISPATCH_INGRESS_CLOSED_OFF]
+    cbnz    w10, fail_gate
+    mov     w9, #1
+    str     w9, [x19, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    closed_submit k18_smp_dispatch_submit_rx
+    closed_submit k18_smp_dispatch_submit_rx_leased
+    str     wzr, [x19, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    mov     x0, #MODEL_QGEN
+    bl      k18_net_smp_product_close_admission
+    cbnz    x0, fail_gate
+    mov     x0, #MODEL_QGEN
+    bl      k18_net_smp_product_close_admission
+    cbnz    x0, fail_gate
+    mov     x0, #0
+    mov     x1, #MODEL_CLIENT_GEN
+    bl      k18_net_smp_cpu0_dispatch_rx
+    cmp     x0, #K18_NET_SMP_BRIDGE_CLOSED
+    b.ne    fail_gate
+    mov     x0, #0
+    mov     x1, #MODEL_CLIENT_GEN
+    ldr     x2, =model_expected_frame
+    mov     x3, #MODEL_FRAME_BYTES
+    bl      k18_net_smp_cpu0_dispatch_borrowed
+    cmp     x0, #K18_NET_SMP_BRIDGE_CLOSED
+    b.ne    fail_gate
+    ldr     w9, model_borrow_count
+    cmp     w9, w21
+    b.ne    fail_gate
+    closed_submit k18_smp_dispatch_submit_rx
+    closed_submit k18_smp_dispatch_submit_rx_leased
+    msr     TPIDR_EL1, xzr
+    mov     x0, #MODEL_QGEN
+    bl      k18_net_smp_cpu0_retry_pin
+    cbz     x0, fail_gate
+    msr     TPIDR_EL1, x20
+    mov     x0, #(MODEL_QGEN+1)
+    bl      k18_net_smp_cpu0_retry_pin
+    cbz     x0, fail_gate
+    ldr     x9, =model_release_busy
+    mov     w10, #8
+    str     w10, [x9]
+    mov     x0, #MODEL_QGEN
+    bl      k18_net_smp_cpu0_retry_pin
+    cbz     x0, fail_gate
+    // A release that reports a stale client must also retain the exact pin.
+    ldr     x9, =model_stale_client
+    mov     w10, #1
+    str     w10, [x9]
+    mov     x0, #MODEL_QGEN
+    bl      k18_net_smp_cpu0_retry_pin
+    cbz     x0, fail_gate
+    ldr     x9, =model_stale_client
+    str     wzr, [x9]
+    ldr     w9, model_client_leases
+    cmp     w9, #2
+    b.ne    fail_gate
+    mov     x0, #MODEL_QGEN
+    bl      k18_net_smp_cpu0_retry_pin
+    cbnz    x0, fail_gate
+    mov     x0, #MODEL_QGEN
+    bl      k18_net_smp_cpu0_retry_pin
+    cbnz    x0, fail_gate
+    ldr     w9, model_client_leases
+    cmp     w9, #1
+    b.ne    fail_gate
+    ldr     x0, =k18_smp_dispatch_state
+    mov     x1, #1
+    mov     x2, #MODEL_QGEN
+    bl      k18_smp_dispatch_take_rx
+    cbnz    x0, fail_gate
+    mov     x7, x5
+    mov     x1, #1
+    mov     x2, #MODEL_QGEN
+    ldr     x0, =k18_smp_dispatch_state
+    bl      k18_smp_dispatch_complete_rx
+    cbnz    x0, fail_gate
+    ldr     w9, model_client_leases
+    cbnz    w9, fail_gate
     ldr     x0, =msg_pass
     bl      semihost_write0
     mov     x0, #0
     b       exit
 
+FAIL fail_gate, msg_gate
 FAIL fail_init, msg_init
 FAIL fail_ingress, msg_ingress
 FAIL fail_rearm_order, msg_rearm_order
@@ -452,6 +588,11 @@ k18_net_client_context_acquire:
 
 .global k18_net_client_context_release
 k18_net_client_context_release:
+    ldr     w9, model_stale_client
+    cbnz    w9, 1f
+    cbnz    x0, 1f
+    cmp     x1, #MODEL_CLIENT_GEN
+    b.ne    1f
     ldr     x9, =model_release_busy
     ldr     w10, [x9]
     cbz     w10, 2f
@@ -480,6 +621,7 @@ semihost_write0:
 
 .section .rodata,"a"
 msg_pass: .asciz "NET_SMP_BRIDGE_MODEL_PASS\n"
+msg_gate: .asciz "NET_SMP_BRIDGE_FAIL_ADMISSION_OR_PIN\n"
 msg_init: .asciz "NET_SMP_BRIDGE_FAIL_INIT\n"
 msg_ingress: .asciz "NET_SMP_BRIDGE_FAIL_INGRESS\n"
 msg_rearm_order: .asciz "NET_SMP_BRIDGE_FAIL_REARM\n"
@@ -517,6 +659,9 @@ model_expected_frame: .zero MODEL_FRAME_BYTES
 k18_net_runtime_state: .zero 64
 .global k18_smp_state
 k18_smp_state: .zero K18_SMP_STATE_BYTES
+.balign 8
+.global k18_net_smp_product_state
+k18_net_smp_product_state: .zero K18_NET_SMP_PRODUCT_STATE_BYTES
 model_borrow_count: .zero 4
 model_rearm_count: .zero 4
 model_stale_client: .zero 4

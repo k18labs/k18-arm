@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Regressions for the product's CPU0 network ownership hooks."""
 
 import os
@@ -54,7 +55,7 @@ class NetSmpProductFlushTests(unittest.TestCase):
 
     def check_tx_hooks(self, *, ipv6):
         source = (ROOT / "src/arm64/net_smp_product.S").read_text(encoding="utf-8")
-        functions = ("k18_net_smp_product_flush_synack", "k18_net_smp_product_drain_tx")
+        functions = ("k18_net_smp_product_route_borrowed", "k18_net_smp_product_flush_synack", "k18_net_smp_product_drain_tx")
         with tempfile.TemporaryDirectory() as temporary:
             function_source = Path(temporary) / "net_smp_product_flush.S"
             if os.name == "nt":
@@ -71,6 +72,8 @@ class NetSmpProductFlushTests(unittest.TestCase):
             function_source.write_text(
                 '#include "net_smp_product_abi.inc"\n'
                 '#include "net_service_abi.inc"\n'
+                '#include "net_smp_route_abi.inc"\n'
+                '#include "net_smp_bridge_abi.inc"\n'
                 '#include "net_smp_egress_abi.inc"\n\n'
                 + "\n".join(extract_function(source, name) for name in functions) + "\n",
                 encoding="ascii",

@@ -5,7 +5,7 @@
 #include "net_dhcp_abi.inc"
 #include "rng_abi.inc"
 #include "net_l2_abi.inc"
-#ifdef K18_SMP_PRODUCT_ROUTE_CANDIDATE
+#if defined(K18_SMP_PRODUCT_CANDIDATE) || defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE)
 #include "net_smp_product_abi.inc"
 #endif
 #if K18_IPV6_SERVICE
@@ -778,6 +778,14 @@ k18_net_service_step_ctx:
     ldrh    w10, [x19, #K18_NET_SERVICE_ST_PORT]
     cmp     w9, w10
     b.ne    .Lsvc_step_rearm_drop
+#if defined(K18_SMP_PRODUCT_CANDIDATE) || defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE)
+    // Both listeners must stop before IPv6 or a no-worker IPv4 turn can
+    // enter singleton TCP. ARP, DHCP and ND branch to their own handlers.
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    ldr     w10, [x9, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    cbnz    w10, .Lsvc_step_rearm_drop
+#endif
 #ifdef K18_SMP_PRODUCT_ROUTE_CANDIDATE
     // Route only the bound IPv4 listener through the candidate table. The
     // singleton still validated local IP/MAC and TCP syntax, and retains sole

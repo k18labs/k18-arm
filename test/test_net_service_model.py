@@ -125,9 +125,17 @@ class TcpServiceModelTests(unittest.TestCase):
     def test_dual_stack_service_vectors(self):
         self.run_model(True)
 
-    def run_model(self, ipv6):
+    def test_closed_dual_stack_listener(self):
+        self.run_model(True, product="K18_SMP_PRODUCT_ROUTE_CANDIDATE")
+
+    def test_closed_bootstrap_only_listener(self):
+        self.run_model(True, product="K18_SMP_PRODUCT_CANDIDATE")
+
+    def run_model(self, ipv6, product=False):
         sources = (*SOURCES, *IPV6_SOURCES) if ipv6 else SOURCES
         defines = ["-DK18_IPV6_SERVICE=1"] if ipv6 else []
+        if product:
+            defines.append(f"-D{product}=1")
         required = (*sources, "test/net_service_model.ld")
         for relative in required:
             self.assertTrue((ROOT / relative).is_file(), f"missing {relative}")

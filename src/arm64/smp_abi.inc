@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 // Private fixed-capacity per-core state. Physical addresses unless named VA.
 .ifndef SMP_ABI_INC
 .equ SMP_ABI_INC, 1
@@ -76,6 +77,35 @@
 .if (K18_MPIDR_AFFINITY_MASK & (K18_SMP_BINDING_TAG | ((K18_SMP_MAX_CPUS - 1) << K18_SMP_BINDING_SLOT_SHIFT))) != 0
 .error "exception owner binding overlaps affinity bits"
 .endif
+
+// Require the boot slot's exact exception binding and hardware affinity.
+// Clobbers x9..x12 and NZCV; preserves the caller's arguments.
+.macro k18_require_cpu0 failure
+    mrs     x10, MPIDR_EL1
+    ldr     x11, =K18_MPIDR_AFFINITY_MASK
+    and     x10, x10, x11
+    ldr     x12, =K18_SMP_BINDING_TAG
+    orr     x12, x12, x10
+    mrs     x9, TPIDR_EL1
+    cmp     x9, x12
+    b.ne    \failure
+    adrp    x9, k18_smp_state
+    add     x9, x9, :lo12:k18_smp_state
+    ldr     x11, [x9, #K18_SMP_MAGIC_OFFSET]
+    ldr     x12, =K18_SMP_MAGIC
+    cmp     x11, x12
+    b.ne    \failure
+    ldr     w11, [x9, #K18_SMP_VERSION_OFFSET]
+    cmp     w11, #K18_SMP_VERSION
+    b.ne    \failure
+    ldr     w11, [x9, #K18_SMP_BOOT_SLOT_OFFSET]
+    cbnz    w11, \failure
+    ldr     x9, [x9, #K18_SMP_CPUS_OFFSET + K18_SMP_CPU_MPIDR]
+    ldr     x11, =K18_MPIDR_AFFINITY_MASK
+    and     x9, x9, x11
+    cmp     x9, x10
+    b.ne    \failure
+.endm
 
 // The public FAULT_RECORD_SIZE prefix and k18_fault_record symbol retain their
 // boot ABI. Each slot has additional exception-entry diagnostics and padding.

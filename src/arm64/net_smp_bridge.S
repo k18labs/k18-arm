@@ -1,9 +1,80 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 // CPU0-only bridge from a runtime RX borrow to copied worker ingress.
 #include "net_smp_bridge_abi.inc"
+#include "net_smp_product_abi.inc"
 
 .section .text.net_smp_bridge,"ax"
 .balign 4
+
+// x0=expected epoch. Leave x13=product and x14=dispatcher on success.
+.macro check_epoch failure
+    cbz     x0, \failure
+    adrp    x13, k18_net_smp_product_state
+    add     x13, x13, :lo12:k18_net_smp_product_state
+    ldr     x9, [x13, #K18_NET_SMP_PRODUCT_MAGIC_OFF]
+    ldr     x10, =K18_NET_SMP_PRODUCT_MAGIC
+    cmp     x9, x10
+    b.ne    \failure
+    ldr     w9, [x13, #K18_NET_SMP_PRODUCT_VERSION_OFF]
+    cmp     w9, #K18_NET_SMP_PRODUCT_VERSION
+    b.ne    \failure
+    ldr     x9, [x13, #K18_NET_SMP_PRODUCT_QGEN_OFF]
+    cmp     x9, x0
+    b.ne    \failure
+    adrp    x14, k18_smp_dispatch_state
+    add     x14, x14, :lo12:k18_smp_dispatch_state
+    ldar    x9, [x14]
+    ldr     x10, =K18_DISPATCH_MAGIC
+    cmp     x9, x10
+    b.ne    \failure
+    ldr     w9, [x14, #K18_DISPATCH_VERSION_OFF]
+    cmp     w9, #K18_DISPATCH_VERSION
+    b.ne    \failure
+    ldr     w9, [x14, #K18_DISPATCH_STATUS_OFF]
+    cmp     w9, #1
+    b.ne    \failure
+    ldr     x9, [x14, #K18_DISPATCH_GENERATION_OFF]
+    cmp     x9, x0
+    b.ne    \failure
+.endm
+
+.global k18_net_smp_product_close_admission
+.type k18_net_smp_product_close_admission,%function
+k18_net_smp_product_close_admission:
+    k18_require_cpu0 .Lclose_invalid
+    check_epoch .Lclose_invalid
+    mov     w9, #1
+    add     x13, x13, #K18_NET_SMP_PRODUCT_CLOSED_OFF
+    stlr    w9, [x13]
+    add     x14, x14, #K18_DISPATCH_INGRESS_CLOSED_OFF
+    stlr    w9, [x14]
+    mov     x0, #K18_NET_SMP_PRODUCT_OK
+    ret
+.Lclose_invalid:
+    mov     x0, #K18_NET_SMP_PRODUCT_ARGUMENT
+    ret
+.size k18_net_smp_product_close_admission, .-k18_net_smp_product_close_admission
+
+.global k18_net_smp_cpu0_retry_pin
+.type k18_net_smp_cpu0_retry_pin,%function
+k18_net_smp_cpu0_retry_pin:
+    k18_require_cpu0 .Lretry_not_cpu0
+    check_epoch .Lretry_invalid
+    ldr     w9, [x13, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    cmp     w9, #1
+    b.ne    .Lretry_invalid
+    ldr     w9, [x14, #K18_DISPATCH_INGRESS_CLOSED_OFF]
+    cmp     w9, #1
+    b.ne    .Lretry_invalid
+    b       .Lbridge_flush_pin
+.Lretry_not_cpu0:
+    mov     x0, #K18_NET_SMP_BRIDGE_NOT_CPU0
+    ret
+.Lretry_invalid:
+    mov     x0, #K18_NET_SMP_BRIDGE_CLIENT
+    ret
+.size k18_net_smp_cpu0_retry_pin, .-k18_net_smp_cpu0_retry_pin
 
 .global k18_net_smp_cpu0_dispatch_rx
 .type k18_net_smp_cpu0_dispatch_rx,%function
@@ -21,30 +92,11 @@ k18_net_smp_cpu0_dispatch_rx:
 
     // The boot binding carries the affinity and slot. Only logical CPU0
     // (slot zero) may borrow or rearm a device-owned buffer.
-    mrs     x9, TPIDR_EL1
-    ldr     x10, =0xffff000000000000
-    and     x11, x9, x10
-    ldr     x10, =K18_SMP_BINDING_TAG
-    cmp     x11, x10
-    b.ne    .Lbridge_not_cpu0
-    ubfx    x11, x9, #K18_SMP_BINDING_SLOT_SHIFT, #8
-    cbnz    x11, .Lbridge_not_cpu0
-    mrs     x10, MPIDR_EL1
-    ldr     x11, =K18_MPIDR_AFFINITY_MASK
-    and     x10, x10, x11
-    adrp    x9, k18_smp_state
-    add     x9, x9, :lo12:k18_smp_state
-    ldr     x11, [x9, #K18_SMP_MAGIC_OFFSET]
-    ldr     x12, =K18_SMP_MAGIC
-    cmp     x11, x12
-    b.ne    .Lbridge_not_cpu0
-    ldr     w11, [x9, #K18_SMP_BOOT_SLOT_OFFSET]
-    cbnz    w11, .Lbridge_not_cpu0
-    ldr     x9, [x9, #K18_SMP_CPUS_OFFSET + K18_SMP_CPU_MPIDR]
-    ldr     x11, =K18_MPIDR_AFFINITY_MASK
-    and     x9, x9, x11
-    cmp     x9, x10
-    b.ne    .Lbridge_not_cpu0
+    k18_require_cpu0 .Lbridge_not_cpu0
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    ldr     w10, [x9, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    cbnz    w10, .Lbridge_closed
 
     // Resolve the manager-owned sticky assignment and independent qgen.
     bl      .Lbridge_flush_pin
@@ -116,6 +168,9 @@ k18_net_smp_cpu0_dispatch_rx:
     // exact no-active-borrow state; other DMA/queue errors fail closed above.
     mov     x26, #K18_NETRT_ERR_PACKET
     b       .Lbridge_rearm_rx
+.Lbridge_closed:
+    mov     x0, #K18_NET_SMP_BRIDGE_CLOSED
+    b       .Lbridge_return
 .Lbridge_not_cpu0:
     mov     x0, #K18_NET_SMP_BRIDGE_NOT_CPU0
     b       .Lbridge_return
@@ -168,6 +223,7 @@ k18_net_smp_cpu0_dispatch_rx:
     adrp    x9, .Lbridge_pending_pin
     add     x9, x9, :lo12:.Lbridge_pending_pin
     stp     x19, x20, [x9]
+    str     x24, [x9, #16]          // epoch at client acquisition
 .Lbridge_release_or_retain_done:
     ldp     x29, x30, [sp], #16
     ret
@@ -180,6 +236,12 @@ k18_net_smp_cpu0_dispatch_rx:
     add     x9, x9, :lo12:.Lbridge_pending_pin
     ldr     x0, [x9, #8]
     cbz     x0, .Lbridge_flush_done
+    adrp    x10, k18_smp_dispatch_state
+    add     x10, x10, :lo12:k18_smp_dispatch_state
+    ldr     x10, [x10, #K18_DISPATCH_GENERATION_OFF]
+    ldr     x11, [x9, #16]
+    cmp     x10, x11
+    b.ne    .Lretry_invalid
     stp     x19, x20, [sp, #-32]!
     stp     x9, x30, [sp, #16]
     ldp     x19, x20, [x9]
@@ -188,6 +250,7 @@ k18_net_smp_cpu0_dispatch_rx:
     ldp     x19, x20, [sp], #32
     cbnz    x0, .Lbridge_flush_done
     stp     xzr, xzr, [x9]
+    str     xzr, [x9, #16]
 .Lbridge_flush_done:
     ret
 
@@ -221,30 +284,11 @@ k18_net_smp_cpu0_dispatch_borrowed:
 
     // Match the authenticated logical CPU0 binding and boot MPIDR, as the
     // RX-owning bridge does. Workers cannot submit frames back into ingress.
-    mrs     x9, TPIDR_EL1
-    ldr     x10, =0xffff000000000000
-    and     x11, x9, x10
-    ldr     x10, =K18_SMP_BINDING_TAG
-    cmp     x11, x10
-    b.ne    .Lborrowed_not_cpu0
-    ubfx    x11, x9, #K18_SMP_BINDING_SLOT_SHIFT, #8
-    cbnz    x11, .Lborrowed_not_cpu0
-    mrs     x10, MPIDR_EL1
-    ldr     x11, =K18_MPIDR_AFFINITY_MASK
-    and     x10, x10, x11
-    adrp    x9, k18_smp_state
-    add     x9, x9, :lo12:k18_smp_state
-    ldr     x11, [x9, #K18_SMP_MAGIC_OFFSET]
-    ldr     x12, =K18_SMP_MAGIC
-    cmp     x11, x12
-    b.ne    .Lborrowed_not_cpu0
-    ldr     w11, [x9, #K18_SMP_BOOT_SLOT_OFFSET]
-    cbnz    w11, .Lborrowed_not_cpu0
-    ldr     x9, [x9, #K18_SMP_CPUS_OFFSET + K18_SMP_CPU_MPIDR]
-    ldr     x11, =K18_MPIDR_AFFINITY_MASK
-    and     x9, x9, x11
-    cmp     x9, x10
-    b.ne    .Lborrowed_not_cpu0
+    k18_require_cpu0 .Lborrowed_not_cpu0
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    ldr     w10, [x9, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    cbnz    w10, .Lborrowed_closed
 
     bl      .Lbridge_flush_pin
     cbnz    x0, .Lborrowed_client_unpinned
@@ -279,6 +323,9 @@ k18_net_smp_cpu0_dispatch_borrowed:
 .Lborrowed_argument:
     mov     x0, #K18_NET_SMP_BRIDGE_CLIENT
     b       .Lborrowed_return
+.Lborrowed_closed:
+    mov     x0, #K18_NET_SMP_BRIDGE_CLOSED
+    b       .Lborrowed_return
 .Lborrowed_not_cpu0:
     mov     x0, #K18_NET_SMP_BRIDGE_NOT_CPU0
     b       .Lborrowed_return
@@ -308,4 +355,4 @@ k18_net_smp_cpu0_dispatch_borrowed:
 .section .bss.net_smp_bridge,"aw",%nobits
 .balign 16
 .Lbridge_pending_pin:
-    .zero 16
+    .zero 24

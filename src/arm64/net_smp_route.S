@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 // CPU0-only, checksum-validated IPv4 tuple routing for copied TCP frames.
 #include "net_smp_route_abi.inc"
+#include "net_smp_product_abi.inc"
 #include "net_ip_abi.inc"
 #include "net_tcp_abi.inc"
 
@@ -28,33 +30,11 @@ k18_net_smp_route_ipv4:
     // Shared route parser views are CPU0-owned. Require the exception-owner
     // binding, logical boot slot, and live MPIDR to agree with the validated
     // SMP record before parsing or writing any shared scratch.
-    mrs     x9, TPIDR_EL1
-    ldr     x10, =0xffff000000000000
-    and     x11, x9, x10
-    ldr     x10, =K18_SMP_BINDING_TAG
-    cmp     x11, x10
-    b.ne    .Lroute_not_cpu0
-    ubfx    x11, x9, #K18_SMP_BINDING_SLOT_SHIFT, #8
-    cbnz    x11, .Lroute_not_cpu0
-    mrs     x10, MPIDR_EL1
-    ldr     x11, =K18_MPIDR_AFFINITY_MASK
-    and     x10, x10, x11
-    adrp    x9, k18_smp_state
-    add     x9, x9, :lo12:k18_smp_state
-    ldr     x11, [x9, #K18_SMP_MAGIC_OFFSET]
-    ldr     x12, =K18_SMP_MAGIC
-    cmp     x11, x12
-    b.ne    .Lroute_not_cpu0
-    ldr     w11, [x9, #K18_SMP_VERSION_OFFSET]
-    cmp     w11, #K18_SMP_VERSION
-    b.ne    .Lroute_not_cpu0
-    ldr     w11, [x9, #K18_SMP_BOOT_SLOT_OFFSET]
-    cbnz    w11, .Lroute_not_cpu0
-    ldr     x9, [x9, #K18_SMP_CPUS_OFFSET + K18_SMP_CPU_MPIDR]
-    ldr     x11, =K18_MPIDR_AFFINITY_MASK
-    and     x9, x9, x11
-    cmp     x9, x10
-    b.ne    .Lroute_not_cpu0
+    k18_require_cpu0 .Lroute_not_cpu0
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    ldr     w10, [x9, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    cbnz    w10, .Lroute_drop
     cbz     x19, .Lroute_argument
     cbz     x24, .Lroute_argument
     cbz     x25, .Lroute_argument

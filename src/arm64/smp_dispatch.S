@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Modified to bind leases to exact queue heads, bound transitions, and signal wakes.
 #include "smp_dispatch_abi.inc"
+#if defined(K18_SMP_PRODUCT_CANDIDATE) || defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE)
+#include "net_smp_product_abi.inc"
+#endif
 #ifdef K18_DISPATCH_CLIENT_LEASES
 #include "net_client_abi.inc"
 #endif
@@ -38,6 +41,7 @@ k18_smp_dispatch_init:
     str     w9, [x19, #K18_DISPATCH_WORKER_COUNT_OFF]
     str     x20, [x19, #K18_DISPATCH_GENERATION_OFF]
     str     wzr, [x19, #K18_DISPATCH_STATUS_OFF]
+    str     wzr, [x19, #K18_DISPATCH_INGRESS_CLOSED_OFF]
     // Initialize all four SPSC endpoints before release-publishing the header.
     adrp    x21, k18_smp_dispatch_ingress_queues
     add     x21, x21, :lo12:k18_smp_dispatch_ingress_queues
@@ -252,6 +256,20 @@ k18_smp_dispatch_submit_tx_leased:
     mov     x2, x20
     bl      .Ldispatch_validate
     cbnz    x0, .Lsubmit_return
+    tbnz    x25, #0, .Lsubmit_admitted
+#if defined(K18_SMP_PRODUCT_CANDIDATE) || defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE)
+    // Serialize every product ingress publisher with the boot PE's close.
+    k18_require_cpu0 .Lsubmit_invalid
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    add     x9, x9, #K18_NET_SMP_PRODUCT_CLOSED_OFF
+    ldar    w10, [x9]
+    cbnz    w10, .Lsubmit_closed
+#endif
+    add     x9, x19, #K18_DISPATCH_INGRESS_CLOSED_OFF
+    ldar    w10, [x9]
+    cbnz    w10, .Lsubmit_closed
+.Lsubmit_admitted:
     mov     x0, x23
     mov     x1, x24
     bl      .Ldispatch_source_disjoint
@@ -358,6 +376,9 @@ k18_smp_dispatch_submit_tx_leased:
     cmp     x27, #K18_DISPATCH_WORKER_SLOTS
     b.lo    .Lsubmit_find_slot
     mov     x0, #K18_DISPATCH_FULL
+    b       .Lsubmit_return
+.Lsubmit_closed:
+    mov     x0, #K18_DISPATCH_CLOSED
     b       .Lsubmit_return
 .Lsubmit_invalid:
     mov     x0, #K18_DISPATCH_INVALID

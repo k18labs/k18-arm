@@ -1,7 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "net_service_abi.inc"
 #include "net_l2_abi.inc"
 #include "net_dhcp_abi.inc"
+#if defined(K18_SMP_PRODUCT_CANDIDATE) || defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE)
+#include "net_smp_product_abi.inc"
+// Isolate the listener's no-worker singleton fallback and flush dependency.
+.section .bss,"aw",%nobits
+.balign 8
+.global k18_net_smp_product_state
+k18_net_smp_product_state: .zero K18_NET_SMP_PRODUCT_STATE_BYTES
+.text
+.global k18_net_smp_product_route_borrowed
+k18_net_smp_product_route_borrowed:
+    mov     x0, #K18_NET_SMP_PRODUCT_NOT_USED
+    ret
+.global k18_net_smp_product_flush_synack
+k18_net_smp_product_flush_synack:
+    mov     x0, xzr
+    ret
+#endif
 
 .section .text.start,"ax"
 .global _start

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 // Candidate CPU0 bootstrap for isolated per-client SMP HTTPS ownership.
 #include "net_smp_product_abi.inc"
 #include "net_https_app_abi.inc"
@@ -67,6 +68,7 @@ k18_net_smp_product_init:
     // initialized product state and silently reuse queue generations.
     str     wzr, [x22, #K18_NET_SMP_PRODUCT_WORKERS_OFF]
     str     x21, [x22, #K18_NET_SMP_PRODUCT_QGEN_OFF]
+    str     wzr, [x22, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
     str     wzr, [x22, #K18_NET_SMP_PRODUCT_SLOT0_OFF]
     str     wzr, [x22, #K18_NET_SMP_PRODUCT_SLOT1_OFF]
 
@@ -236,6 +238,7 @@ k18_net_smp_product_route_borrowed:
     stp     x23, x24, [sp, #48]
     stp     x25, x26, [sp, #64]
     stp     x27, x28, [sp, #80]
+    k18_require_cpu0 .Lsmp_route_fatal
     mov     x19, x0                  // existing CPU0 RX borrow
     mov     x20, x1
     mov     x21, x2
@@ -248,8 +251,15 @@ k18_net_smp_product_route_borrowed:
     ldr     x10, =K18_NET_SMP_PRODUCT_MAGIC
     cmp     x9, x10
     b.ne    .Lsmp_route_fatal
+    ldr     w9, [x22, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    cbnz    w9, .Lsmp_route_drop
     ldr     w9, [x22, #K18_NET_SMP_PRODUCT_WORKERS_OFF]
     cbz     w9, .Lsmp_route_not_used
+    // The retained reply owns route_frame until CPU0 retires it.
+    adrp    x9, k18_net_smp_product_pending_synack_len
+    add     x9, x9, :lo12:k18_net_smp_product_pending_synack_len
+    ldar    x10, [x9]
+    cbnz    x10, .Lsmp_route_fatal
     // DHCP may renew while the listener is running. This route identity is
     // immutable for the lifetime of any active client, so reject an address
     // or MAC change instead of emitting replies with a stale local identity.
@@ -332,9 +342,9 @@ k18_net_smp_product_route_borrowed:
     // produced its SYN-ACK. Retain it until CPU0 runtime TX copies it.
     adrp    x9, k18_net_smp_product_pending_synack_len
     add     x9, x9, :lo12:k18_net_smp_product_pending_synack_len
-    ldar    w10, [x9]
-    cbnz    w10, .Lsmp_route_fatal
-    str     w1, [x9]
+    stp     x2, x3, [x9, #K18_NET_SMP_SYNACK_SLOT]
+    stp     x4, x5, [x9, #K18_NET_SMP_SYNACK_WORKER]
+    stlr    x1, [x9]                // publish the complete identity last
     b       .Lsmp_route_handled
 .Lsmp_route_dispatch:
     mov     x0, x2
@@ -378,37 +388,58 @@ k18_net_smp_product_route_borrowed:
 k18_net_smp_product_flush_synack:
     // This path calls into the runtime; preserve the caller's return address
     // so a successful SYN-ACK submission returns to the service loop once.
-    stp     x29, x30, [sp, #-16]!
+    stp     x29, x30, [sp, #-48]!
     mov     x29, sp
-    mov     x3, x0
+    stp     x19, x20, [sp, #16]
+    str     x21, [sp, #32]
+    k18_require_cpu0 .Lsmp_flush_fatal
+    mov     x19, x0                  // preserve tick across identity check
+    adrp    x20, k18_net_smp_product_pending_synack_len
+    add     x20, x20, :lo12:k18_net_smp_product_pending_synack_len
+    ldar    x21, [x20]
+    cbz     x21, .Lsmp_flush_ok
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    ldr     w10, [x9, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    cbnz    w10, .Lsmp_flush_busy
+    cmp     x21, #K18_TCP_FRAME_HEADER_BYTES
+    b.lo    .Lsmp_flush_fatal
+    cmp     x21, #K18_DISPATCH_MAX_FRAME_BYTES
+    b.hi    .Lsmp_flush_fatal
+    ldr     x11, [x20, #K18_NET_SMP_SYNACK_QGEN]
+    cbz     x11, .Lsmp_flush_fatal
+    ldr     x10, [x9, #K18_NET_SMP_PRODUCT_QGEN_OFF]
+    cmp     x11, x10
+    b.ne    .Lsmp_flush_fatal
 #if K18_IPV6_SERVICE
-    // CPU0 must first retire its recorded IPv6 descriptor. Generic submit can
-    // otherwise reap and replace it while the IPv6 owner metadata is live.
-    adrp    x11, k18_net_smp_product_pending_synack_len
-    add     x11, x11, :lo12:k18_net_smp_product_pending_synack_len
-    ldar    w12, [x11]
-    cbz     w12, .Lsmp_flush_ok
+    // Retire an outstanding IPv6 descriptor through its recorded owner first.
     adrp    x9, k18_net_service_ipv6_state
     add     x9, x9, :lo12:k18_net_service_ipv6_state
     ldrb    w10, [x9, #K18_NET_SERVICE_IPV6_TX_KIND]
     cbnz    w10, .Lsmp_flush_busy
 #endif
-    adrp    x9, k18_net_smp_product_pending_synack_len
-    add     x9, x9, :lo12:k18_net_smp_product_pending_synack_len
-    ldar    w10, [x9]
-    cbz     w10, .Lsmp_flush_ok
+    ldp     x0, x1, [x20, #K18_NET_SMP_SYNACK_SLOT]
+    bl      k18_net_client_context
+    cmp     x0, #K18_NET_CLIENT_BUSY
+    b.eq    .Lsmp_flush_busy
+    cbnz    x0, .Lsmp_flush_fatal
+    ldp     x9, x10, [x20, #K18_NET_SMP_SYNACK_WORKER]
+    cmp     x5, x9
+    ccmp    x6, x10, #0, eq
+    b.ne    .Lsmp_flush_fatal
     adrp    x0, k18_net_runtime_state
     add     x0, x0, :lo12:k18_net_runtime_state
     adrp    x1, k18_net_smp_product_route_frame
     add     x1, x1, :lo12:k18_net_smp_product_route_frame
-    mov     x2, x10
+    mov     x2, x21
+    mov     x3, x19
     bl      k18_net_runtime_tx_submit
     cmp     x0, #K18_NETRT_ERR_BUSY
     b.eq    .Lsmp_flush_busy
     cbnz    x0, .Lsmp_flush_fatal
-    adrp    x9, k18_net_smp_product_pending_synack_len
-    add     x9, x9, :lo12:k18_net_smp_product_pending_synack_len
-    stlr    wzr, [x9]
+    stp     xzr, xzr, [x20, #K18_NET_SMP_SYNACK_SLOT]
+    stp     xzr, xzr, [x20, #K18_NET_SMP_SYNACK_WORKER]
+    stlr    xzr, [x20]
 .Lsmp_flush_ok:
     mov     x0, #K18_NET_SMP_PRODUCT_OK
     b       .Lsmp_flush_return
@@ -418,7 +449,9 @@ k18_net_smp_product_flush_synack:
 .Lsmp_flush_fatal:
     mov     x0, #K18_NET_SMP_PRODUCT_FATAL
 .Lsmp_flush_return:
-    ldp     x29, x30, [sp], #16
+    ldr     x21, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #48
     ret
 .size k18_net_smp_product_flush_synack, .-k18_net_smp_product_flush_synack
 
@@ -484,7 +517,7 @@ k18_net_smp_product_route_frame:
 .balign 8
 .global k18_net_smp_product_pending_synack_len
 k18_net_smp_product_pending_synack_len:
-    .zero 8
+    .zero K18_NET_SMP_SYNACK_BYTES
 .balign 8
 .balign 16
 k18_net_smp_product_qgen_scratch:

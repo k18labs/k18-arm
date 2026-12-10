@@ -6,7 +6,7 @@
 #include "smp_queue_abi.inc"
 
 .equ K18_DISPATCH_MAGIC,             0x3150534438314b
-.equ K18_DISPATCH_VERSION,           2
+.equ K18_DISPATCH_VERSION,           3
 .equ K18_DISPATCH_MAX_WORKERS,       2
 .equ K18_DISPATCH_MAX_CLIENTS,       2
 .equ K18_DISPATCH_MAX_FRAME_BYTES,   1514
@@ -22,6 +22,7 @@
 .equ K18_DISPATCH_WORKER_COUNT_OFF,  12
 .equ K18_DISPATCH_GENERATION_OFF,    16
 .equ K18_DISPATCH_STATUS_OFF,        24
+.equ K18_DISPATCH_INGRESS_CLOSED_OFF,28 // u32; take/complete stay enabled
 
 .equ K18_DISPATCH_META_STATE,        0
 .equ K18_DISPATCH_META_LENGTH,       4
@@ -59,6 +60,7 @@
 .equ K18_DISPATCH_INVALID,           K18_SMPQ_INVALID
 .equ K18_DISPATCH_BUSY,              5
 .equ K18_DISPATCH_STATE,             6
+.equ K18_DISPATCH_CLOSED,            7 // both ingress submit APIs
 .equ K18_DISPATCH_FRAME_MIN,         14
 
 // The dispatcher owns fixed ingress/egress queues, slot metadata, and slabs.

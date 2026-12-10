@@ -24,6 +24,10 @@ SECTIONS {
         *(.data .data.*)
     } :data
     .bss (NOLOAD) : {
+        . = ALIGN(16);
+        __k18_net_runtime_bss_start = .;
+        *(.bss.k18_net_runtime)
+        __k18_net_runtime_bss_end = .;
         *(.bss .bss.* COMMON)
         __k18_data_end = .;
     } :data
@@ -36,5 +40,10 @@ SECTIONS {
     . = __k18_data_map_end;
     __k18_kernel_start = ADDR(.text);
     __k18_kernel_end = .;
+    PROVIDE(__k18_net_runtime_dma_reserved_bytes = 0);
+    ASSERT(__k18_net_runtime_bss_end - __k18_net_runtime_bss_start <= 1152,
+           "K18 network runtime exceeds its BSS budget")
+    ASSERT(__k18_net_runtime_dma_reserved_bytes <= 65536,
+           "K18 network DMA epochs exceed their physical memory budget")
     /DISCARD/ : { *(.dynamic .dynsym .dynstr .gnu.hash .hash) }
 }

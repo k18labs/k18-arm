@@ -37,7 +37,7 @@ class NetSmpEgressTests(unittest.TestCase):
                 image = out + "/net_smp_egress_model.elf"
                 command = " ".join((
                     "TMPDIR=/dev/shm", shlex.quote(CLANG),
-                    "--target=aarch64-none-elf -DK18_DISPATCH_CLIENT_LEASES=1 -fuse-ld=lld -nostdlib -Wl,--build-id=none",
+                    "--target=aarch64-none-elf -DK18_DISPATCH_CLIENT_LEASES=1 -DK18_SMP_PRODUCT_ROUTE_CANDIDATE=1 -fuse-ld=lld -nostdlib -Wl,--build-id=none",
                     "-I" + shlex.quote(root + "/src/arm64"),
                     "-Wl,-T," + shlex.quote(root + "/test/smp_queue_model.ld"),
                     *[shlex.quote(root + "/" + source) for source in sources],
@@ -53,7 +53,7 @@ class NetSmpEgressTests(unittest.TestCase):
             else:
                 image = Path(temporary) / "net_smp_egress_model.elf"
                 compiled = subprocess.run([
-                    *shlex.split(CLANG), "--target=aarch64-none-elf", "-DK18_DISPATCH_CLIENT_LEASES=1", "-fuse-ld=lld",
+                    *shlex.split(CLANG), "--target=aarch64-none-elf", "-DK18_DISPATCH_CLIENT_LEASES=1", "-DK18_SMP_PRODUCT_ROUTE_CANDIDATE=1", "-fuse-ld=lld",
                     "-nostdlib", "-Wl,--build-id=none", "-Isrc/arm64",
                     "-Wl,-T,test/smp_queue_model.ld", *sources, "-o", str(image),
                 ], cwd=ROOT, capture_output=True, text=True, timeout=60)

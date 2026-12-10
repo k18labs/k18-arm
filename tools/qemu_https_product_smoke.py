@@ -5,6 +5,7 @@
 
 import argparse
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import selectors
@@ -110,7 +111,7 @@ def _verify_response(response: bytes, *, head_only: bool) -> None:
 
 
 @contextmanager
-def product_fixture(openssl, *, ipv4_only=False):
+def product_fixture(openssl, *, ipv4_only=False, recovery_test=False):
     """Build a private HTTPS fixture image and yield its inputs."""
     # Namespace-isolated QEMU tests run as an unprivileged mapped UID. On a
     # Windows-mounted WSL workspace, copytree's permission preservation is not
@@ -186,8 +187,24 @@ def product_fixture(openssl, *, ipv4_only=False):
         if result.returncode:
             raise RuntimeError(f"private HTTPS product build failed: {result.stderr[-2000:]}")
         output = private / "build/phase2/https-local/image"
+        if recovery_test:
+            # The ordinary build has already applied product policy. Derive a
+            # separate test manifest and build it outside the release image path.
+            root = private / "build/phase2/https-local"
+            manifest = json.loads((root / "https-product.json").read_text(encoding="utf-8"))
+            manifest["defines"].append("K18_NET_RECOVERY_TEST=1")
+            fixture_manifest = root / "network-recovery-test.json"
+            fixture_manifest.write_text(json.dumps(manifest), encoding="utf-8")
+            output = root / "network-recovery-test"
+            result = subprocess.run(
+                [sys.executable, str(tools / "build_phase2_variant.py"),
+                 "--manifest", str(fixture_manifest), "--out", str(output)],
+                cwd=private, capture_output=True, text=True, timeout=180,
+            )
+            if result.returncode:
+                raise RuntimeError(f"private recovery fixture build failed: {result.stderr[-2000:]}")
         keep_images = os.environ.get("K18_TEST_KEEP_IMAGES")
-        if keep_images:
+        if keep_images and not recovery_test:
             kept = Path(keep_images)
             kept.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(output / "KERNEL.ELF", kept / "KERNEL.ELF")

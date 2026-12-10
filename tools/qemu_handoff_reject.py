@@ -52,7 +52,7 @@ def check_output(case, output):
             raise RuntimeError(f"unexpected {case} diagnostic: {line!r}")
         position += 1
     if position != len(expected):
-        tail = TERMINAL_ESCAPE.sub(b"", output)[-2048:]
+        tail = harness.TERMINAL_ESCAPE.sub(b"", output)[-2048:]
         raise RuntimeError(
             f"missing {case} rejection: {expected[position:]!r}; "
             f"captured_bytes={len(output)} serial_tail={tail!r}"

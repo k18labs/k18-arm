@@ -20,6 +20,9 @@
 
 // k18_virtio_mmio_hw_bind(platform, mmu, candidate_index, transport_state)
 // -> x0=status, x1=ops pointer, x2=0x200 aperture, x3=authorization pointer.
+// k18_virtio_mmio_hw_rebind_after_reset has the same inputs/outputs, preserves
+// the transport's confirmed-reset proof, and revalidates the exact canonical
+// binding before rebuilding the callback vector without a device write.
 // The singleton backend is for the current single-core K18 runtime.
 // Config reads require this exact state to have FEATURES_OK/DRIVER_OK and
 // the negotiated virtio-net MAC feature.

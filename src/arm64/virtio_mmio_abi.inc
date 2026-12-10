@@ -75,6 +75,8 @@
 .equ K18_VMIO_STATE_PLATFORM_PROOF, 40
 .equ K18_VMIO_STATE_MMU_PROOF,     48
 .equ K18_VMIO_STATE_CANDIDATE,     56
+.equ K18_VMIO_STATE_RESET_PROOF,   60 // exact marker set only by a confirmed status-zero reset
+.equ K18_VMIO_RESET_CONFIRMED,     0x52535430 // "RST0"
 
 .equ K18_VMIO_OK,                  0
 .equ K18_VMIO_ERR_ARGUMENT,        1

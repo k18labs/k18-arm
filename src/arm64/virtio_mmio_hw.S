@@ -105,6 +105,120 @@ k18_virtio_mmio_hw_bind:
     ldp     x29, x30, [sp], #80
     ret
 
+// Revalidate the live singleton binding after a confirmed device reset without
+// clearing transport state. That state carries the exact one-shot STATUS=0
+// proof consumed by virtio_mmio_init; no MMIO write occurs in this function.
+.global k18_virtio_mmio_hw_rebind_after_reset
+.type k18_virtio_mmio_hw_rebind_after_reset,%function
+k18_virtio_mmio_hw_rebind_after_reset:
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x3
+    adrp    x9, k18_platform_output
+    add     x9, x9, :lo12:k18_platform_output
+    cmp     x19, x9
+    b.ne    .Lrebind_auth
+    adrp    x9, k18_mmu_output
+    add     x9, x9, :lo12:k18_mmu_output
+    cmp     x20, x9
+    b.ne    .Lrebind_auth
+    adrp    x9, k18_vmio_hw_transport_state
+    add     x9, x9, :lo12:k18_vmio_hw_transport_state
+    cmp     x22, x9
+    b.ne    .Lrebind_auth
+    cmp     x21, #K18_PLATFORM_MAX_VIRTIO
+    b.hs    .Lrebind_auth
+    ldr     w10, [x22, #K18_VMIO_STATE_STATUS]
+    cbnz    w10, .Lrebind_auth
+    ldr     w10, [x22, #K18_VMIO_STATE_ERROR]
+    cbnz    w10, .Lrebind_auth
+    ldr     w10, [x22, #K18_VMIO_STATE_RESET_PROOF]
+    ldr     w11, =K18_VMIO_RESET_CONFIRMED
+    cmp     w10, w11
+    b.ne    .Lrebind_auth
+    ldr     x10, [x22, #K18_VMIO_STATE_PLATFORM_PROOF]
+    cmp     x10, x19
+    b.ne    .Lrebind_auth
+    ldr     x10, [x22, #K18_VMIO_STATE_MMU_PROOF]
+    cmp     x10, x20
+    b.ne    .Lrebind_auth
+    ldr     w10, [x22, #K18_VMIO_STATE_CANDIDATE]
+    cmp     w10, w21
+    b.ne    .Lrebind_auth
+    ldr     x10, [x22, #K18_VMIO_STATE_APERTURE]
+    cmp     x10, #K18_VMIO_HW_APERTURE
+    b.ne    .Lrebind_auth
+    mov     x0, x19
+    mov     x1, x20
+    mov     x2, x21
+    bl      .Lvalidate_proof
+    cbz     x1, .Lrebind_auth
+    mov     x23, x0
+    mov     x24, x1
+
+    adrp    x9, k18_vmio_hw_context
+    add     x9, x9, :lo12:k18_vmio_hw_context
+    ldr     x10, [x9, #K18_VMIO_HW_CTX_MAGIC_OFF]
+    ldr     x11, =K18_VMIO_HW_CTX_MAGIC
+    cmp     x10, x11
+    b.ne    .Lrebind_auth
+    ldp     x10, x11, [x9, #K18_VMIO_HW_CTX_PLATFORM]
+    cmp     x10, x19
+    b.ne    .Lrebind_auth
+    cmp     x11, x20
+    b.ne    .Lrebind_auth
+    ldr     w10, [x9, #K18_VMIO_HW_CTX_CANDIDATE]
+    cmp     w10, w21
+    b.ne    .Lrebind_auth
+    ldr     x10, [x9, #K18_VMIO_HW_CTX_BASE]
+    cmp     x10, x23
+    b.ne    .Lrebind_auth
+    ldr     w10, [x9, #K18_VMIO_HW_CTX_BYTES_OFF]
+    cmp     w10, w24
+    b.ne    .Lrebind_auth
+    ldr     x10, [x9, #K18_VMIO_HW_CTX_TRANSPORT]
+    cmp     x10, x22
+    b.ne    .Lrebind_auth
+
+    // Rebuild the canonical callbacks after validating the complete old
+    // identity. The transport bytes, especially RESET_PROOF, remain intact.
+    adrp    x10, k18_vmio_hw_ops
+    add     x10, x10, :lo12:k18_vmio_hw_ops
+    str     x9, [x10, #K18_VMIO_OPS_CTX]
+    adrp    x11, k18_virtio_mmio_hw_read32
+    add     x11, x11, :lo12:k18_virtio_mmio_hw_read32
+    str     x11, [x10, #K18_VMIO_OPS_READ32]
+    adrp    x11, k18_virtio_mmio_hw_write32
+    add     x11, x11, :lo12:k18_virtio_mmio_hw_write32
+    str     x11, [x10, #K18_VMIO_OPS_WRITE32]
+    adrp    x11, k18_virtio_mmio_hw_counter
+    add     x11, x11, :lo12:k18_virtio_mmio_hw_counter
+    str     x11, [x10, #K18_VMIO_OPS_COUNTER]
+    dmb     ishst
+    mov     x0, #K18_VMIO_HW_BIND_OK
+    mov     x1, x10
+    mov     x2, #K18_VMIO_HW_APERTURE
+    mov     x3, x9
+    b       .Lrebind_return
+.Lrebind_auth:
+    mov     x0, #K18_VMIO_HW_BIND_AUTH
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+.Lrebind_return:
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    ret
+.size k18_virtio_mmio_hw_rebind_after_reset, .-k18_virtio_mmio_hw_rebind_after_reset
+
 .type .Lclear_binding,%function
 .Lclear_binding:
     adrp    x9, k18_vmio_hw_transport_state

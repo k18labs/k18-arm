@@ -7,6 +7,9 @@
 #if defined(K18_SMP_PRODUCT_CANDIDATE) || defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE)
 #include "net_smp_product_abi.inc"
 #endif
+#ifdef K18_SMP_PRODUCT_ROUTE_CANDIDATE
+#include "net_smp_route_abi.inc"
+#endif
 
 .macro load_const reg, value
     movz    \reg, #((\value) & 0xffff)
@@ -117,6 +120,20 @@ k18_https_after_dhcp_ctx:
     bl      write_qemu_line
     cbnz    x0, .Lhttps_error_return
 .Lhttps_loop:
+#ifdef K18_NET_RECOVERY_TEST
+    // The test fixture writes this CPU0 mailbox through the local QEMU RSP.
+    // Only the disposable recovery manifest contains the symbol or branch.
+    adrp    x9, k18_net_recovery_test_request
+    add     x9, x9, :lo12:k18_net_recovery_test_request
+    ldar    w10, [x9]
+    cmp     w10, #1
+    b.ne    .Lhttps_no_test_recovery
+    stlr    wzr, [x9]
+    bl      .Lhttps_recover_runtime
+    cbnz    x0, .Lhttps_error_return
+    b       .Lhttps_loop
+.Lhttps_no_test_recovery:
+#endif
     bl      k18_clock_read
     mov     x20, x0
 #ifdef K18_SMP_CLIENT_TIMER_POLL
@@ -134,7 +151,44 @@ k18_https_after_dhcp_ctx:
     bl      k18_net_service_step_ctx
     cmp     x0, #K18_NET_SERVICE_BUSY
     b.eq    .Lhttps_service_busy
+    cbz     x0, .Lhttps_service_ok
+#ifdef K18_SMP_PRODUCT_ROUTE_CANDIDATE
+    cmp     x0, #K18_NET_SERVICE_RUNTIME
+    b.ne    .Lhttps_error_return
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    ldr     w10, [x9, #K18_NET_SMP_PRODUCT_WORKERS_OFF]
+    cmp     w10, #2
+    b.eq    .Lhttps_try_runtime_recovery
+    // Preserve a specific runtime failure such as a DHCP NAK on products
+    // without the two-worker recovery coordinator.
+    adrp    x9, k18_net_runtime_state
+    add     x9, x9, :lo12:k18_net_runtime_state
+    ldr     w10, [x9, #K18_NETRT_ST_ERROR]
+    cbz     w10, .Lhttps_error_return
+    mov     w0, w10
+    b       .Lhttps_error_return
+.Lhttps_try_runtime_recovery:
+    // Runtime errors caused by an earlier DHCP maintenance failure already
+    // disabled the device and attempted reset. Recovery is only valid while
+    // the live data path still owns a running, DRIVER_OK device.
+    adrp    x9, k18_net_runtime_state
+    add     x9, x9, :lo12:k18_net_runtime_state
+    ldr     w10, [x9, #K18_NETRT_ST_STATUS]
+    cmp     w10, #K18_NETRT_RUNNING
+    b.eq    1f
+    cmp     w10, #K18_NETRT_LEASE_BOUND
+    b.ne    .Lhttps_error_return
+1:  ldr     w10, [x9, #K18_NETRT_ST_DRIVER_OK]
+    cmp     w10, #1
+    b.ne    .Lhttps_error_return
+    bl      .Lhttps_recover_runtime
     cbnz    x0, .Lhttps_error_return
+    b       .Lhttps_loop
+#else
+    b       .Lhttps_error_return
+#endif
+.Lhttps_service_ok:
 
 #ifdef K18_SMP_PRODUCT_ROUTE_CANDIDATE
     // Worker frames share the runtime's sole TX descriptor. Drain after every
@@ -406,6 +460,82 @@ k18_https_after_dhcp_ctx:
     ldp     x29, x30, [sp], #80
     ret
 .size k18_https_after_dhcp_ctx, .-k18_https_after_dhcp_ctx
+
+#ifdef K18_SMP_PRODUCT_ROUTE_CANDIDATE
+.type .Lhttps_recover_runtime,%function
+.Lhttps_recover_runtime:
+    stp     x29, x30, [sp, #-32]!
+    mov     x29, sp
+    stp     x25, x26, [sp, #16]
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    ldr     x25, [x9, #K18_NET_SMP_PRODUCT_QGEN_OFF]
+    cbz     x25, .Lhttps_recovery_error
+    bl      k18_clock_read
+    mov     x1, x0
+    adrp    x0, k18_net_runtime_state
+    add     x0, x0, :lo12:k18_net_runtime_state
+    bl      k18_net_runtime_recover
+    cbnz    x0, .Lhttps_recovery_error
+    mov     x26, x1
+    mov     x0, x21
+    load_const x1, HTTPS_TICK_HZ_VALUE
+    bl      .Lhttps_zero_recovery_prefix
+    state_st x19, x21, HTTPS_TICK_HZ_VALUE
+    mov     x0, x21
+    load_const x9, HTTPS_STREAM
+    add     x0, x0, x9
+    bl      k18_tls13_stream_init
+    cbnz    x0, .Lhttps_recovery_error
+    mov     x0, x22
+    mov     x1, x23
+    mov     x2, x24
+    mov     x3, #K18_HTTPS_PORT
+    mov     x4, x19
+    bl      k18_net_service_init_ctx
+    cbnz    x0, .Lhttps_recovery_error
+    adrp    x9, k18_net_smp_product_config
+    add     x9, x9, :lo12:k18_net_smp_product_config
+    adrp    x10, k18_net_service_state
+    add     x10, x10, :lo12:k18_net_service_state
+    ldr     w11, [x10, #K18_NET_SERVICE_ST_LOCAL_IP]
+    str     w11, [x9, #K18_NET_SMP_ROUTE_CFG_IPV4]
+    mov     x0, x25
+    mov     x1, x26
+    bl      k18_net_smp_product_resume
+    cbnz    x0, .Lhttps_recovery_error
+    adrp    x9, k18_net_runtime_state
+    add     x9, x9, :lo12:k18_net_runtime_state
+    str     wzr, [x9, #K18_NETRT_ST_QUIESCE_RESET_RESULT]
+    str     wzr, [x9, #K18_NETRT_ST_QUIESCE_RESET_ATTEMPTED]
+    str     wzr, [x9, #K18_NETRT_ST_RECOVERY_LOCKED]
+    str     wzr, [x9, #K18_NETRT_ST_ERROR]
+    mov     x0, xzr
+    b       .Lhttps_recovery_return
+.Lhttps_recovery_error:
+    cbnz    x0, 1f
+    mov     x0, #K18_NETRT_ERR_STATE
+1:
+.Lhttps_recovery_return:
+    ldp     x25, x26, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+.size .Lhttps_recover_runtime, .-.Lhttps_recover_runtime
+
+.type .Lhttps_zero_recovery_prefix,%function
+.Lhttps_zero_recovery_prefix:
+    // Preserve tick frequency and immutable site descriptor at/after offset
+    // 240000; clear all old TLS, stream, request, response, and cursor bytes.
+    mov     x10, xzr
+.Lhttps_recovery_zero_loop:
+    cbz     x1, .Lhttps_recovery_zero_done
+    stp     xzr, xzr, [x0], #16
+    sub     x1, x1, #16
+    add     x10, x10, #16
+    b       .Lhttps_recovery_zero_loop
+.Lhttps_recovery_zero_done:
+    ret
+#endif
 
 .Lhttps_listening_marker:
     .ascii "K18 ARM HTTPS listening on port 443\r\n"

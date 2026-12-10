@@ -5,9 +5,16 @@
 
 .equ K18_NETRT_MAGIC,               0x3154524e38314b // K18NRT1
 .equ K18_NETRT_VERSION,             1
-.equ K18_NETRT_STATE_BYTES,         928
+.equ K18_NETRT_STATE_BYTES,         1072
 .equ K18_NETRT_MAX_TICK_HZ,         1000000000
 .equ K18_NETRT_MAX_STEP_BUDGET,     4096
+.equ K18_NETRT_RECOVERY_MAX_POLLS,  0x04000000
+// A boot retains at most 64 KiB of DMA pages: eight 4 KiB pages at startup
+// and eight for one replacement. Each epoch also retains 64 bytes of handles.
+.equ K18_NETRT_DMA_RECORDS_PER_EPOCH, 8
+.equ K18_NETRT_DMA_BANK_SHIFT,       6
+.equ K18_NETRT_DMA_BANK_BYTES,       (1 << K18_NETRT_DMA_BANK_SHIFT)
+.equ K18_NETRT_DMA_MAX_EPOCHS,       2
 
 #include "net_dhcp_abi.inc"
 
@@ -26,7 +33,7 @@
 .equ K18_NETRT_ST_LEASE,            72
 .equ K18_NETRT_ST_RX_QUEUE,         128
 .equ K18_NETRT_ST_TX_QUEUE,         152
-.equ K18_NETRT_ST_DMA_RECORDS,      176 // eight handles: six rings, RX and TX buffers
+.equ K18_NETRT_ST_DMA_RECORDS,      176 // active bank: six rings, RX and TX buffers
 .equ K18_NETRT_ST_QCFG,             240 // RX then TX, 32 bytes each
 .equ K18_NETRT_ST_RX_OWNERS,        304
 .equ K18_NETRT_ST_TX_OWNERS,        312
@@ -52,6 +59,9 @@
 .equ K18_NETRT_ST_ARP_ATTEMPTS,     900
 .equ K18_NETRT_ST_ARP_RETRY_AT,     904
 .equ K18_NETRT_ST_ARP_MAC,          912 // six validated octets and two zero bytes
+.equ K18_NETRT_ST_DMA_EPOCH,        920 // banks reserved this boot, including partial failures
+.equ K18_NETRT_ST_DMA_BANKS,        928 // boot-lifetime handles, indexed by epoch minus one
+.equ K18_NETRT_ST_RECOVERY_LOCKED,  1056 // fail-closed latch, cleared after worker resume
 .equ K18_NETRT_ARP_MAX_ATTEMPTS,    3
 
 .equ K18_NETRT_RX_OUT_BYTES,        16
@@ -63,8 +73,17 @@
 // physical counter sample, refreshes the lease snapshot, and
 // quiesces networking one tick_hz second before expiry. Every terminal
 // network-service failure attempts one bounded whole-device reset because RX
-// remains device-owned even when TX is idle. DMA state is never reclaimed or
-// restarted after that reset attempt.
+// remains device-owned even when TX is idle. DMA allocations remain pinned
+// for the remainder of the boot, including after a confirmed device reset.
+// k18_net_runtime_attach_epoch(runtime) is a CPU0-only internal operation.
+// Startup enters in PROOF_READY. Replacement enters in DISABLED after the
+// caller confirms quiescence and records a successful whole-device reset.
+// The caller owns runtime status and reset bookkeeping across attachment.
+// k18_net_runtime_recover(runtime, now) is product-only: it closes and proves
+// the two-worker route, confirms one whole-device reset, rekeys the dispatcher,
+// allocates the sole replacement DMA bank, and polls DHCP to a matching ACK.
+// It returns with product admission still closed; the HTTPS owner must rebuild
+// singleton service/TLS state and call product_resume(old_qgen,new_qgen).
 // k18_net_runtime_tx_submit(runtime, frame, bytes, now) rejects output at the
 // same cutoff; the queue publication guard uses the refreshed absolute cutoff.
 // k18_net_runtime_dhcp_input(runtime, payload, bytes, now, source) consumes a
@@ -88,6 +107,7 @@
 .equ K18_NETRT_DISABLED,            2
 .equ K18_NETRT_RUNNING,             3
 .equ K18_NETRT_LEASE_BOUND,         4
+.equ K18_NETRT_RECOVERING,          5
 
 .equ K18_NETRT_OK,                  0
 .equ K18_NETRT_ERR_ARGUMENT,        1
@@ -109,6 +129,7 @@
 .equ K18_NETRT_RX_EMPTY,             17
 .equ K18_NETRT_ERR_BUSY,            18
 .equ K18_NETRT_TX_DEFERRED,         19
+.equ K18_NETRT_ERR_RECOVERY,        20
 
 // IPv6 service only: tx_ready(runtime, now) samples lease validity and reaps
 // one validated completion. OK reserves the only slot until a submit within
@@ -117,8 +138,20 @@
 // additional aligned cutoff tick. At that cutoff it returns TX_DEFERRED
 // after rolling back the unpublished descriptor and page ownership.
 
-.if (K18_NETRT_ST_ARP_MAC + 8) > K18_NETRT_STATE_BYTES
+.if (K18_NETRT_ST_DMA_BANKS + K18_NETRT_DMA_MAX_EPOCHS * K18_NETRT_DMA_BANK_BYTES) > K18_NETRT_STATE_BYTES
 .error "K18 runtime state allocation does not cover its highest ABI field"
+.endif
+.if (K18_NETRT_ST_RECOVERY_LOCKED + 8) > K18_NETRT_STATE_BYTES
+.error "K18 runtime state allocation does not cover recovery failure latch"
+.endif
+.if (K18_NETRT_DMA_RECORDS_PER_EPOCH * 8) != K18_NETRT_DMA_BANK_BYTES
+.error "K18 DMA bank must hold exactly one handle per epoch record"
+.endif
+.if ((K18_NETRT_ST_DMA_EPOCH + 4) > K18_NETRT_ST_DMA_BANKS) || ((K18_NETRT_ST_DMA_RECORDS + K18_NETRT_DMA_BANK_BYTES) > K18_NETRT_ST_QCFG)
+.error "K18 DMA epoch state overlaps adjacent runtime fields"
+.endif
+.if (K18_NETRT_STATE_BYTES & 15) != 0
+.error "K18 runtime state size must permit 16-byte clearing"
 .endif
 .if (K18_NETRT_ST_DHCP_PAYLOAD + K18_NETRT_ST_DHCP_PAYLOAD_BYTES) > K18_NETRT_ST_RX_BORROW_ACTIVE
 .error "K18 DHCP staging buffer overlaps RX borrow metadata"

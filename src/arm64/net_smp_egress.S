@@ -2,9 +2,10 @@
 // Modified by K18 ARM contributors in 2026.
 // CPU0-only dispatcher egress drain with retained TX backpressure.
 #include "net_smp_egress_abi.inc"
+#if defined(K18_SMP_PRODUCT_CANDIDATE) || defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE)
+#include "net_smp_product_abi.inc"
+#endif
 
-.equ K18_NET_SMP_EGRESS_PENDING_RESULT, 48
-.equ K18_NET_SMP_EGRESS_RELEASE_PENDING, 2
 .if K18_NET_SMP_EGRESS_PENDING_RESULT + 4 > K18_NET_SMP_EGRESS_PENDING_BYTES
 .error "egress pending record does not cover its terminal result"
 .endif
@@ -230,6 +231,221 @@ k18_net_smp_cpu0_drain_tx:
     ldp     x29, x30, [sp], #64
     ret
 .size k18_net_smp_cpu0_drain_tx, .-k18_net_smp_cpu0_drain_tx
+
+#if defined(K18_SMP_PRODUCT_CANDIDATE) || defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE)
+// Recovery-only egress disposition. After admission closes, CPU0 remains the
+// sole consumer while workers finish old turns. One call handles at most one slab.
+.global k18_net_smp_cpu0_discard_tx
+.type k18_net_smp_cpu0_discard_tx,%function
+k18_net_smp_cpu0_discard_tx:
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x19, x0                 // worker
+    mov     x20, x1                 // queue generation
+    cmp     x19, #K18_DISPATCH_MAX_WORKERS
+    b.hs    .Ldiscard_argument
+    cbz     x20, .Ldiscard_argument
+    k18_require_cpu0 .Ldiscard_not_cpu0
+
+    adrp    x22, k18_smp_dispatch_state
+    add     x22, x22, :lo12:k18_smp_dispatch_state
+    ldar    x9, [x22]
+    ldr     x10, =K18_DISPATCH_MAGIC
+    cmp     x9, x10
+    b.ne    .Ldiscard_state
+    ldr     w9, [x22, #K18_DISPATCH_VERSION_OFF]
+    cmp     w9, #K18_DISPATCH_VERSION
+    b.ne    .Ldiscard_state
+    ldr     w9, [x22, #K18_DISPATCH_WORKER_COUNT_OFF]
+    cmp     w9, #K18_DISPATCH_MAX_WORKERS
+    b.ne    .Ldiscard_state
+    ldr     w9, [x22, #K18_DISPATCH_STATUS_OFF]
+    cmp     w9, #1
+    b.ne    .Ldiscard_state
+    ldr     x9, [x22, #K18_DISPATCH_GENERATION_OFF]
+    cmp     x9, x20
+    b.ne    .Ldiscard_stale
+    add     x9, x22, #K18_DISPATCH_INGRESS_CLOSED_OFF
+    ldar    w9, [x9]
+    cmp     w9, #1
+    b.ne    .Ldiscard_state
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    ldr     x10, [x9, #K18_NET_SMP_PRODUCT_MAGIC_OFF]
+    ldr     x11, =K18_NET_SMP_PRODUCT_MAGIC
+    cmp     x10, x11
+    b.ne    .Ldiscard_state
+    ldr     w10, [x9, #K18_NET_SMP_PRODUCT_VERSION_OFF]
+    cmp     w10, #K18_NET_SMP_PRODUCT_VERSION
+    b.ne    .Ldiscard_state
+    ldr     x10, [x9, #K18_NET_SMP_PRODUCT_QGEN_OFF]
+    cmp     x10, x20
+    b.ne    .Ldiscard_stale
+    add     x9, x9, #K18_NET_SMP_PRODUCT_CLOSED_OFF
+    ldar    w9, [x9]
+    cmp     w9, #1
+    b.ne    .Ldiscard_state
+
+    adrp    x21, k18_net_smp_egress_pending
+    add     x21, x21, :lo12:k18_net_smp_egress_pending
+    add     x21, x21, x19, lsl #6
+    ldr     w9, [x21, #K18_NET_SMP_EGRESS_PENDING_POISON]
+    cbnz    w9, .Ldiscard_state
+    ldar    w9, [x21]
+    cmp     w9, #1
+    b.eq    .Ldiscard_validate
+    cmp     w9, #K18_NET_SMP_EGRESS_RELEASE_PENDING
+    b.eq    .Ldiscard_validate
+    cbnz    w9, .Ldiscard_state
+
+    // If no CPU-owned slab is pending, dequeue no more than one descriptor.
+    // Publish a reservation first so a fault after dequeue cannot make an
+    // owned slab invisible to the quiescence validator.
+    mov     w9, #K18_NET_SMP_EGRESS_RESERVED
+    stlr    w9, [x21, #K18_NET_SMP_EGRESS_PENDING_VALID]
+    mov     x0, x22
+    mov     x1, x19
+    mov     x2, x20
+    bl      k18_smp_dispatch_take_tx
+    cbz     x0, .Ldiscard_save
+    cmp     x0, #K18_DISPATCH_EMPTY
+    b.eq    .Ldiscard_no_entry
+    b       .Ldiscard_dequeue_error
+.Ldiscard_save:
+    str     x20, [x21, #K18_NET_SMP_EGRESS_PENDING_QGEN]
+    str     x1, [x21, #K18_NET_SMP_EGRESS_PENDING_SLAB]
+    str     w2, [x21, #K18_NET_SMP_EGRESS_PENDING_LENGTH]
+    str     w3, [x21, #K18_NET_SMP_EGRESS_PENDING_SLOT]
+    str     x4, [x21, #K18_NET_SMP_EGRESS_PENDING_CLIENT_GEN]
+    str     w5, [x21, #K18_NET_SMP_EGRESS_PENDING_CLIENT_SLOT]
+    str     w19, [x21, #K18_NET_SMP_EGRESS_PENDING_WORKER]
+    str     wzr, [x21, #K18_NET_SMP_EGRESS_PENDING_RESULT]
+    mov     w9, #1
+    stlr    w9, [x21, #K18_NET_SMP_EGRESS_PENDING_VALID]
+
+.Ldiscard_validate:
+    // Recompute and validate the exact saved DMA-independent slab lease.
+    ldr     x9, [x21, #K18_NET_SMP_EGRESS_PENDING_QGEN]
+    cmp     x9, x20
+    b.ne    .Ldiscard_poison
+    ldr     w9, [x21, #K18_NET_SMP_EGRESS_PENDING_WORKER]
+    cmp     w9, w19
+    b.ne    .Ldiscard_poison
+    ldr     w9, [x21, #K18_NET_SMP_EGRESS_PENDING_SLOT]
+    cmp     w9, #K18_DISPATCH_WORKER_SLOTS
+    b.hs    .Ldiscard_poison
+    ldr     w10, [x21, #K18_NET_SMP_EGRESS_PENDING_CLIENT_SLOT]
+    cmp     w10, #K18_DISPATCH_MAX_CLIENTS
+    b.hs    .Ldiscard_poison
+    ldr     x10, [x21, #K18_NET_SMP_EGRESS_PENDING_CLIENT_GEN]
+    cbz     x10, .Ldiscard_poison
+    adrp    x11, k18_smp_dispatch_egress_frames
+    add     x11, x11, :lo12:k18_smp_dispatch_egress_frames
+    mov     x12, #K18_DISPATCH_WORKER_FRAME_BYTES
+    madd    x11, x19, x12, x11
+    mov     x12, #K18_DISPATCH_FRAME_STRIDE
+    madd    x11, x9, x12, x11
+    ldr     x12, [x21, #K18_NET_SMP_EGRESS_PENDING_SLAB]
+    cmp     x12, x11
+    b.ne    .Ldiscard_poison
+    ldr     w11, [x21, #K18_NET_SMP_EGRESS_PENDING_LENGTH]
+    cmp     w11, #K18_DISPATCH_FRAME_MIN
+    b.lo    .Ldiscard_poison
+    cmp     w11, #K18_DISPATCH_MAX_FRAME_BYTES
+    b.hi    .Ldiscard_poison
+    mov     x0, x22
+    mov     x1, x19
+    mov     x2, x20
+    ldr     w3, [x21, #K18_NET_SMP_EGRESS_PENDING_SLOT]
+    ldr     x4, [x21, #K18_NET_SMP_EGRESS_PENDING_CLIENT_GEN]
+    ldr     w5, [x21, #K18_NET_SMP_EGRESS_PENDING_CLIENT_SLOT]
+    ldr     w6, [x21, #K18_NET_SMP_EGRESS_PENDING_LENGTH]
+    ldr     x7, [x21, #K18_NET_SMP_EGRESS_PENDING_SLAB]
+    bl      k18_smp_dispatch_validate_tx_lease
+    cbnz    x0, .Ldiscard_poison
+
+    // A pending nonrelease frame was never copied to runtime. Publish a
+    // release-only record before dropping it; retries cannot send it later.
+    ldar    w9, [x21]
+    cmp     w9, #K18_NET_SMP_EGRESS_RELEASE_PENDING
+    b.eq    .Ldiscard_release_saved
+    ldr     w9, [x21, #K18_NET_SMP_EGRESS_PENDING_RESULT]
+    cmp     w9, #0
+    b.ne    .Ldiscard_poison
+    mov     w9, #K18_NET_SMP_EGRESS_RECOVERY_DROP
+    str     w9, [x21, #K18_NET_SMP_EGRESS_PENDING_RESULT]
+    mov     w9, #K18_NET_SMP_EGRESS_RELEASE_PENDING
+    stlr    w9, [x21, #K18_NET_SMP_EGRESS_PENDING_VALID]
+
+.Ldiscard_release_saved:
+    ldr     w9, [x21, #K18_NET_SMP_EGRESS_PENDING_RESULT]
+    cmp     w9, #K18_NET_SMP_EGRESS_RECOVERY_DROP
+    b.eq    .Ldiscard_release_dropped
+    cmp     w9, #K18_NET_SMP_EGRESS_STATE
+    b.eq    .Ldiscard_release_dropped
+    cmp     w9, #K18_NET_SMP_EGRESS_RUNTIME
+    b.eq    .Ldiscard_release_dropped
+    cmp     w9, #K18_NET_SMP_EGRESS_STALE
+    b.eq    .Ldiscard_release_dropped
+    cbnz    w9, .Ldiscard_state
+    mov     x5, #K18_DISPATCH_RELEASE_SENT
+    b       .Ldiscard_release
+.Ldiscard_release_dropped:
+    mov     x5, #K18_DISPATCH_RELEASE_DROPPED
+.Ldiscard_release:
+    mov     x0, x22
+    mov     x1, x19
+    mov     x2, x20
+    ldr     w3, [x21, #K18_NET_SMP_EGRESS_PENDING_SLOT]
+    ldr     x4, [x21, #K18_NET_SMP_EGRESS_PENDING_CLIENT_GEN]
+    ldr     w7, [x21, #K18_NET_SMP_EGRESS_PENDING_CLIENT_SLOT]
+    bl      k18_smp_dispatch_release_tx
+    cmp     x0, #K18_DISPATCH_BUSY
+    b.eq    .Ldiscard_busy
+    cbnz    x0, .Ldiscard_poison
+    str     wzr, [x21, #K18_NET_SMP_EGRESS_PENDING_RESULT]
+    stlr    wzr, [x21, #K18_NET_SMP_EGRESS_PENDING_VALID]
+    mov     x0, #K18_NET_SMP_EGRESS_OK
+    b       .Ldiscard_return
+.Ldiscard_no_entry:
+    stlr    wzr, [x21, #K18_NET_SMP_EGRESS_PENDING_VALID]
+    mov     x0, #K18_NET_SMP_EGRESS_EMPTY
+    b       .Ldiscard_return
+.Ldiscard_dequeue_error:
+    mov     w9, #1
+    str     w9, [x21, #K18_NET_SMP_EGRESS_PENDING_POISON]
+    mov     x0, #K18_NET_SMP_EGRESS_DISPATCH
+    b       .Ldiscard_return
+.Ldiscard_busy:
+    mov     x0, #K18_NET_SMP_EGRESS_BUSY
+    b       .Ldiscard_return
+.Ldiscard_poison:
+    mov     w9, #1
+    str     w9, [x21, #K18_NET_SMP_EGRESS_PENDING_POISON]
+    mov     x0, #K18_NET_SMP_EGRESS_STATE
+    b       .Ldiscard_return
+.Ldiscard_state:
+    mov     x0, #K18_NET_SMP_EGRESS_STATE
+    b       .Ldiscard_return
+.Ldiscard_stale:
+    mov     x0, #K18_NET_SMP_EGRESS_STALE
+    b       .Ldiscard_return
+.Ldiscard_argument:
+    mov     x0, #K18_NET_SMP_EGRESS_ARGUMENT
+    b       .Ldiscard_return
+.Ldiscard_not_cpu0:
+    mov     x0, #K18_NET_SMP_EGRESS_NOT_CPU0
+.Ldiscard_return:
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    ret
+.size k18_net_smp_cpu0_discard_tx, .-k18_net_smp_cpu0_discard_tx
+#endif
 
 .section .bss.net_smp_egress,"aw",%nobits
 .balign 64

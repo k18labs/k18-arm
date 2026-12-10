@@ -69,6 +69,7 @@ k18_net_smp_product_init:
     str     wzr, [x22, #K18_NET_SMP_PRODUCT_WORKERS_OFF]
     str     x21, [x22, #K18_NET_SMP_PRODUCT_QGEN_OFF]
     str     wzr, [x22, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    str     xzr, [x22, #K18_NET_SMP_PRODUCT_PAUSE_TOKEN_OFF]
     str     wzr, [x22, #K18_NET_SMP_PRODUCT_SLOT0_OFF]
     str     wzr, [x22, #K18_NET_SMP_PRODUCT_SLOT1_OFF]
 
@@ -500,6 +501,240 @@ k18_net_smp_product_drain_tx:
     ldp     x29, x30, [sp], #48
     ret
 .size k18_net_smp_product_drain_tx, .-k18_net_smp_product_drain_tx
+
+#if defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) && defined(K18_SMP_WORKER_ASSIGNMENT)
+// CPU0 owns the barrier and the egress consumer for both workers. Discard
+// while waiting as well as after ACK: a full egress stream can otherwise
+// prevent its worker from finishing the turn that returns its client lease.
+.global k18_net_smp_product_pause
+.type k18_net_smp_product_pause,%function
+k18_net_smp_product_pause:
+    stp     x29, x30, [sp, #-80]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    str     x25, [sp, #64]
+    mov     x19, x0
+    bl      k18_net_smp_product_close_admission
+    cbnz    x0, .Lproduct_pause_return
+    bl      .Lproduct_recovery_slots
+    cbnz    x0, .Lproduct_pause_return
+    mov     x20, x1
+    mov     x21, x2
+    mov     x0, x20
+    mov     x1, x19
+    bl      k18_smp_worker_sched_pause_request
+    cbnz    x0, .Lproduct_pause_fatal
+    mov     x0, x21
+    mov     x1, x19
+    bl      k18_smp_worker_sched_pause_request
+    cbnz    x0, .Lproduct_pause_fatal
+
+    // Limit the wait to 100 ms and an independent fixed number of rounds
+    // even if the architectural counter fails to advance.
+    mrs     x22, cntfrq_el0
+    mov     x9, #10
+    udiv    x22, x22, x9
+    cbz     x22, .Lproduct_pause_fatal
+    mrs     x23, cntvct_el0
+    mov     x24, #K18_NET_SMP_PRODUCT_PAUSE_MAX_ROUNDS
+.Lproduct_pause_turn:
+    mov     x0, x19
+    bl      k18_net_smp_cpu0_retry_pin
+    cbz     x0, 1f
+    cmp     x0, #K18_NET_CLIENT_BUSY
+    b.ne    .Lproduct_pause_fatal
+1:  mov     x25, xzr
+.Lproduct_pause_discard:
+    mov     x0, x25
+    mov     x1, x19
+    bl      k18_net_smp_cpu0_discard_tx
+    cmp     x0, #K18_NET_SMP_EGRESS_BUSY
+    b.hi    .Lproduct_pause_fatal
+    add     x25, x25, #1
+    cmp     x25, #K18_DISPATCH_MAX_WORKERS
+    b.lo    .Lproduct_pause_discard
+
+    mov     x0, x20
+    mov     x1, x19
+    bl      k18_smp_worker_sched_pause_poll
+    cmp     x0, #K18_SMP_WORKER_PAUSE_BUSY
+    b.eq    .Lproduct_pause_retry
+    cbnz    x0, .Lproduct_pause_fatal
+    mov     x0, x21
+    mov     x1, x19
+    bl      k18_smp_worker_sched_pause_poll
+    cmp     x0, #K18_SMP_WORKER_PAUSE_BUSY
+    b.eq    .Lproduct_pause_retry
+    cbnz    x0, .Lproduct_pause_fatal
+
+    // This independently rechecks dispatcher/slabs, the bridge pin, and
+    // both client leases under the manager lock before retiring staged TX.
+    mov     x0, x19
+    bl      k18_net_client_prepare_abort_epoch
+    cbz     x0, .Lproduct_pause_success
+    cmp     x0, #K18_NET_CLIENT_BUSY
+    b.ne    .Lproduct_pause_fatal
+.Lproduct_pause_retry:
+    subs    x24, x24, #1
+    b.eq    .Lproduct_pause_timeout
+    mrs     x9, cntvct_el0
+    sub     x9, x9, x23
+    cmp     x9, x22
+    b.hs    .Lproduct_pause_timeout
+    yield
+    b       .Lproduct_pause_turn
+.Lproduct_pause_success:
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    add     x9, x9, #K18_NET_SMP_PRODUCT_PAUSE_TOKEN_OFF
+    stlr    x19, [x9]
+    b       .Lproduct_pause_return
+.Lproduct_pause_timeout:
+    mov     x0, #K18_NET_SMP_PRODUCT_TIMEOUT
+    b       .Lproduct_pause_return
+.Lproduct_pause_fatal:
+    mov     x0, #K18_NET_SMP_PRODUCT_FATAL
+.Lproduct_pause_return:
+    ldr     x25, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+.size k18_net_smp_product_pause, .-k18_net_smp_product_pause
+
+// Validate the strict routed product's two recorded worker slots against
+// the tagged assignments. Caller has already authenticated CPU0.
+.Lproduct_recovery_slots:
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    ldr     w10, [x9, #K18_NET_SMP_PRODUCT_WORKERS_OFF]
+    cmp     w10, #K18_DISPATCH_MAX_WORKERS
+    b.ne    .Lproduct_bad_slots
+    ldp     w1, w2, [x9, #K18_NET_SMP_PRODUCT_SLOT0_OFF]
+    cbz     w1, .Lproduct_bad_slots
+    cbz     w2, .Lproduct_bad_slots
+    adrp    x9, k18_smp_state
+    add     x9, x9, :lo12:k18_smp_state
+    ldr     w10, [x9, #K18_SMP_CPU_COUNT_OFFSET]
+    cmp     w10, #K18_SMP_MAX_CPUS
+    b.hi    .Lproduct_bad_slots
+    cmp     w1, w10
+    b.hs    .Lproduct_bad_slots
+    cmp     w2, w10
+    b.hs    .Lproduct_bad_slots
+    ldr     w11, =K18_SMP_WORKER_ASSIGN_TAG_VALUE
+    add     x9, x9, #K18_SMP_CPUS_OFFSET + K18_SMP_CPU_WORKER_ASSIGN
+    add     x10, x9, x1, lsl #7
+    ldar    w10, [x10]
+    orr     w12, w11, #1
+    cmp     w10, w12
+    b.ne    .Lproduct_bad_slots
+    add     x10, x9, x2, lsl #7
+    ldar    w10, [x10]
+    orr     w12, w11, #2
+    cmp     w10, w12
+    b.ne    .Lproduct_bad_slots
+    mov     x0, #K18_NET_SMP_PRODUCT_OK
+    ret
+.Lproduct_bad_slots:
+    mov     x0, #K18_NET_SMP_PRODUCT_FATAL
+    ret
+
+.global k18_net_smp_product_rekey
+.type k18_net_smp_product_rekey,%function
+k18_net_smp_product_rekey:
+    stp     x19, x30, [sp, #-16]!
+    k18_require_cpu0 .Lproduct_rekey_fatal
+    mov     x19, x0
+    cbz     x19, .Lproduct_rekey_fatal
+    cmn     x19, #1                 // fail before clearing clients on wrap
+    b.eq    .Lproduct_rekey_fatal
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    add     x9, x9, #K18_NET_SMP_PRODUCT_PAUSE_TOKEN_OFF
+    ldar    x9, [x9]
+    cmp     x9, x19
+    b.ne    .Lproduct_rekey_fatal
+    bl      k18_net_client_abort_epoch
+    cbnz    x0, .Lproduct_rekey_fatal
+    mov     x0, x19
+    bl      k18_smp_dispatch_rekey
+    cbnz    x0, .Lproduct_rekey_fatal
+    ldp     x19, x30, [sp], #16
+    ret
+.Lproduct_rekey_fatal:
+    mov     x0, #K18_NET_SMP_PRODUCT_FATAL
+    mov     x1, xzr
+    ldp     x19, x30, [sp], #16
+    ret
+.size k18_net_smp_product_rekey, .-k18_net_smp_product_rekey
+
+.global k18_net_smp_product_resume
+.type k18_net_smp_product_resume,%function
+k18_net_smp_product_resume:
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    str     x23, [sp, #48]
+    mov     x19, x0
+    mov     x20, x1
+    k18_require_cpu0 .Lproduct_resume_fatal
+    adrp    x23, k18_net_smp_product_state
+    add     x23, x23, :lo12:k18_net_smp_product_state
+    add     x9, x23, #K18_NET_SMP_PRODUCT_PAUSE_TOKEN_OFF
+    ldar    x9, [x9]
+    cmp     x9, x19
+    b.ne    .Lproduct_resume_fatal
+    mov     x0, x20
+    bl      k18_smp_dispatch_validate_quiescent
+    cbnz    x0, .Lproduct_resume_fatal
+    bl      .Lproduct_recovery_slots
+    cbnz    x0, .Lproduct_resume_fatal
+    mov     x21, x1
+    mov     x22, x2
+    // Preflight both before unblocking either on a stale token or binding.
+    mov     x0, x21
+    mov     x1, x19
+    mov     x2, x20
+    bl      k18_smp_worker_sched_resume_check
+    cbnz    x0, .Lproduct_resume_fatal
+    mov     x0, x22
+    mov     x1, x19
+    mov     x2, x20
+    bl      k18_smp_worker_sched_resume_check
+    cbnz    x0, .Lproduct_resume_fatal
+    mov     x0, x21
+    mov     x1, x19
+    mov     x2, x20
+    bl      k18_smp_worker_sched_resume
+    cbnz    x0, .Lproduct_resume_fatal
+    mov     x0, x22
+    mov     x1, x19
+    mov     x2, x20
+    bl      k18_smp_worker_sched_resume
+    cbnz    x0, .Lproduct_resume_fatal
+    str     xzr, [x23, #K18_NET_SMP_PRODUCT_PAUSE_TOKEN_OFF]
+    adrp    x9, k18_smp_dispatch_state
+    add     x9, x9, :lo12:k18_smp_dispatch_state
+    add     x9, x9, #K18_DISPATCH_INGRESS_CLOSED_OFF
+    stlr    wzr, [x9]
+    add     x9, x23, #K18_NET_SMP_PRODUCT_CLOSED_OFF
+    stlr    wzr, [x9]
+    b       .Lproduct_resume_return
+.Lproduct_resume_fatal:
+    mov     x0, #K18_NET_SMP_PRODUCT_FATAL
+.Lproduct_resume_return:
+    ldr     x23, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    ret
+.size k18_net_smp_product_resume, .-k18_net_smp_product_resume
+#endif
 
 .section .bss.net_smp_product,"aw",%nobits
 .balign 64

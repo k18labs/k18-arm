@@ -51,7 +51,7 @@ def options(data):
     raise RuntimeError("malformed guest DHCP options")
 
 
-def request(frame):
+def request(frame, *, guest_address=GUEST):
     """Return validated request class and payload, or None for non-DHCP frames."""
     if len(frame) < 42 or frame[12:14] != b"\x08\x00":
         return None
@@ -79,9 +79,9 @@ def request(frame):
             and packet[10:12] == b"\x80\x00"):
         if msg == b"\x01" and 50 not in values and 54 not in values:
             return "discover", packet
-        if msg == b"\x03" and values.get(50) == GUEST and values.get(54) == PRIMARY:
+        if msg == b"\x03" and values.get(50) == guest_address and values.get(54) == PRIMARY:
             return "acquire request", packet
-    if (msg == b"\x03" and src == address == GUEST and 50 not in values and 54 not in values
+    if (msg == b"\x03" and src == address == guest_address and 50 not in values and 54 not in values
             and packet[10:12] == bytes(2)):
         if frame[:6] == PRIMARY_MAC and dst == PRIMARY:
             return "renew request", packet
@@ -90,11 +90,11 @@ def request(frame):
     raise RuntimeError("incorrect addressing or DHCP options in guest request")
 
 
-def reply(packet, message, lease, server=PRIMARY, *, broadcast=False):
+def reply(packet, message, lease, server=PRIMARY, *, broadcast=False, guest_address=GUEST):
     bootp = bytearray(240)
     bootp[:12] = b"\x02" + packet[1:12]
     if message != 6:
-        bootp[16:20] = GUEST
+        bootp[16:20] = guest_address
     bootp[28:34] = GUEST_MAC
     bootp[236:240] = COOKIE
     bootp.extend(bytes((53, 1, message, 54, 4)) + server)
@@ -105,7 +105,7 @@ def reply(packet, message, lease, server=PRIMARY, *, broadcast=False):
             bootp.extend(bytes((tag, 4)) + value)
     bootp.append(255)
     bootp.extend(bytes(max(0, 300 - len(bootp))))
-    dst = BROADCAST if broadcast else GUEST
+    dst = BROADCAST if broadcast else guest_address
     dst_mac = BROADCAST_MAC if broadcast else GUEST_MAC
     src_mac = PRIMARY_MAC if server == PRIMARY else ALT_MAC
     length = len(bootp) + 8
@@ -118,7 +118,7 @@ def reply(packet, message, lease, server=PRIMARY, *, broadcast=False):
 
 
 @contextmanager
-def tap():
+def tap(*, guest_addresses=(GUEST,)):
     # Linux if_tun.h: TUNSETIFF, IFF_TAP | IFF_NO_PI. The caller enters an
     # unshared network namespace before opening the endpoint.
     import fcntl
@@ -130,12 +130,14 @@ def tap():
             ("link", "set", "dev", "k18-tap", "addrgenmode", "none"),
             ("link", "set", "dev", "k18-tap", "address", TAP_MAC.hex(":"), "up"),
             ("address", "add", "192.0.2.1/24", "dev", "k18-tap"),
-            # The fixture already knows this VM's assigned address and MAC.
-            # This does not populate the guest's separate T1 ARP cache.
-            ("neigh", "replace", "192.0.2.15", "lladdr", GUEST_MAC.hex(":"),
-             "nud", "permanent", "dev", "k18-tap"),
         ):
             subprocess.run(("ip", *arguments), check=True, timeout=5)
+        # The fixture already knows this VM's addresses and MAC.
+        # This does not populate the guest's separate T1 ARP cache.
+        for address in guest_addresses:
+            subprocess.run(("ip", "neigh", "replace", socket.inet_ntoa(address), "lladdr",
+                            GUEST_MAC.hex(":"), "nud", "permanent", "dev", "k18-tap"),
+                           check=True, timeout=5)
         yield fd
     finally:
         os.close(fd)

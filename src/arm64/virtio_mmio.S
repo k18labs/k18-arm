@@ -33,6 +33,20 @@ k18_virtio_mmio_init:
     orr     x23, x23, #K18_VMIO_FEATURE_VERSION_1
     mov     x24, x5                    // timeout delta
     mov     x25, x6                    // authorization context
+    // Preserve the one-shot proof that k18_virtio_mmio_reset observed STATUS=0.
+    // Fresh BSS and ordinary reinitialization both take the normal reset path.
+    str     wzr, [sp, #96]
+    ldr     w9, [x19, #K18_VMIO_STATE_RESET_PROOF]
+    ldr     w10, =K18_VMIO_RESET_CONFIRMED
+    cmp     w9, w10
+    b.ne    .Lvmio_no_reset_proof
+    ldr     w9, [x19, #K18_VMIO_STATE_STATUS]
+    cbnz    w9, .Lvmio_no_reset_proof
+    ldr     w9, [x19, #K18_VMIO_STATE_ERROR]
+    cbnz    w9, .Lvmio_no_reset_proof
+    mov     w9, #1
+    str     w9, [sp, #96]
+.Lvmio_no_reset_proof:
     mov     x0, x19
     mov     x1, #K18_VMIO_STATE_BYTES
     bl      .Lzero_bytes
@@ -68,6 +82,18 @@ k18_virtio_mmio_init:
     str     x20, [x19, #K18_VMIO_STATE_OPS]
     str     x21, [x19, #K18_VMIO_STATE_APERTURE]
 
+    // A caller may carry the exact successful reset proof from the explicit
+    // reset API. Re-read STATUS through the newly validated backend before
+    // skipping a second reset; otherwise do the ordinary bounded reset.
+    ldr     w9, [sp, #96]
+    cbz     w9, .Lvmio_init_reset
+    mov     x0, x20
+    mov     w1, #K18_VMIO_REG_STATUS
+    bl      .Lread32
+    cbnz    x1, .Lvmio_reset_proof_backend
+    cbnz    w0, .Lvmio_reset_proof_invalid
+    b       .Lreset_done
+.Lvmio_init_reset:
     // Device reset: a bounded timer deadline and an independent poll cap.
     mov     x0, x20
     ldr     x9, [x20, #K18_VMIO_OPS_CTX]
@@ -218,6 +244,7 @@ k18_virtio_mmio_init:
     b       .Lvmio_status
 .Lvmio_features_accepted:
     str     w0, [x19, #K18_VMIO_STATE_STATUS]
+    str     wzr, [x19, #K18_VMIO_STATE_RESET_PROOF]
     mov     x0, #K18_VMIO_OK
     b       .Lvmio_done
 
@@ -251,6 +278,20 @@ k18_virtio_mmio_init:
     bl      .Lzero_bytes
     str     w27, [x19, #K18_VMIO_STATE_ERROR]
     mov     x0, x27
+    b       .Lvmio_done
+.Lvmio_reset_proof_invalid:
+    // The explicit reset result no longer matches hardware STATUS. Fail the
+    // init attempt without issuing an additional reset write.
+    mov     w28, #K18_VMIO_ERR_STATUS
+    b       .Lvmio_reset_proof_no_write
+.Lvmio_reset_proof_backend:
+    mov     w28, #K18_VMIO_ERR_BACKEND
+.Lvmio_reset_proof_no_write:
+    mov     x0, x19
+    mov     x1, #K18_VMIO_STATE_BYTES
+    bl      .Lzero_bytes
+    str     w28, [x19, #K18_VMIO_STATE_ERROR]
+    mov     x0, x28
 .Lvmio_done:
     ldp     x27, x28, [sp, #80]
     ldp     x25, x26, [sp, #64]
@@ -291,6 +332,7 @@ k18_virtio_mmio_reset:
     cmp     w9, #(K18_VMIO_STATUS_ACK | K18_VMIO_STATUS_DRIVER | K18_VMIO_STATUS_FEATURES_OK | K18_VMIO_STATUS_DRIVER_OK)
     b.ne    .Lreset_api_state_error
 .Lreset_api_state_ready:
+    str     wzr, [x19, #K18_VMIO_STATE_RESET_PROOF]
     ldr     x9, [x19, #K18_VMIO_STATE_APERTURE]
     cmp     x9, #(K18_VMIO_REG_STATUS+4)
     b.lo    .Lreset_api_arg_error
@@ -356,6 +398,8 @@ k18_virtio_mmio_reset:
 .Lreset_api_done:
     str     wzr, [x19, #K18_VMIO_STATE_STATUS]
     str     wzr, [x19, #K18_VMIO_STATE_ERROR]
+    ldr     w9, =K18_VMIO_RESET_CONFIRMED
+    str     w9, [x19, #K18_VMIO_STATE_RESET_PROOF]
     mov     x0, #K18_VMIO_OK
     b       .Lreset_api_return
 .Lreset_api_arg_error:

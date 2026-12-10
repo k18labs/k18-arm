@@ -68,6 +68,8 @@ _start:
     cbnz    x0, test_fail
     bl      test_https_lease_loss
     cbnz    x0, test_fail
+    bl      test_dma_epochs
+    cbnz    x0, test_fail
     ldr     x0, =msg_pass
     bl      semihost_write0
     mov     x0, #0x20
@@ -2242,9 +2244,13 @@ test_bound_maintenance:
     ret
 
 .Lreset_queues_and_init:
-    adrp    x9, k18_vmio_hw_model_queue_ready
-    add     x9, x9, :lo12:k18_vmio_hw_model_queue_ready
-    stp     wzr, wzr, [x9]
+    // These independent scenarios start with fresh runtime BSS. Preserve the
+    // model allocator state and let transport init handle the device reset.
+    ldr     x9, =k18_net_runtime_state
+    mov     x10, #K18_NETRT_STATE_BYTES
+1:  stp     xzr, xzr, [x9], #16
+    subs    x10, x10, #16
+    b.ne    1b
 .Lrun_runtime_init:
     adrp    x0, k18_net_runtime_state
     add     x0, x0, :lo12:k18_net_runtime_state
@@ -2324,6 +2330,7 @@ k18_clock_read:
 .section .rodata,"a"
 #include "runtime_dhcp_vectors.inc"
 #include "net_runtime_https_model.inc"
+#include "net_runtime_dma_epoch_model.inc"
 msg_pass: .asciz "NETRT_MODEL_PASS\n"
 msg_fail_config: .asciz "NETRT_FAIL_CONFIG\n"
 msg_fail_runtime: .asciz "NETRT_FAIL_RUNTIME\n"

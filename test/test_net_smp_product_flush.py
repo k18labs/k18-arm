@@ -40,18 +40,17 @@ class NetSmpProductFlushTests(unittest.TestCase):
     def test_ipv6_authority_defers_both_tx_hooks_until_retired(self):
         self.check_tx_hooks(ipv6=True)
 
-    def test_fatal_route_quiesces_after_rearming_rx(self):
+    def test_fatal_route_defers_quiesce_until_recovery_coordinator(self):
         source = (ROOT / "src/arm64/net_service.S").read_text(encoding="utf-8")
-        fatal = source.split(".Lsvc_step_product_route_fatal:\n", 1)[1].split("#endif", 1)[0]
-        self.assertRegex(
-            fatal,
-            r"bl\s+k18_net_runtime_rx_rearm\s+"
-            r"cbnz\s+x0, \.Lsvc_step_rearm_failed\s+"
-            r"(?://[^\n]*\n\s+)*"
-            r"mov\s+x0, #K18_NETRT_ERR_[A-Z_]+\s+"
-            r"bl\s+k18_net_runtime_quiesce\s+"
-            r"b\s+\.Lsvc_step_runtime_error",
-        )
+        fatal = source.split(".Lsvc_step_product_route_fatal:\n", 1)[1].split(
+            ".Lsvc_step_window_ack_rearm:", 1
+        )[0]
+        rearm = fatal.index("bl      k18_net_runtime_rx_rearm")
+        fallback = fatal.index("bl      k18_net_runtime_quiesce")
+        returned = fatal.index("b       .Lsvc_step_runtime_error")
+        self.assertLess(rearm, fallback)
+        self.assertLess(fallback, returned)
+        self.assertIn("#if !defined(K18_SMP_WORKER_ASSIGNMENT)", fatal)
 
     def check_tx_hooks(self, *, ipv6):
         source = (ROOT / "src/arm64/net_smp_product.S").read_text(encoding="utf-8")

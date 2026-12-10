@@ -66,8 +66,8 @@
 // The dispatcher owns fixed ingress/egress queues, slot metadata, and slabs.
 // Ingress is CPU0 producer -> worker consumer; egress is worker producer ->
 // CPU0 consumer. Queue messages hold a slab slot, length, and sequence.
-// Queue generation is stable for the dispatcher lifetime and independent of
-// client generation. Init binds it into the dispatcher and every worker queue;
+// Queue generation is stable for one network epoch and independent of client
+// generation. Init/rekey bind it into the dispatcher and every worker queue;
 // queue_pop validates the message generation before dispatch consumes it.
 // Dispatch is initialized once per boot (no reinitialization / generation
 // reuse). The head sequence must match the candidate slab's metadata before
@@ -88,7 +88,7 @@
 //   slab metadata agree.
 //   Stale or ambiguous lease metadata stays quarantined; capacity fails closed.
 // complete_rx(x0=&state,x1=worker,x2=qgen,x3=slot,x4=clientgen,x7=client_slot) -> status;
-//   wipes/frees. The per-boot queue generation is checked before any release.
+//   wipes/frees. The current queue generation is checked before any release.
 // submit_tx(x0=&state,x1=worker,x2=qgen,x3=clientgen,x4=frame,x5=len,x6=client_slot) -> status
 //   Copies worker output to an egress slab before publishing its descriptor
 //   and emitting the CPU0 wake event.
@@ -105,6 +105,10 @@
 // lease metadata, and both egress pending records are empty/nonpoisoned. It
 // does not prove worker runtime or client-table quiescence. BUSY means an
 // owner/queue/pending disposition remains; STATE means damaged metadata.
+// rekey(x0=exact old qgen) -> x0=status,x1=new generation or zero. Requires
+// validate_quiescent, both parked workers and both batch-aborted client rows.
+// Rekey wipes all queue entries and resets endpoint ledgers before
+// publishing old+1 to both headers and all queue endpoints. Both gates stay closed.
 // validate_tx_lease(x0=&state,x1=worker,x2=qgen,x3=slot,x4=clientgen,
 //                   x5=client_slot,x6=length,x7=slab) -> status.
 //   Read-only validation for CPU0 before runtime submission; checks exact

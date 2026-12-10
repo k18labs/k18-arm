@@ -11,9 +11,12 @@
 #include "net_ip_abi.inc"
 #include "net_l2_abi.inc"
 #include "net_udp_abi.inc"
+#if defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) && defined(K18_SMP_WORKER_ASSIGNMENT)
+#include "smp_abi.inc"
+#include "net_smp_product_abi.inc"
+#endif
 
-// Product runtime proof gate. This first stage only selects an already
-// coherent, MMU-authorized candidate; Task 2 attaches DMA and queue state.
+// Product runtime proof gate and fixed virtio queue attachment.
 .section .text.net_runtime,"ax"
 .balign 4
 
@@ -42,6 +45,8 @@ k18_net_runtime_init:
     b.ne    .Lnet_init_argument
     tst     x19, #7
     b.ne    .Lnet_init_argument
+    ldr     w9, [x19, #K18_NETRT_ST_DMA_EPOCH]
+    cbnz    w9, .Lnet_init_epoch_live
     mov     x0, x19
     mov     x1, #K18_NETRT_STATE_BYTES
 .Lnet_state_clear:
@@ -158,11 +163,14 @@ k18_net_runtime_init:
     mov     w10, #K18_NETRT_PROOF_READY
     str     w10, [x19, #K18_NETRT_ST_STATUS]
     mov     x0, x19
-    bl      .Lnet_attach
+    bl      k18_net_runtime_attach_epoch
     cbz     x0, .Lnet_attach_success
     // Coherent virtio candidates can include a block boot device before the
     // network device. Retry only an identity mismatch; every candidate still
     // passes the same platform/MMU proof, and all other attach failures stop.
+    ldr     w10, [x19, #K18_NETRT_ST_LAST_RX]
+    cmp     w10, #2
+    b.ne    .Lnet_attach_fail
     ldr     w10, [x19, #K18_NETRT_ST_LAST_TX]
     cmp     w10, #K18_VMIO_ERR_IDENTITY
     b.ne    .Lnet_attach_fail
@@ -209,6 +217,10 @@ k18_net_runtime_init:
 .Lnet_attach_fail:
     bl      k18_net_runtime_quiesce
     b       .Lnet_init_return
+.Lnet_init_epoch_live:
+    mov     x0, #K18_NETRT_ERR_STATE
+    mov     x1, xzr
+    b       .Lnet_init_return
 .Lnet_init_error:
     mov     x19, x0
     adrp    x9, k18_net_runtime_state
@@ -233,10 +245,12 @@ k18_net_runtime_init:
     ret
 .size k18_net_runtime_init, .-k18_net_runtime_init
 
-// Allocate and activate the fixed one-descriptor RX/TX product queues. The
-// queue and protocol state lives inside the canonical runtime singleton.
-.Lnet_attach:
-    stp     x29, x30, [sp, #-128]!
+// Allocate and activate the fixed one-descriptor RX/TX product queues.
+.global k18_net_runtime_attach_epoch
+.hidden k18_net_runtime_attach_epoch
+.type k18_net_runtime_attach_epoch,%function
+k18_net_runtime_attach_epoch:
+    stp     x29, x30, [sp, #-96]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
     stp     x21, x22, [sp, #32]
@@ -244,6 +258,35 @@ k18_net_runtime_init:
     stp     x25, x26, [sp, #64]
     stp     x27, x28, [sp, #80]
     mov     x19, x0
+    adrp    x9, k18_net_runtime_state
+    add     x9, x9, :lo12:k18_net_runtime_state
+    cmp     x19, x9
+    b.ne    .Lnet_attach_argument
+    mov     w28, #11                  // DMA epoch admission
+    ldr     w26, [x19, #K18_NETRT_ST_DMA_EPOCH]
+    cmp     w26, #K18_NETRT_DMA_MAX_EPOCHS
+    b.hs    .Lnet_attach_epoch_capacity
+    ldr     w9, [x19, #K18_NETRT_ST_STATUS]
+    cbnz    w26, .Lnet_attach_replacement
+    cmp     w9, #K18_NETRT_PROOF_READY
+    b.ne    .Lnet_attach_epoch_state
+    b       .Lnet_attach_bind
+.Lnet_attach_replacement:
+    cmp     w9, #K18_NETRT_DISABLED
+    b.ne    .Lnet_attach_epoch_state
+    ldr     w9, [x19, #K18_NETRT_ST_QUIESCE_RESET_ATTEMPTED]
+    cmp     w9, #1
+    b.ne    .Lnet_attach_epoch_state
+    ldr     w9, [x19, #K18_NETRT_ST_QUIESCE_RESET_RESULT]
+    cbnz    w9, .Lnet_attach_epoch_state
+    adrp    x9, k18_vmio_hw_transport_state
+    add     x9, x9, :lo12:k18_vmio_hw_transport_state
+    ldr     w10, [x9, #K18_VMIO_STATE_STATUS]
+    ldr     w11, [x9, #K18_VMIO_STATE_ERROR]
+    orr     w10, w10, w11
+    cbnz    w10, .Lnet_attach_epoch_state
+    b       .Lnet_attach_rebind
+.Lnet_attach_bind:
     mov     w28, #1
     adrp    x0, k18_vmio_hw_transport_state
     add     x0, x0, :lo12:k18_vmio_hw_transport_state
@@ -256,6 +299,22 @@ k18_net_runtime_init:
     mov     x20, x1                    // canonical MMIO ops
     mov     x21, x2                    // exact aperture
     mov     x22, x3                    // canonical authorization context
+    b       .Lnet_attach_bound
+.Lnet_attach_rebind:
+    // Preserve the reset proof while validating the exact old candidate and
+    // rebuilding only the canonical callback vector; this performs no MMIO.
+    mov     w28, #1
+    adrp    x3, k18_vmio_hw_transport_state
+    add     x3, x3, :lo12:k18_vmio_hw_transport_state
+    ldr     x0, [x19, #K18_NETRT_ST_PLATFORM]
+    ldr     x1, [x19, #K18_NETRT_ST_MMU]
+    ldrh    w2, [x19, #K18_NETRT_ST_CANDIDATE]
+    bl      k18_virtio_mmio_hw_rebind_after_reset
+    cbnz    x0, .Lnet_attach_error
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x3
+.Lnet_attach_bound:
     // Identify the device through the proof-bound callback before virtio init
     // writes STATUS=0. The first coherent candidate can be the boot block
     // device; leave non-network devices completely untouched and try the next.
@@ -293,23 +352,46 @@ k18_net_runtime_init:
     mov     x0, #K18_DMA_COHERENT
     bl      k18_dma_init
     cbnz    x0, .Lnet_attach_error
-    mov     x23, #0
+    // Reserve the next bank before any pages can be issued. If allocation
+    // fails midway, those handles stay pinned and this bank stays consumed.
+    mov     w28, #11
+    add     x24, x19, #K18_NETRT_ST_DMA_BANKS
+    add     x24, x24, x26, lsl #K18_NETRT_DMA_BANK_SHIFT
+    mov     x23, #K18_NETRT_DMA_RECORDS_PER_EPOCH
+.Lnet_check_unused_bank:
+    sub     x23, x23, #1
+    ldr     x9, [x24, x23, lsl #3]
+    cbnz    x9, .Lnet_attach_epoch_state
+    cbnz    x23, .Lnet_check_unused_bank
+    add     w26, w26, #1
+    str     w26, [x19, #K18_NETRT_ST_DMA_EPOCH]
+    mov     w28, #5
 .Lnet_alloc_loop:
-    cmp     x23, #8
-    b.hs    .Lnet_alloc_done
     mov     x0, #1
     mov     x1, #1
     ldr     x2, =0x42000000
-    mov     w28, #5
     bl      k18_dma_alloc
     cbnz    x0, .Lnet_attach_error
-    add     x9, x19, #K18_NETRT_ST_DMA_RECORDS
-    str     x1, [x9, x23, lsl #3]
+    str     x1, [x24, x23, lsl #3]
     add     x23, x23, #1
-    b       .Lnet_alloc_loop
-.Lnet_alloc_done:
-    // Initialize queue software ledgers and capacity arrays.
+    cmp     x23, #K18_NETRT_DMA_RECORDS_PER_EPOCH
+    b.lo    .Lnet_alloc_loop
+
+    // Clear old software cursors, owners, capacities, and borrow metadata.
+    // The monotonic page allocator already zeroed all eight new pages.
     add     x9, x19, #K18_NETRT_ST_RX_QUEUE
+    stp     xzr, xzr, [x9]
+    stp     xzr, xzr, [x9, #16]
+    stp     xzr, xzr, [x9, #32]
+    add     x10, x19, #K18_NETRT_ST_RX_OWNERS
+    add     x11, x19, #K18_NETRT_ST_DHCP_CONFIG
+.Lnet_clear_ledger:
+    stp     xzr, xzr, [x10], #16
+    cmp     x10, x11
+    b.lo    .Lnet_clear_ledger
+    add     x10, x19, #K18_NETRT_ST_RX_BORROW_ACTIVE
+    stp     xzr, xzr, [x10]
+    str     xzr, [x10, #K18_NETRT_ST_RX_BORROW_LEN - K18_NETRT_ST_RX_BORROW_ACTIVE]
     mov     w10, #8
     strh    w10, [x9, #K18_VMIO_Q_SIZE]
     add     x10, x19, #K18_NETRT_ST_RX_OWNERS
@@ -325,7 +407,6 @@ k18_net_runtime_init:
     str     x10, [x9, #K18_VMIO_Q_CAPACITIES]
     // Every split ring is a separate zeroed page. The used rings are device
     // writers, descriptor rings device readers, and available rings shared.
-    add     x24, x19, #K18_NETRT_ST_DMA_RECORDS
     mov     x23, #0
 .Lnet_ring_owner_loop:
     cmp     x23, #6
@@ -338,12 +419,6 @@ k18_net_runtime_init:
     msub    x11, x10, x9, x23       // ring index 0/1/2
     cmp     x11, #2
     b.eq    .Lnet_ring_used
-    cmp     x11, #1
-    b.eq    .Lnet_ring_avail
-    bl      k18_dma_for_device_read_shared_write
-    cbnz    x0, .Lnet_attach_error
-    b       .Lnet_ring_owner_next
-.Lnet_ring_avail:
     bl      k18_dma_for_device_read_shared_write
     cbnz    x0, .Lnet_attach_error
     b       .Lnet_ring_owner_next
@@ -391,6 +466,17 @@ k18_net_runtime_init:
     mov     w28, #7
     bl      k18_virtio_queue_activate
     cbnz    x0, .Lnet_attach_error
+    // All six rings are validated and installed. Publish all eight handles
+    // together while CPU0 owns the runtime and packet admission is disabled.
+    add     x9, x19, #K18_NETRT_ST_DMA_RECORDS
+    ldp     x10, x11, [x24]
+    stp     x10, x11, [x9]
+    ldp     x10, x11, [x24, #16]
+    stp     x10, x11, [x9, #16]
+    ldp     x10, x11, [x24, #32]
+    stp     x10, x11, [x9, #32]
+    ldp     x10, x11, [x24, #48]
+    stp     x10, x11, [x9, #48]
     mov     w9, #1
     str     w9, [x19, #K18_NETRT_ST_DRIVER_OK]
     // Post exactly one RX buffer. The device-written page and RX descriptor
@@ -430,6 +516,15 @@ k18_net_runtime_init:
     cbnz    x0, .Lnet_attach_error
     mov     x0, #K18_NETRT_OK
     b       .Lnet_attach_return
+.Lnet_attach_argument:
+    mov     x0, #K18_NETRT_ERR_ARGUMENT
+    b       .Lnet_attach_return
+.Lnet_attach_epoch_capacity:
+    mov     x0, #K18_DMA_STATUS_CAPACITY
+    b       .Lnet_attach_error
+.Lnet_attach_epoch_state:
+    mov     x0, #K18_DMA_STATUS_STATE
+    b       .Lnet_attach_error
 .Lnet_attach_probe_backend:
     mov     x0, #K18_VMIO_ERR_BACKEND
     b       .Lnet_attach_error
@@ -446,8 +541,9 @@ k18_net_runtime_init:
     ldp     x23, x24, [sp, #48]
     ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]
-    ldp     x29, x30, [sp], #128
+    ldp     x29, x30, [sp], #96
     ret
+.size k18_net_runtime_attach_epoch, .-k18_net_runtime_attach_epoch
 
 // Build and submit a DHCPDISCOVER using the configured device MAC. The client
 // payload is staged separately because the UDP builder rejects input/output
@@ -468,12 +564,24 @@ k18_net_runtime_init:
     add     x24, x19, #K18_NETRT_ST_DMA_RECORDS
     ldr     x0, [x24, #56]
     ldr     x25, [x0, #K18_DMA_REC_BASE]
-    // Seed a per-boot transaction ID from monotonic time and the real MAC.
+    // Seed startup from monotonic time and the real MAC. A replacement epoch
+    // increments the prior XID so it is guaranteed fresh even if the clock
+    // sample and MAC are unchanged across recovery.
     bl      k18_clock_read
+    ldr     w10, [x19, #K18_NETRT_ST_DMA_EPOCH]
+    cmp     w10, #1
+    b.eq    .Lnet_discover_initial_xid
+    ldr     w9, [x21, #K18_DHCPC_ST_XID]
+    add     w9, w9, #1
+    cbnz    w9, .Lnet_discover_xid_ready
+    mov     w9, #1
+    b       .Lnet_discover_xid_ready
+.Lnet_discover_initial_xid:
     ldr     w9, [x23]
     eor     x10, x0, x0, lsr #32
     eor     w9, w9, w10
     orr     w9, w9, #1
+.Lnet_discover_xid_ready:
     str     w9, [x20, #K18_DHCPC_CFG_XID]
     add     x9, x20, #K18_DHCPC_CFG_MAC
     ldr     x10, [x23]
@@ -1181,8 +1289,8 @@ k18_net_runtime_arp_input:
 
 // Stop all future submissions on a terminal error. The RX descriptor remains
 // device-owned even when TX is idle, so every terminal stop requires a bounded
-// whole-device reset attempt. In either reset outcome this runtime never
-// reclaims DMA records or restarts. w0=runtime error -> w0=runtime error.
+// whole-device reset attempt. In either outcome it preserves DMA provenance.
+// w0=runtime error -> w0=runtime error.
 .global k18_net_runtime_quiesce
 .hidden k18_net_runtime_quiesce
 .type k18_net_runtime_quiesce,%function
@@ -1192,10 +1300,13 @@ k18_net_runtime_quiesce:
     stp     x19, x20, [sp, #16]
     adrp    x19, k18_net_runtime_state
     add     x19, x19, :lo12:k18_net_runtime_state
+    ldr     w9, [x19, #K18_NETRT_ST_RECOVERY_LOCKED]
+    cbnz    w9, .Lnet_quiesce_done
     ldr     w9, [x19, #K18_NETRT_ST_QUIESCE_RESET_ATTEMPTED]
     cbnz    w9, .Lnet_quiesce_done
     mov     w9, #K18_NETRT_DISABLED
     str     w9, [x19, #K18_NETRT_ST_STATUS]
+    str     wzr, [x19, #K18_NETRT_ST_DRIVER_OK]
     str     w0, [x19, #K18_NETRT_ST_ERROR]
     stp     xzr, xzr, [x19, #K18_NETRT_ST_LEASE]
     stp     xzr, xzr, [x19, #K18_NETRT_ST_LEASE + 16]
@@ -1220,6 +1331,234 @@ k18_net_runtime_quiesce:
     ldp     x29, x30, [sp], #32
     ret
 .size k18_net_runtime_quiesce, .-k18_net_runtime_quiesce
+
+#if defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) && defined(K18_SMP_WORKER_ASSIGNMENT)
+// Product recovery is synchronous but bounded: admission closes, both workers
+// and every queue/client owner quiesce, reset is confirmed, the dispatcher is
+// rekeyed, a fresh DMA bank is attached, and DHCP is polled to a fresh ACK.
+// Service/TLS state and worker resume remain with the HTTPS owner so it can
+// rebuild them before opening either ingress gate.
+.global k18_net_runtime_recover
+.hidden k18_net_runtime_recover
+.type k18_net_runtime_recover,%function
+k18_net_runtime_recover:
+    stp     x29, x30, [sp, #-80]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    str     x25, [sp, #64]
+    mov     x19, x0
+    mov     x20, x1
+    adrp    x9, k18_net_runtime_state
+    add     x9, x9, :lo12:k18_net_runtime_state
+    cmp     x19, x9
+    b.ne    .Lrecover_argument
+    k18_require_cpu0 .Lrecover_state
+    ldr     x9, [x19, #K18_NETRT_ST_MAGIC]
+    ldr     x10, =K18_NETRT_MAGIC
+    cmp     x9, x10
+    b.ne    .Lrecover_state
+    ldr     w9, [x19, #K18_NETRT_ST_VERSION]
+    cmp     w9, #K18_NETRT_VERSION
+    b.ne    .Lrecover_state
+    ldr     w9, [x19, #K18_NETRT_ST_STATUS]
+    cmp     w9, #K18_NETRT_RUNNING
+    b.eq    .Lrecover_active
+    cmp     w9, #K18_NETRT_LEASE_BOUND
+    b.ne    .Lrecover_state
+.Lrecover_active:
+    ldr     w9, [x19, #K18_NETRT_ST_DMA_EPOCH]
+    cmp     w9, #1
+    b.ne    .Lrecover_state
+    ldr     w9, [x19, #K18_NETRT_ST_QUIESCE_RESET_ATTEMPTED]
+    cbnz    w9, .Lrecover_state
+    ldr     w9, [x19, #K18_NETRT_ST_RECOVERY_LOCKED]
+    cbnz    w9, .Lrecover_state
+    ldr     w9, [x19, #K18_NETRT_ST_DRIVER_OK]
+    cmp     w9, #1
+    b.ne    .Lrecover_state
+    adrp    x21, k18_net_smp_product_state
+    add     x21, x21, :lo12:k18_net_smp_product_state
+    ldr     x9, [x21, #K18_NET_SMP_PRODUCT_MAGIC_OFF]
+    ldr     x10, =K18_NET_SMP_PRODUCT_MAGIC
+    cmp     x9, x10
+    b.ne    .Lrecover_state
+    ldr     w9, [x21, #K18_NET_SMP_PRODUCT_VERSION_OFF]
+    cmp     w9, #K18_NET_SMP_PRODUCT_VERSION
+    b.ne    .Lrecover_state
+    ldr     x22, [x21, #K18_NET_SMP_PRODUCT_QGEN_OFF]
+    cbz     x22, .Lrecover_state
+    cmn     x22, #1
+    b.eq    .Lrecover_state
+
+    // The coordinator closes both admission gates and proves all old owners
+    // quiescent before this routine touches the virtio reset register.
+    mov     x0, x22
+    bl      k18_net_smp_product_pause
+    cbnz    x0, .Lrecover_coordinator_fail
+    mov     w9, #K18_NETRT_DISABLED
+    str     w9, [x19, #K18_NETRT_ST_STATUS]
+    str     wzr, [x19, #K18_NETRT_ST_DRIVER_OK]
+    stp     xzr, xzr, [x19, #K18_NETRT_ST_LEASE]
+    stp     xzr, xzr, [x19, #K18_NETRT_ST_LEASE + 16]
+    str     xzr, [x19, #K18_NETRT_ST_LEASE_CUTOFF]
+    add     x9, x19, #K18_NETRT_ST_ARP_TARGET
+    stp     xzr, xzr, [x9]
+    add     x9, x19, #K18_NETRT_ST_ARP_RETRY_AT
+    stp     xzr, xzr, [x9]
+    str     xzr, [x19, #K18_NETRT_ST_ARP_MAC]
+
+    // Exactly one bounded reset attempt is allowed for this recovery epoch.
+    mov     w9, #1
+    str     w9, [x19, #K18_NETRT_ST_QUIESCE_RESET_ATTEMPTED]
+    str     wzr, [x19, #K18_NETRT_ST_QUIESCE_RESET_RESULT]
+    ldr     w9, [x19, #K18_NETRT_ST_TICK_HZ]
+    mov     x10, #10
+    udiv    x1, x9, x10
+    cbnz    x1, 1f
+    mov     x1, #1
+1:  adrp    x0, k18_vmio_hw_transport_state
+    add     x0, x0, :lo12:k18_vmio_hw_transport_state
+    bl      k18_virtio_mmio_reset
+    str     w0, [x19, #K18_NETRT_ST_QUIESCE_RESET_RESULT]
+    cbnz    x0, .Lrecover_reset_fail
+
+    // Batch-abort old client contexts and monotonically advance every queue
+    // endpoint before publishing or activating a replacement DMA bank.
+    mov     x0, x22
+    bl      k18_net_smp_product_rekey
+    cbnz    x0, .Lrecover_rekey_fail
+    mov     x23, x1
+    cbz     x23, .Lrecover_rekey_fail
+    ldr     w9, [x19, #K18_NETRT_ST_DMA_EPOCH]
+    cmp     w9, #1
+    b.ne    .Lrecover_state_fail
+    mov     x0, x19
+    bl      k18_net_runtime_attach_epoch
+    cbnz    x0, .Lrecover_attach_fail
+
+    mov     w9, #K18_NETRT_RUNNING
+    str     w9, [x19, #K18_NETRT_ST_STATUS]
+    str     wzr, [x19, #K18_NETRT_ST_ERROR]
+    // Use an absolute recovery deadline independent of later DHCP retransmit
+    // scheduling, plus a separate fixed iteration ceiling.
+    bl      k18_clock_read
+    ldr     w9, [x19, #K18_NETRT_ST_TICK_HZ]
+    mov     x10, #10
+    umull   x11, w9, w10
+    adds    x11, x0, x11
+    b.cs    .Lrecover_deadline_fail
+    str     x11, [sp, #72]
+    ldr     x25, =K18_NETRT_RECOVERY_MAX_POLLS
+.Lrecover_dhcp_poll:
+    subs    x25, x25, #1
+    b.eq    .Lrecover_deadline_fail
+    bl      k18_clock_read
+    mov     x24, x0
+    ldr     x9, [sp, #72]
+    sub     x10, x24, x9
+    tbnz    x10, #63, 1f
+    b       .Lrecover_deadline_fail
+1:
+    mov     x0, x19
+    mov     x1, x24
+    mov     x2, #64
+    bl      k18_net_runtime_step
+    cbnz    x0, .Lrecover_dhcp_fail
+    cmp     x1, #K18_NETRT_LEASE_BOUND
+    b.eq    .Lrecover_dhcp_success
+    cmp     x1, #K18_NETRT_RUNNING
+    b.ne    .Lrecover_dhcp_fail
+    b       .Lrecover_dhcp_poll
+.Lrecover_dhcp_success:
+    str     wzr, [x19, #K18_NETRT_ST_QUIESCE_RESET_RESULT]
+    str     wzr, [x19, #K18_NETRT_ST_QUIESCE_RESET_ATTEMPTED]
+    mov     x0, #K18_NETRT_OK
+    mov     x1, x23                 // new dispatcher/product generation
+    b       .Lrecover_return
+
+.Lrecover_deadline_fail:
+    mov     x0, #K18_NETRT_ERR_TIMEOUT
+    b       .Lrecover_dhcp_fail_code
+
+.Lrecover_coordinator_fail:
+    mov     w10, #1
+    str     w10, [x19, #K18_NETRT_ST_RECOVERY_LOCKED]
+    mov     w9, #K18_NETRT_ERR_RECOVERY
+    str     w9, [x19, #K18_NETRT_ST_ERROR]
+    mov     w10, #K18_NETRT_DISABLED
+    str     w10, [x19, #K18_NETRT_ST_STATUS]
+    str     wzr, [x19, #K18_NETRT_ST_DRIVER_OK]
+    stp     xzr, xzr, [x19, #K18_NETRT_ST_LEASE]
+    stp     xzr, xzr, [x19, #K18_NETRT_ST_LEASE + 16]
+    str     xzr, [x19, #K18_NETRT_ST_LEASE_CUTOFF]
+    mov     x0, #K18_NETRT_ERR_RECOVERY
+    mov     x1, xzr
+    b       .Lrecover_return
+.Lrecover_reset_fail:
+    mov     w9, #K18_NETRT_ERR_RECOVERY
+    b       .Lrecover_failed
+.Lrecover_rekey_fail:
+    mov     w9, #K18_NETRT_ERR_RECOVERY
+    b       .Lrecover_failed
+.Lrecover_state_fail:
+    mov     w9, #K18_NETRT_ERR_RECOVERY
+    b       .Lrecover_failed
+.Lrecover_attach_fail:
+    mov     w9, #K18_NETRT_ERR_RECOVERY
+    b       .Lrecover_failed
+.Lrecover_dhcp_fail:
+    mov     w9, w0
+    cbnz    w9, .Lrecover_failed
+    mov     w9, #K18_NETRT_ERR_RECOVERY
+    b       .Lrecover_failed
+.Lrecover_dhcp_fail_code:
+    mov     w9, w0
+.Lrecover_failed:
+    // The original and replacement DMA banks stay pinned. If replacement
+    // queues reached DRIVER_OK, make one bounded cleanup reset before leaving.
+    str     w9, [sp, #72]
+    mov     w10, #1
+    str     w10, [x19, #K18_NETRT_ST_RECOVERY_LOCKED]
+    ldr     w10, [x19, #K18_NETRT_ST_DRIVER_OK]
+    cbz     w10, 2f
+    ldr     w10, [x19, #K18_NETRT_ST_TICK_HZ]
+    mov     x11, #10
+    udiv    x1, x10, x11
+    cbnz    x1, 3f
+    mov     x1, #1
+3:  adrp    x0, k18_vmio_hw_transport_state
+    add     x0, x0, :lo12:k18_vmio_hw_transport_state
+    bl      k18_virtio_mmio_reset
+    str     w0, [x19, #K18_NETRT_ST_QUIESCE_RESET_RESULT]
+2:  mov     w10, #K18_NETRT_DISABLED
+    str     w10, [x19, #K18_NETRT_ST_STATUS]
+    str     wzr, [x19, #K18_NETRT_ST_DRIVER_OK]
+    stp     xzr, xzr, [x19, #K18_NETRT_ST_LEASE]
+    stp     xzr, xzr, [x19, #K18_NETRT_ST_LEASE + 16]
+    str     xzr, [x19, #K18_NETRT_ST_LEASE_CUTOFF]
+    ldr     w9, [sp, #72]
+    str     w9, [x19, #K18_NETRT_ST_ERROR]
+    mov     x0, #K18_NETRT_ERR_RECOVERY
+    mov     x1, xzr
+    b       .Lrecover_return
+.Lrecover_argument:
+    mov     x0, #K18_NETRT_ERR_ARGUMENT
+    mov     x1, xzr
+    b       .Lrecover_return
+.Lrecover_state:
+    mov     x0, #K18_NETRT_ERR_STATE
+    mov     x1, xzr
+.Lrecover_return:
+    ldr     x25, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+.size k18_net_runtime_recover, .-k18_net_runtime_recover
+#endif
 
 // Acquisition may emit a retry only after the shared TX slot is available.
 .Lnet_step_poll_tx:
@@ -1621,11 +1960,15 @@ k18_net_runtime_rx_borrow:
     b       .Lrx_borrow_ret
 .Lrx_borrow_queue:
     mov     x0, #K18_NETRT_ERR_QUEUE
+#if !defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) || !defined(K18_SMP_WORKER_ASSIGNMENT)
     bl      k18_net_runtime_quiesce
+#endif
     b       .Lrx_borrow_ret
 .Lrx_borrow_dma:
     mov     x0, #K18_NETRT_ERR_DMA
+#if !defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) || !defined(K18_SMP_WORKER_ASSIGNMENT)
     bl      k18_net_runtime_quiesce
+#endif
     b       .Lrx_borrow_ret
 .Lrx_borrow_busy:
     mov     x0, #K18_NETRT_ERR_BUSY
@@ -1853,11 +2196,15 @@ k18_net_runtime_rx_rearm:
     mov     x2, #K18_DMA_PAGE_BYTES
     bl      k18_dma_for_cpu_read
     mov     x0, #K18_NETRT_ERR_QUEUE
+#if !defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) || !defined(K18_SMP_WORKER_ASSIGNMENT)
     bl      k18_net_runtime_quiesce
+#endif
     b       .Lrx_rearm_ret
 .Lrx_rearm_fail_closed:
     mov     x0, #K18_NETRT_ERR_QUEUE
+#if !defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) || !defined(K18_SMP_WORKER_ASSIGNMENT)
     bl      k18_net_runtime_quiesce
+#endif
     b       .Lrx_rearm_ret
 .Lrx_rearm_busy:
     mov     x0, #K18_NETRT_ERR_BUSY
@@ -2092,7 +2439,11 @@ k18_net_runtime_tx_submit:
     .byte 255, 255, 255, 255
     .zero (K18_NET_IP_OUT_BYTES - K18_NET_IP_OUT_DEST - 4)
 
-.section .bss,"aw",%nobits
+.global __k18_net_runtime_dma_reserved_bytes
+.hidden __k18_net_runtime_dma_reserved_bytes
+.equ __k18_net_runtime_dma_reserved_bytes, (K18_NETRT_DMA_MAX_EPOCHS * K18_NETRT_DMA_RECORDS_PER_EPOCH * K18_DMA_PAGE_BYTES)
+
+.section .bss.k18_net_runtime,"aw",%nobits
 .balign 16
 .global k18_net_runtime_state
 k18_net_runtime_state:

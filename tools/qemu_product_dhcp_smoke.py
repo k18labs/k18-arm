@@ -851,9 +851,11 @@ def _exercise(process, peer, cafile, directory, kernel, startup_timeout,
 
 @contextmanager
 def private_wire_guest(efi, kernel, strict_qemu, firmware_code, firmware_vars,
-                       make_peer, startup_timeout, cpu, smp_cpus=1):
+                       make_peer, startup_timeout, cpu, smp_cpus=1, *,
+                       guest_addresses=(wire.GUEST,), extra_qemu_args=()):
     # A short private path avoids Linux's length limit for Unix socket names.
-    with tempfile.TemporaryDirectory(prefix="k18-lease-") as directory, wire.tap() as tap_fd:
+    with tempfile.TemporaryDirectory(prefix="k18-lease-") as directory, \
+            wire.tap(guest_addresses=guest_addresses) as tap_fd:
         directory = Path(directory).resolve()
         disk = directory / "disk"
         boot = disk / "EFI" / "BOOT"
@@ -877,6 +879,7 @@ def private_wire_guest(efi, kernel, strict_qemu, firmware_code, firmware_vars,
             command[command.index("-netdev") + 1] = netdev
             command[-1] += ",mac=" + wire.GUEST_MAC.hex(":")
             command += ["-qmp", "unix:qmp.sock,server=on,wait=off"]
+            command.extend(extra_qemu_args)
             peer = make_peer(listener, tap_fd)
             with subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:

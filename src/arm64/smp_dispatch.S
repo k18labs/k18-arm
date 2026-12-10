@@ -329,6 +329,73 @@ k18_smp_dispatch_validate_quiescent:
 .size k18_smp_dispatch_validate_quiescent, .-k18_smp_dispatch_validate_quiescent
 #endif
 
+#if defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) && defined(K18_SMP_WORKER_ASSIGNMENT)
+.global k18_smp_dispatch_rekey
+.type k18_smp_dispatch_rekey,%function
+k18_smp_dispatch_rekey:
+    stp     x29, x30, [sp, #-48]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    str     x21, [sp, #32]
+    mov     x19, x0
+    adds    x20, x19, #1
+    b.cs    .Lrekey_state
+    bl      k18_smp_dispatch_validate_quiescent
+    cbnz    x0, .Lrekey_failed
+    mov     x0, x19
+    bl      k18_net_client_validate_aborted_epoch
+    cmp     x0, #K18_NET_CLIENT_BUSY
+    b.eq    .Lrekey_busy
+    cbnz    x0, .Lrekey_state
+
+    // Both SPSC endpoints are stopped. Scrub all message entries and
+    // indices/sequences before publishing the replacement epoch.
+    adrp    x21, k18_smp_dispatch_ingress_queues
+    add     x21, x21, :lo12:k18_smp_dispatch_ingress_queues
+    bl      .Lrekey_endpoints
+    adrp    x21, k18_smp_dispatch_egress_queues
+    add     x21, x21, :lo12:k18_smp_dispatch_egress_queues
+    bl      .Lrekey_endpoints
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    str     x20, [x9, #K18_NET_SMP_PRODUCT_QGEN_OFF]
+    adrp    x9, k18_smp_dispatch_state
+    add     x9, x9, :lo12:k18_smp_dispatch_state
+    add     x9, x9, #K18_DISPATCH_GENERATION_OFF
+    stlr    x20, [x9]
+    mov     x0, #K18_DISPATCH_OK
+    mov     x1, x20
+    b       .Lrekey_return
+
+.Lrekey_endpoints:
+    mov     w9, #K18_DISPATCH_MAX_WORKERS
+.Lrekey_endpoint:
+    add     x10, x21, #K18_SMPQ_PRODUCER_OFF
+    add     x11, x21, #K18_SMPQ_BYTES
+1:  stp     xzr, xzr, [x10], #16
+    cmp     x10, x11
+    b.lo    1b
+    add     x10, x21, #K18_SMPQ_GENERATION_OFF
+    stlr    x20, [x10]
+    mov     x21, x11
+    subs    w9, w9, #1
+    b.ne    .Lrekey_endpoint
+    ret
+.Lrekey_state:
+    mov     x0, #K18_DISPATCH_STATE
+    b       .Lrekey_failed
+.Lrekey_busy:
+    mov     x0, #K18_DISPATCH_BUSY
+.Lrekey_failed:
+    mov     x1, xzr
+.Lrekey_return:
+    ldr     x21, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #48
+    ret
+.size k18_smp_dispatch_rekey, .-k18_smp_dispatch_rekey
+#endif
+
 // Input x0=worker,x1=slot,x2=direction (0 ingress, 1 egress).
 // Return x0=metadata pointer,x1=frame slab pointer.
 .Ldispatch_slot_addresses:

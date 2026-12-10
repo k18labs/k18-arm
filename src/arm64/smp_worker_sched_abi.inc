@@ -67,13 +67,17 @@
 //   release-publishes a nonzero queue-generation token and wakes that worker.
 //   The secondary acknowledges only after an IDLE turn with zero flags,
 //   output length, and terminal disposition; it then remains parked until
-//   pause_cancel for the same token. The coordinator must call between worker
+//   pause_cancel or recovery resume for that token. The coordinator must call between
 //   service turns, after closing ingress. Pause is a request, not proof.
 // pause_poll(x0=CPU slot,x1=exact qgen) -> PAUSE status. OK requires the
 //   matching acquire-read ACK and a fresh clean-runtime check. BUSY means no
 //   ACK yet; stale or mismatched tokens never prove quiescence.
 // pause_cancel(x0=CPU slot,x1=exact qgen) -> PAUSE status. CPU0-only release
 //   for an aborted pause; it clears only the matching token and wakes worker.
+// resume_check(x0=CPU slot,x1=old token,x2=new qgen) and resume with the same
+//   inputs -> PAUSE status. Both require the exact parked ACK and the current
+//   closed dispatcher/product generation (old+1, no wrap). Resume resets the
+//   worker scratch with that binding before release-publishing the wake.
 .if (K18_SMP_WORKER_SCHED_BYTES & (K18_SMP_WORKER_SCHED_ALIGN - 1)) != 0
 .error "scheduler records must preserve alignment in an array"
 .endif

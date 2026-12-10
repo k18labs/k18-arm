@@ -264,16 +264,20 @@ k18_smp_worker_enable_assigned:
     ret
 
 // Resolve an exact assigned scheduler, worker runtime, dispatcher and qgen.
-// x0=CPU slot,x1=token -> x0=status,x2=scheduler,x3=runtime,x4=dispatcher.
+// x0=CPU slot,x1=runtime token,x2=dispatcher epoch (zero uses the token)
+// -> x0=status,x2=scheduler,x3=runtime,x4=dispatcher.
 .type .Lsched_pause_resolve,%function
 .Lsched_pause_resolve:
-    stp     x29, x30, [sp, #-64]!
+    stp     x29, x30, [sp, #-80]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
     stp     x21, x22, [sp, #32]
     stp     x23, x24, [sp, #48]
+    str     x25, [sp, #64]
     mov     x19, x0
     mov     x20, x1
+    cmp     x2, #0
+    csel    x25, x2, x20, ne
     cbz     x20, .Lpause_argument
     bl      .Lsched_validate_cpu0
     cbnz    x0, .Lpause_cpu
@@ -289,6 +293,8 @@ k18_smp_worker_enable_assigned:
     cmp     w9, #K18_SMP_VERSION
     b.ne    .Lpause_state
     ldr     w9, [x21, #K18_SMP_CPU_COUNT_OFFSET]
+    cmp     w9, #K18_SMP_MAX_CPUS
+    b.hi    .Lpause_state
     cmp     x19, x9
     b.hs    .Lpause_argument
     add     x22, x21, #K18_SMP_CPUS_OFFSET
@@ -317,7 +323,10 @@ k18_smp_worker_enable_assigned:
     cmp     w9, #1
     b.ne    .Lpause_state
     ldr     x24, [x23, #K18_SMP_WORKER_SCHED_DISPATCH]
-    cbz     x24, .Lpause_state
+    adrp    x9, k18_smp_dispatch_state
+    add     x9, x9, :lo12:k18_smp_dispatch_state
+    cmp     x24, x9
+    b.ne    .Lpause_state
     add     x3, x23, #K18_SMP_WORKER_SCHED_RUNTIME
     ldr     x9, [x3, #K18_SMP_WORKER_ST_MAGIC]
     ldr     x11, =K18_SMP_WORKER_MAGIC
@@ -344,8 +353,9 @@ k18_smp_worker_enable_assigned:
     ldr     w9, [x24, #K18_DISPATCH_STATUS_OFF]
     cmp     w9, #1
     b.ne    .Lpause_state
-    ldr     x9, [x24, #K18_DISPATCH_GENERATION_OFF]
-    cmp     x9, x20
+    add     x9, x24, #K18_DISPATCH_GENERATION_OFF
+    ldar    x9, [x9]
+    cmp     x9, x25
     b.ne    .Lpause_stale
 #ifdef K18_SMP_WORKER_PAUSE_GATED_PRODUCT
     // A scheduler ACK is meaningful only after both independent ingress
@@ -360,7 +370,7 @@ k18_smp_worker_enable_assigned:
     cmp     w11, #K18_NET_SMP_PRODUCT_VERSION
     b.ne    .Lpause_state
     ldr     x11, [x9, #K18_NET_SMP_PRODUCT_QGEN_OFF]
-    cmp     x11, x20
+    cmp     x11, x25
     b.ne    .Lpause_stale
     add     x11, x9, #K18_NET_SMP_PRODUCT_CLOSED_OFF
     ldar    w11, [x11]
@@ -390,10 +400,11 @@ k18_smp_worker_enable_assigned:
 .Lpause_state:
     mov     x0, #K18_SMP_WORKER_PAUSE_STATE
 .Lpause_resolve_return:
+    ldr     x25, [sp, #64]
     ldp     x23, x24, [sp, #48]
     ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]
-    ldp     x29, x30, [sp], #64
+    ldp     x29, x30, [sp], #80
     ret
 
 .global k18_smp_worker_sched_pause_request
@@ -404,6 +415,7 @@ k18_smp_worker_sched_pause_request:
     stp     x19, x20, [sp, #16]
     mov     x19, x0
     mov     x20, x1
+    mov     x2, xzr
     bl      .Lsched_pause_resolve
     cbnz    x0, .Lpause_request_return
     add     x9, x2, #K18_SMP_WORKER_SCHED_PAUSE_REQUEST
@@ -435,16 +447,31 @@ k18_smp_worker_sched_pause_poll:
     stp     x19, x20, [sp, #16]
     mov     x19, x0
     mov     x20, x1
+    mov     x2, xzr
     bl      .Lsched_pause_resolve
     cbnz    x0, .Lpause_poll_return
+    mov     x1, x20
+    bl      .Lpause_check_ack
+.Lpause_poll_return:
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+.size k18_smp_worker_sched_pause_poll, .-k18_smp_worker_sched_pause_poll
+
+// x1=old token,x2=scheduler,x3=runtime. Keeps both pointers intact.
+.Lpause_check_ack:
     add     x9, x2, #K18_SMP_WORKER_SCHED_PAUSE_REQUEST
     ldar    x9, [x9]
-    cmp     x9, x20
+    cmp     x9, x1
     b.ne    .Lpause_poll_stale
     add     x9, x2, #K18_SMP_WORKER_SCHED_PAUSE_ACK
     ldar    x9, [x9]
-    cmp     x9, x20
-    b.ne    .Lpause_poll_busy
+    cbz     x9, .Lpause_poll_busy
+    cmp     x9, x1
+    b.ne    .Lpause_poll_stale
+    ldr     w9, [x2, #K18_SMP_WORKER_SCHED_LAST]
+    cmp     w9, #K18_SMP_WORKER_IDLE
+    b.ne    .Lpause_poll_state
     ldr     w9, [x3, #K18_SMP_WORKER_ST_PHASE]
     cmp     w9, #K18_SMP_WORKER_PHASE_IDLE
     b.ne    .Lpause_poll_state
@@ -455,20 +482,16 @@ k18_smp_worker_sched_pause_poll:
     ldr     w9, [x3, #K18_SMP_WORKER_ST_TERMINAL_MAP]
     cbnz    w9, .Lpause_poll_state
     mov     x0, #K18_SMP_WORKER_PAUSE_OK
-    b       .Lpause_poll_return
+    ret
 .Lpause_poll_stale:
     mov     x0, #K18_SMP_WORKER_PAUSE_STALE
-    b       .Lpause_poll_return
+    ret
 .Lpause_poll_busy:
     mov     x0, #K18_SMP_WORKER_PAUSE_BUSY
-    b       .Lpause_poll_return
+    ret
 .Lpause_poll_state:
     mov     x0, #K18_SMP_WORKER_PAUSE_STATE
-.Lpause_poll_return:
-    ldp     x19, x20, [sp, #16]
-    ldp     x29, x30, [sp], #32
     ret
-.size k18_smp_worker_sched_pause_poll, .-k18_smp_worker_sched_pause_poll
 
 .global k18_smp_worker_sched_pause_cancel
 .type k18_smp_worker_sched_pause_cancel,%function
@@ -478,6 +501,7 @@ k18_smp_worker_sched_pause_cancel:
     stp     x19, x20, [sp, #16]
     mov     x19, x0
     mov     x20, x1
+    mov     x2, xzr
     bl      .Lsched_pause_resolve
     cbnz    x0, .Lpause_cancel_return
     add     x9, x2, #K18_SMP_WORKER_SCHED_PAUSE_REQUEST
@@ -499,6 +523,67 @@ k18_smp_worker_sched_pause_cancel:
     ldp     x29, x30, [sp], #32
     ret
 .size k18_smp_worker_sched_pause_cancel, .-k18_smp_worker_sched_pause_cancel
+
+.global k18_smp_worker_sched_resume_check
+.type k18_smp_worker_sched_resume_check,%function
+k18_smp_worker_sched_resume_check:
+    mov     x3, xzr
+    b       .Lresume_worker
+.size k18_smp_worker_sched_resume_check, .-k18_smp_worker_sched_resume_check
+
+.global k18_smp_worker_sched_resume
+.type k18_smp_worker_sched_resume,%function
+k18_smp_worker_sched_resume:
+    mov     x3, #1
+.Lresume_worker:
+    stp     x29, x30, [sp, #-48]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    mov     x19, x1                 // exact parked token
+    mov     x20, x2                 // successor dispatcher generation
+    mov     x21, x3                 // zero for a read-only check
+    cbz     x19, .Lworker_resume_stale
+    adds    x9, x19, #1
+    b.cs    .Lworker_resume_stale
+    cmp     x9, x20
+    b.ne    .Lworker_resume_stale
+    bl      .Lsched_pause_resolve
+    cbnz    x0, .Lworker_resume_return
+    mov     x1, x19
+    bl      .Lpause_check_ack
+    cbnz    x0, .Lworker_resume_return
+    cbz     x21, .Lworker_resume_return
+
+    // Until PAUSE_REQUEST is cleared, the secondary only reads that word.
+    // Reinitialize CPU-owned scratch with the same worker/context bindings.
+    mov     x22, x2
+    mov     x0, x3
+    ldr     w1, [x3, #K18_SMP_WORKER_ST_WORKER]
+    mov     x2, x20
+    ldr     x3, [x3, #K18_SMP_WORKER_ST_CONTEXTS]
+    bl      k18_smp_worker_init
+    cmp     x0, #K18_SMP_WORKER_DONE
+    b.ne    .Lworker_resume_state
+    add     x9, x22, #K18_SMP_WORKER_SCHED_PAUSE_ACK
+    stlr    xzr, [x9]
+    add     x9, x22, #K18_SMP_WORKER_SCHED_PAUSE_REQUEST
+    stlr    xzr, [x9]
+    dsb     ishst
+    K18_SMP_SCHED_NOTIFY
+    mov     x0, #K18_SMP_WORKER_PAUSE_OK
+    b       .Lworker_resume_return
+.Lworker_resume_stale:
+    mov     x0, #K18_SMP_WORKER_PAUSE_STALE
+    b       .Lworker_resume_return
+.Lworker_resume_state:
+    mov     x0, #K18_SMP_WORKER_PAUSE_STATE
+.Lworker_resume_return:
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #48
+    ret
+.size k18_smp_worker_sched_resume, .-k18_smp_worker_sched_resume
 #endif
 
 .global k18_smp_worker_sched_init
@@ -578,6 +663,8 @@ k18_smp_worker_sched_step:
 // clears this exact request token.
 .type .Lsched_pause_after_turn,%function
 .Lsched_pause_after_turn:
+    cmp     x0, #K18_SMP_WORKER_IDLE
+    b.ne    .Lsched_pause_return
     add     x13, x19, #K18_SMP_WORKER_SCHED_PAUSE_REQUEST
     ldar    x9, [x13]
     cbz     x9, .Lsched_pause_return

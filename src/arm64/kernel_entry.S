@@ -578,6 +578,14 @@ write_qemu_line:
 k18_boot_info_ptr:
     .zero 8
 
+#ifdef K18_NET_RECOVERY_TEST
+    .balign 4
+    .global k18_net_recovery_test_request
+    .hidden k18_net_recovery_test_request
+k18_net_recovery_test_request:
+    .zero 4
+#endif
+
     .balign K18_SMP_FAULT_BYTES
     .global k18_fault_record
     .global k18_fault_record_end

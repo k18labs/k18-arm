@@ -220,6 +220,50 @@ _start:
     cbnz    x0, fail_resume
     bl      wait_service_advance
     bl      wait_idle
+
+    // A parked worker can only rebind to the exact successor epoch. This
+    // model advances the dispatcher header directly to isolate worker resume.
+    ldr     x9, =k18_net_smp_product_state
+    mov     w10, #1
+    str     w10, [x9, #K18_NET_SMP_PRODUCT_CLOSED_OFF]
+    ldr     x9, =k18_smp_dispatch_state
+    str     w10, [x9, #K18_DISPATCH_INGRESS_CLOSED_OFF]
+    mov     x0, #1
+    mov     x1, #PAUSE_QGEN
+    bl      k18_smp_worker_sched_pause_request
+    cbnz    x0, fail_request
+    bl      notify_worker
+    bl      wait_ack
+    mov     x0, #1
+    mov     x1, #PAUSE_QGEN
+    mov     x2, #(PAUSE_QGEN+1)
+    bl      k18_smp_worker_sched_resume
+    cmp     x0, #K18_SMP_WORKER_PAUSE_STALE
+    b.ne    fail_resume
+    ldr     x9, =k18_smp_dispatch_state
+    mov     x10, #(PAUSE_QGEN+1)
+    str     x10, [x9, #K18_DISPATCH_GENERATION_OFF]
+    ldr     x9, =k18_net_smp_product_state
+    str     x10, [x9, #K18_NET_SMP_PRODUCT_QGEN_OFF]
+    str     x10, [x20, #K18_SMP_WORKER_SCHED_PAUSE_ACK]
+    mov     x0, #1
+    mov     x1, #PAUSE_QGEN
+    mov     x2, #(PAUSE_QGEN+1)
+    bl      k18_smp_worker_sched_resume
+    cmp     x0, #K18_SMP_WORKER_PAUSE_STALE
+    b.ne    fail_resume
+    mov     x10, #PAUSE_QGEN
+    str     x10, [x20, #K18_SMP_WORKER_SCHED_PAUSE_ACK]
+    mov     x0, #1
+    mov     x1, #PAUSE_QGEN
+    mov     x2, #(PAUSE_QGEN+1)
+    bl      k18_smp_worker_sched_resume
+    cbnz    x0, fail_resume
+    ldr     x9, [x20, #K18_SMP_WORKER_SCHED_RUNTIME + K18_SMP_WORKER_ST_QUEUE_GEN]
+    cmp     x9, #(PAUSE_QGEN+1)
+    b.ne    fail_resume
+    ldr     x9, [x20, #K18_SMP_WORKER_SCHED_PAUSE_REQUEST]
+    cbnz    x9, fail_resume
     ldr     x0, =pass_message
     bl      semihost_write0
     ldr     x1, =exit_success
@@ -342,6 +386,12 @@ k18_net_client_context_acquire:
 .global k18_net_client_context_release
 k18_net_client_context_release:
     mov     x0, #0
+    ret
+
+// This model isolates the scheduler and advances the dispatcher manually.
+.global k18_net_client_validate_aborted_epoch
+k18_net_client_validate_aborted_epoch:
+    mov     x0, #K18_DISPATCH_STATE
     ret
 
 .global k18_net_https_worker_step

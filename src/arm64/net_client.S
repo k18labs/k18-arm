@@ -2,6 +2,10 @@
 // Fixed-capacity connection tuple directory and context ownership manager.
 #include "net_client_abi.inc"
 #include "smp_worker_sched_abi.inc"
+#if defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) && defined(K18_SMP_WORKER_ASSIGNMENT)
+#include "net_smp_product_abi.inc"
+#include "net_smp_bridge_abi.inc"
+#endif
 
 .equ K18_NET_CLIENT_MAX_WORKERS, 2
 
@@ -753,6 +757,15 @@ k18_net_client_reap:
     b.hs    .Lclient_reap_argument
     bl      .Lclient_lock
     cbnz    x0, .Lclient_reap_busy
+#if defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) && defined(K18_SMP_WORKER_ASSIGNMENT)
+    // The recovery coordinator owns row retirement from closure through
+    // rebind. Timer-driven reaping must not retire a staged SYN-ACK row.
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    add     x9, x9, #K18_NET_SMP_PRODUCT_CLOSED_OFF
+    ldar    w9, [x9]
+    cbnz    w9, .Lclient_reap_busy_unlock
+#endif
     adrp    x9, k18_net_client_table
     add     x9, x9, :lo12:k18_net_client_table
     ldr     x10, [x9, #K18_NET_CLIENT_H_MAGIC]
@@ -920,6 +933,337 @@ k18_net_client_reap:
     ldp     x19, x20, [sp], #48
     ret
 .size k18_net_client_reap, .-k18_net_client_reap
+
+#if defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) && defined(K18_SMP_WORKER_ASSIGNMENT)
+#include "smp_abi.inc"
+#include "smp_dispatch_abi.inc"
+#include "net_tcp_frame_abi.inc"
+#endif
+
+#if defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) && defined(K18_SMP_WORKER_ASSIGNMENT)
+.equ K18_CLIENT_RECOVERY_ABORT,      0
+.equ K18_CLIENT_RECOVERY_STAGE,      1
+.equ K18_CLIENT_RECOVERY_PROVE_FREE, 2
+
+.global k18_net_client_prepare_abort_epoch
+.type k18_net_client_prepare_abort_epoch,%function
+k18_net_client_prepare_abort_epoch:
+    mov     x1, #K18_CLIENT_RECOVERY_STAGE
+    b       .Lclient_recovery_epoch
+.size k18_net_client_prepare_abort_epoch, .-k18_net_client_prepare_abort_epoch
+
+.global k18_net_client_validate_aborted_epoch
+.type k18_net_client_validate_aborted_epoch,%function
+k18_net_client_validate_aborted_epoch:
+    mov     x1, #K18_CLIENT_RECOVERY_PROVE_FREE
+    b       .Lclient_recovery_epoch
+.size k18_net_client_validate_aborted_epoch, .-k18_net_client_validate_aborted_epoch
+
+.global k18_net_client_abort_epoch
+.type k18_net_client_abort_epoch,%function
+// Recovery-only all-client abort. All validation, external quiescence proofs,
+// and both row checks complete before the first byte or status is modified.
+// x0=exact old dispatcher/product queue generation -> K18_NET_CLIENT status.
+k18_net_client_abort_epoch:
+    mov     x1, #K18_CLIENT_RECOVERY_ABORT
+.Lclient_recovery_epoch:
+    stp     x29, x30, [sp, #-80]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    str     x25, [sp, #64]
+    mov     x19, x0
+    mov     x25, x1
+    cbz     x19, .Labort_state
+    // k18_require_cpu0 validates hardware affinity, boot-slot identity and
+    // this PE's TPIDR binding independently of the APIs called below.
+    k18_require_cpu0 .Labort_state
+    adrp    x20, k18_net_smp_product_state
+    add     x20, x20, :lo12:k18_net_smp_product_state
+    ldr     x9, [x20, #K18_NET_SMP_PRODUCT_MAGIC_OFF]
+    ldr     x10, =K18_NET_SMP_PRODUCT_MAGIC
+    cmp     x9, x10
+    b.ne    .Labort_state
+    ldr     w9, [x20, #K18_NET_SMP_PRODUCT_VERSION_OFF]
+    cmp     w9, #K18_NET_SMP_PRODUCT_VERSION
+    b.ne    .Labort_state
+    ldr     x9, [x20, #K18_NET_SMP_PRODUCT_QGEN_OFF]
+    cmp     x9, x19
+    b.ne    .Labort_state
+    add     x10, x20, #K18_NET_SMP_PRODUCT_CLOSED_OFF
+    ldar    w9, [x10]
+    cmp     w9, #1
+    b.ne    .Labort_busy
+    adrp    x9, k18_smp_dispatch_state
+    add     x9, x9, :lo12:k18_smp_dispatch_state
+    add     x10, x9, #K18_DISPATCH_INGRESS_CLOSED_OFF
+    ldar    w9, [x10]
+    cmp     w9, #1
+    b.ne    .Labort_busy
+    ldr     w9, [x20, #K18_NET_SMP_PRODUCT_WORKERS_OFF]
+    cmp     w9, #2
+    b.ne    .Labort_state
+
+    // Product worker slots must be distinct, nonzero online CPUs with the
+    // exact assignment binding expected by pause_poll.
+    ldr     w22, [x20, #K18_NET_SMP_PRODUCT_SLOT0_OFF]
+    ldr     w23, [x20, #K18_NET_SMP_PRODUCT_SLOT1_OFF]
+    cmp     w22, #1
+    b.lo    .Labort_state
+    cmp     w22, #K18_SMP_MAX_CPUS
+    b.hs    .Labort_state
+    cmp     w23, #1
+    b.lo    .Labort_state
+    cmp     w23, #K18_SMP_MAX_CPUS
+    b.hs    .Labort_state
+    cmp     w22, w23
+    b.eq    .Labort_state
+    mov     x0, x22
+    mov     x1, x19
+    bl      k18_smp_worker_sched_pause_poll
+    cbnz    x0, .Labort_busy
+    mov     x0, x23
+    mov     x1, x19
+    bl      k18_smp_worker_sched_pause_poll
+    cbnz    x0, .Labort_busy
+    mov     x0, x19
+    bl      k18_smp_dispatch_validate_quiescent
+    cbnz    x0, .Labort_busy
+    mov     x0, x19
+    bl      k18_net_smp_cpu0_retry_pin
+    cbnz    x0, .Labort_busy
+
+    // Hold one manager lock across preflight and commit. Every possible
+    // error path before the first write releases without changing row bytes.
+    bl      .Lclient_lock
+    cbnz    x0, .Labort_busy
+    adrp    x20, k18_net_client_table
+    add     x20, x20, :lo12:k18_net_client_table
+    ldr     x9, [x20, #K18_NET_CLIENT_H_MAGIC]
+    ldr     x10, =K18_NET_CLIENT_MAGIC
+    cmp     x9, x10
+    b.ne    .Labort_table_state
+    ldr     w9, [x20, #K18_NET_CLIENT_H_VERSION]
+    cmp     w9, #K18_NET_CLIENT_VERSION
+    b.ne    .Labort_table_state
+    ldr     w9, [x20, #K18_NET_CLIENT_H_COUNT]
+    cmp     w9, #K18_NET_CLIENT_MAX
+    b.ne    .Labort_table_state
+    ldr     x24, [x20, #K18_NET_CLIENT_H_GENERATION]
+    mov     x10, #0
+    mov     x11, #2
+    add     x12, x20, #K18_NET_CLIENT_ROWS
+.Labort_preflight_row:
+    ldr     x13, [x12, #K18_NET_CLIENT_R_SERVICE_STATE]
+    adrp    x14, k18_net_client0_service_state
+    add     x14, x14, :lo12:k18_net_client0_service_state
+    cbz     x10, .Labort_service0
+    adrp    x14, k18_net_client1_service_state
+    add     x14, x14, :lo12:k18_net_client1_service_state
+.Labort_service0:
+    cmp     x13, x14
+    b.ne    .Labort_table_state
+    ldr     x13, [x12, #K18_NET_CLIENT_R_HTTPS_STATE]
+    cbz     x10, .Labort_https0
+    adrp    x14, k18_net_client1_https_state
+    add     x14, x14, :lo12:k18_net_client1_https_state
+    b       .Labort_https_ready
+.Labort_https0:
+    adrp    x14, k18_net_client0_https_state
+    add     x14, x14, :lo12:k18_net_client0_https_state
+.Labort_https_ready:
+    cmp     x13, x14
+    b.ne    .Labort_table_state
+#if K18_IPV6_SERVICE
+    ldr     x13, [x12, #K18_NET_CLIENT_R_IPV6_PRIVATE]
+    cbz     x10, .Labort_ipv6_private0
+    adrp    x14, k18_net_client1_ipv6_private
+    add     x14, x14, :lo12:k18_net_client1_ipv6_private
+    b       .Labort_ipv6_private_ready
+.Labort_ipv6_private0:
+    adrp    x14, k18_net_client0_ipv6_private
+    add     x14, x14, :lo12:k18_net_client0_ipv6_private
+.Labort_ipv6_private_ready:
+    cmp     x13, x14
+    b.ne    .Labort_table_state
+    ldr     x13, [x12, #K18_NET_CLIENT_R_IPV6_CONTROL]
+    adrp    x14, k18_net_service_ipv6_state
+    add     x14, x14, :lo12:k18_net_service_ipv6_state
+    add     x14, x14, #K18_NET_CLIENT_IPV6_PRIVATE_BYTES
+    cmp     x13, x14
+    b.ne    .Labort_table_state
+#else
+    ldr     x13, [x12, #K18_NET_CLIENT_R_IPV6_PRIVATE]
+    cbnz    x13, .Labort_table_state
+    ldr     x13, [x12, #K18_NET_CLIENT_R_IPV6_CONTROL]
+    cbnz    x13, .Labort_table_state
+#endif
+    ldr     x13, [x12, #K18_NET_CLIENT_R_LEASE_COUNT]
+    cbnz    x13, .Labort_busy_unlock
+    add     x14, x12, #K18_NET_CLIENT_R_STATUS
+    ldar    w13, [x14]
+    cbnz    w13, .Labort_check_live_row
+    cmp     x25, #K18_CLIENT_RECOVERY_PROVE_FREE
+    b.ne    .Labort_row_next
+    ldr     x13, [x12, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    cbnz    x13, .Labort_table_state
+    b       .Labort_row_next
+.Labort_check_live_row:
+    cmp     x25, #K18_CLIENT_RECOVERY_PROVE_FREE
+    b.eq    .Labort_busy_unlock
+    cmp     w13, #K18_NET_CLIENT_ACTIVE
+    b.eq    .Labort_live_row
+    cmp     w13, #K18_NET_CLIENT_DRAINING
+    b.ne    .Labort_table_state
+.Labort_live_row:
+    ldr     x13, [x12, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    cmp     x13, x19
+    b.ne    .Labort_stale_unlock
+    ldr     w13, [x12, #K18_NET_CLIENT_R_WORKER]
+    cmp     w13, #K18_NET_CLIENT_MAX_WORKERS
+    b.hs    .Labort_table_state
+    ldr     x13, [x12, #K18_NET_CLIENT_R_GENERATION]
+    cbz     x13, .Labort_table_state
+    cmp     x13, x24
+    b.hi    .Labort_table_state
+    b       .Labort_row_next
+.Labort_row_next:
+    add     x12, x12, #K18_NET_CLIENT_ROW_BYTES
+    add     x10, x10, #1
+    cmp     x10, #2
+    b.lo    .Labort_preflight_row
+
+    // The only staged token form accepted is empty or one well-formed token
+    // owned by one of the rows just preflighted. Reject reserved/corrupt data.
+    adrp    x21, k18_net_smp_product_pending_synack_len
+    add     x21, x21, :lo12:k18_net_smp_product_pending_synack_len
+    ldr     x9, [x21, #K18_NET_SMP_SYNACK_LEN]
+    cbz     x9, .Labort_synack_empty
+    cmp     x25, #K18_CLIENT_RECOVERY_PROVE_FREE
+    b.eq    .Labort_busy_unlock
+    cmp     x9, #K18_TCP_FRAME_HEADER_BYTES
+    b.lo    .Labort_table_state
+    cmp     x9, #K18_DISPATCH_MAX_FRAME_BYTES
+    b.hi    .Labort_table_state
+    ldr     x10, [x21, #K18_NET_SMP_SYNACK_SLOT]
+    cmp     x10, #K18_NET_CLIENT_MAX
+    b.hs    .Labort_table_state
+    ldr     x11, [x21, #K18_NET_SMP_SYNACK_CLIENT_GEN]
+    cbz     x11, .Labort_table_state
+    ldr     x12, [x21, #K18_NET_SMP_SYNACK_WORKER]
+    cmp     x12, #K18_NET_CLIENT_MAX_WORKERS
+    b.hs    .Labort_table_state
+    ldr     x13, [x21, #K18_NET_SMP_SYNACK_QGEN]
+    cmp     x13, x19
+    b.ne    .Labort_stale_unlock
+    add     x14, x20, #K18_NET_CLIENT_ROWS
+    add     x14, x14, x10, lsl #7
+    add     x15, x14, #K18_NET_CLIENT_R_STATUS
+    ldar    w15, [x15]
+    cmp     w15, #K18_NET_CLIENT_ACTIVE
+    b.eq    .Labort_synack_match
+    cmp     w15, #K18_NET_CLIENT_DRAINING
+    b.ne    .Labort_stale_unlock
+.Labort_synack_match:
+    ldr     x15, [x14, #K18_NET_CLIENT_R_GENERATION]
+    cmp     x15, x11
+    b.ne    .Labort_stale_unlock
+    ldr     w15, [x14, #K18_NET_CLIENT_R_WORKER]
+    cmp     w15, w12
+    b.ne    .Labort_stale_unlock
+    ldr     x15, [x14, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    cmp     x15, x19
+    b.ne    .Labort_stale_unlock
+.Labort_synack_empty:
+    cmp     x25, #K18_CLIENT_RECOVERY_PROVE_FREE
+    b.eq    .Labort_commit_done
+    // Commit: wipe complete staged storage, then both fixed client contexts
+    // while preserving HTTPS tick/site config and shared IPv6 control.
+    adrp    x20, k18_net_client_table
+    add     x20, x20, :lo12:k18_net_client_table
+    adrp    x21, k18_net_smp_product_pending_synack_len
+    add     x21, x21, :lo12:k18_net_smp_product_pending_synack_len
+    adrp    x0, k18_net_smp_product_route_frame
+    add     x0, x0, :lo12:k18_net_smp_product_route_frame
+    mov     x1, #K18_NET_SMP_PRODUCT_ROUTE_FRAME_BYTES
+    bl      .Lclient_zero_bytes
+    mov     x0, x21
+    mov     x1, #K18_NET_SMP_SYNACK_BYTES
+    bl      .Lclient_zero_bytes
+    cmp     x25, #K18_CLIENT_RECOVERY_STAGE
+    b.eq    .Labort_commit_done
+    add     x22, x20, #K18_NET_CLIENT_ROWS
+    mov     x23, #2
+.Labort_commit_row:
+    ldr     x0, [x22, #K18_NET_CLIENT_R_SERVICE_STATE]
+    mov     x1, #K18_NET_CLIENT_SERVICE_BYTES
+    bl      .Lclient_zero_bytes
+    ldr     x0, [x22, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x1, =HTTPS_TICK_HZ_VALUE
+    bl      .Lclient_zero_bytes
+    ldr     x0, [x22, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x9, =HTTPS_TICK_HZ_VALUE + 8
+    add     x0, x0, x9
+    str     xzr, [x0]
+    ldr     x0, [x22, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x9, =HTTPS_SITE_DESC + K18_HTTP_SITE_DESC_BYTES
+    add     x0, x0, x9
+    str     xzr, [x0]
+    ldr     x0, [x22, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x9, =HTTPS_SITE_DESC + K18_HTTP_SITE_DESC_BYTES + 8
+    add     x0, x0, x9
+    mov     x1, #(K18_NET_CLIENT_HTTPS_BYTES - HTTPS_SITE_DESC - K18_HTTP_SITE_DESC_BYTES - 8)
+    bl      .Lclient_zero_bytes
+#if K18_IPV6_SERVICE
+    ldr     x0, [x22, #K18_NET_CLIENT_R_IPV6_PRIVATE]
+    mov     x1, #K18_NET_CLIENT_IPV6_PRIVATE_BYTES
+    bl      .Lclient_zero_bytes
+#endif
+    // Clear only mutable tuple metadata. Fixed pointers, row generation,
+    // directory high-water, and row-local reserved/padding remain intact.
+    str     wzr, [x22, #K18_NET_CLIENT_R_FAMILY]
+    str     xzr, [x22, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    str     wzr, [x22, #K18_NET_CLIENT_R_WORKER]
+    str     wzr, [x22, #K18_NET_CLIENT_R_FLAGS]
+    strh    wzr, [x22, #K18_NET_CLIENT_R_LOCAL_PORT]
+    strh    wzr, [x22, #K18_NET_CLIENT_R_REMOTE_PORT]
+    stp     xzr, xzr, [x22, #K18_NET_CLIENT_R_LOCAL_ADDRESS]
+    stp     xzr, xzr, [x22, #K18_NET_CLIENT_R_REMOTE_ADDRESS]
+    str     xzr, [x22, #K18_NET_CLIENT_R_LEASE_COUNT]
+    stlr    wzr, [x22, #K18_NET_CLIENT_R_STATUS]
+    add     x22, x22, #K18_NET_CLIENT_ROW_BYTES
+    subs    x23, x23, #1
+    b.ne    .Labort_commit_row
+.Labort_commit_done:
+    bl      .Lclient_unlock
+    mov     x0, #K18_NET_CLIENT_ABORT_OK
+    b       .Labort_return
+.Labort_table_state:
+    mov     x0, #K18_NET_CLIENT_ABORT_STATE
+    b       .Labort_unlock_return
+.Labort_stale_unlock:
+    mov     x0, #K18_NET_CLIENT_STALE
+    b       .Labort_unlock_return
+.Labort_busy_unlock:
+    mov     x0, #K18_NET_CLIENT_ABORT_BUSY
+.Labort_unlock_return:
+    bl      .Lclient_unlock
+    b       .Labort_return
+.Labort_busy:
+    mov     x0, #K18_NET_CLIENT_ABORT_BUSY
+    b       .Labort_return
+.Labort_state:
+    mov     x0, #K18_NET_CLIENT_ABORT_STATE
+.Labort_return:
+    ldr     x25, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+.size k18_net_client_abort_epoch, .-k18_net_client_abort_epoch
+#endif
 
 .global k18_net_client_completion_valid
 .type k18_net_client_completion_valid,%function

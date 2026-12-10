@@ -455,7 +455,7 @@ k18_net_service_connection_info_ctx:
     mov     x0, #K18_NET_SERVICE_TCP
     b       .Lsvc_emit_return
 .Lsvc_emit_runtime_error:
-#if K18_IPV6_SERVICE
+#if K18_IPV6_SERVICE && (!defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) || !defined(K18_SMP_WORKER_ASSIGNMENT))
     bl      k18_net_runtime_quiesce
 #endif
     mov     w9, #K18_NET_SERVICE_FAILED
@@ -1072,7 +1072,10 @@ k18_net_service_step_ctx:
     b       .Lsvc_step_return
 .Lsvc_step_dhcp_lost:
     mov     x0, x26
-    b       .Lsvc_step_rearm_failed
+    // A DHCP NAK/lease cutoff is a policy outcome, not a device recovery
+    // trigger. Preserve its precise runtime reason and quiesce immediately.
+    bl      k18_net_runtime_quiesce
+    b       .Lsvc_step_runtime_error
 .Lsvc_step_rearm_drop:
     // All parser/tuple/sequence drops still release a successfully borrowed
     // page, and the TCP state machine was not touched unless parsing succeeded.
@@ -1091,8 +1094,10 @@ k18_net_service_step_ctx:
     cbnz    x0, .Lsvc_step_rearm_failed
     // A broken route invariant must not leave the shared DMA descriptor active
     // when the outer HTTPS callback wipes state and parks CPU0.
+#if !defined(K18_SMP_WORKER_ASSIGNMENT)
     mov     x0, #K18_NETRT_ERR_STATE
     bl      k18_net_runtime_quiesce
+#endif
     b       .Lsvc_step_runtime_error
 #endif
 .Lsvc_step_window_ack_rearm:
@@ -1142,7 +1147,9 @@ k18_net_service_step_ctx:
 .Lsvc_step_rearm_failed:
     // Preserve the runtime reason. An unexpected borrow error must not
     // post RX. A failed rearm may already have published, so do not retry.
+#if !defined(K18_SMP_PRODUCT_ROUTE_CANDIDATE) || !defined(K18_SMP_WORKER_ASSIGNMENT)
     bl      k18_net_runtime_quiesce
+#endif
 .Lsvc_step_runtime_error:
     mov     w9, #K18_NET_SERVICE_FAILED
     str     w9, [x19, #K18_NET_SERVICE_ST_STATUS]

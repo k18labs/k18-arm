@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
 import os
 import subprocess
@@ -45,6 +46,10 @@ class RejectionTests(unittest.TestCase):
     def test_first_rejection_and_load_error_without_fallback_are_incomplete(self):
         with self.assertRaisesRegex(RuntimeError, "missing.*fallback"):
             reject.check_output("tamper", BOOT + RETURN)
+
+    def test_incomplete_diagnostic_reports_captured_tail(self):
+        with self.assertRaisesRegex(RuntimeError, "missing invalid-fdt rejection"):
+            reject.check_output("invalid-fdt", b"firmware output\r\n")
 
     def test_aavmf_retry_requires_both_firmware_returns(self):
         reject.check_output("tamper", BOOT + RETURN + BOOT + FALLBACK_RETURN)

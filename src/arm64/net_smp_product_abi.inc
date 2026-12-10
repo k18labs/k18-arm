@@ -19,6 +19,7 @@
 .equ K18_NET_SMP_PRODUCT_SLOT1_OFF,   28
 
 .equ K18_NET_SMP_PRODUCT_CLOSED_OFF,  32 // u32; zero while accepting TCP
+.equ K18_NET_SMP_PRODUCT_PAUSE_TOKEN_OFF, 40 // u64; exact proven old epoch
 // CPU0 publishes this record at k18_net_smp_product_pending_synack_len.
 // A nonzero length identifies a staged frame and its exact published route.
 .equ K18_NET_SMP_SYNACK_LEN,          0
@@ -38,6 +39,8 @@
 .equ K18_NET_SMP_PRODUCT_BUSY,        7
 .equ K18_NET_SMP_PRODUCT_FATAL,       8
 .equ K18_NET_SMP_PRODUCT_NOT_USED,    9
+.equ K18_NET_SMP_PRODUCT_TIMEOUT,    10
+.equ K18_NET_SMP_PRODUCT_PAUSE_MAX_ROUNDS, (1 << 20)
 
 // k18_net_smp_product_init(x0=tick_hz) -> x0=status,x1=eligible workers.
 // Called once by CPU0 after RNDR/DRBG startup and before any client routing.
@@ -53,6 +56,16 @@
 // then dispatcher CLOSED. Every product ingress publisher checks the former.
 // Authenticated CPU0 closes both ingress gates idempotently. OK describes
 // admission only. Existing workers, pins, slabs and staged TX remain owned.
+// pause(x0=old qgen) -> product status. Routed two-worker product only.
+// Closes admission, settles software ownership and the staged SYN-ACK, and
+// publishes the old epoch as the pause token. Both gates stay closed on
+// timeout/failure. Call between CPU0 service turns, with no live borrow.
+// rekey(x0=exact pause token) -> x0=product status,x1=new qgen or zero.
+// After confirmed device reset, batch-aborts the old clients and rekeys all
+// dispatcher endpoints. The workers and both ingress gates remain parked.
+// resume(x0=exact old pause token,x1=exact new qgen) -> product status.
+// CPU0 calls after the matching DHCP ACK and product config refresh. Both
+// worker runtimes are rebound before ingress is reopened.
 // Candidate-only service seam:
 // route_borrowed(x0=already-validated borrowed frame,x1=len,x2=now,
 //                x3=preferred worker 0 or 1,x4=parsed TCP flags,

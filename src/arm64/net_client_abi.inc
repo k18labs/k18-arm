@@ -66,6 +66,13 @@
 .equ K18_NET_CLIENT_BUSY,                 5
 .equ K18_NET_CLIENT_NOT_FOUND,            6
 
+// Recovery-only batch abort. CPU0 passes the exact closed old dispatcher
+// queue generation; all workers, dispatcher ownership, bridge pins and both
+// client rows must be proven quiescent before either context is wiped.
+.equ K18_NET_CLIENT_ABORT_OK,             K18_NET_CLIENT_OK
+.equ K18_NET_CLIENT_ABORT_BUSY,           K18_NET_CLIENT_BUSY
+.equ K18_NET_CLIENT_ABORT_STATE,           K18_NET_CLIENT_STATE
+
 // This manager is fixed at two tuple rows and the two-worker dispatcher limit.
 // Metadata critical sections have a 64-attempt bounded lock. Large bounded
 // state wipes occur only after a row has been atomically marked ALLOCATING or
@@ -109,7 +116,16 @@
 // reap(x0=slot,x1=generation) -> status. Reuse is published only after the
 // lease count is zero, TCP is CLOSED, assigned-worker state is quiescent for
 // this generation, and all mutable context bytes are wiped. Legacy x2/x3
-// inputs are ignored and cannot authorize reuse.
+// inputs are ignored and cannot authorize reuse. The routed product returns
+// BUSY during recovery admission closure.
 // completion_valid(x0=slot,x1=client-generation,x2=queue-generation)->status.
 // Generation never wraps; malformed or uncertain state fails closed.
+// prepare_abort_epoch(x0=exact closed old qgen) -> client status. Proves both
+// worker ACKs, dispatcher, bridge and client leases, then validates and retires
+// staged SYN-ACK storage while leaving client rows and contexts intact.
+// validate_aborted_epoch(x0=exact closed old qgen) -> client status. Rechecks
+// the same proofs and requires both rows FREE and no staged SYN-ACK.
+// abort_epoch(x0=exact closed old queue-generation)->OK/BUSY/STATE. Product
+// candidate only. This CPU0 recovery operation preflights both rows and the
+// staged SYN-ACK before atomically committing a complete mutable-state scrub.
 .endif

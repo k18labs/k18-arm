@@ -43,7 +43,7 @@ PHASE2_MANIFESTS := mmio-probe fdt-test platform-test memory-test mmu-tables-tes
 	phase2-build-arm-product phase2-product-check phase2-live-dhcp-check \
 	phase2-https-product-check phase2-ipv4-only-https-check phase2-dhcp-maintenance-check \
 	phase2-concurrent-https-product-check phase2-concurrent-https-cpu-matrix-check phase2-client-lifecycle-check \
-	phase2-ipv6-https-check \
+	phase2-ipv6-https-check phase2-network-recovery-check \
 	phase2-build-p256-test p256-test ipv6-neighbor-model-check net-client-model-check \
 	phase2-net-client-check phase2-net-service-worker-check \
 	phase2-net-https-client-api-check \
@@ -238,6 +238,12 @@ phase2-ipv6-https-check:
 		--strict-qemu "$(STRICT_QEMU)" --strict-firmware-code "$(STRICT_FIRMWARE_CODE)" \
 		--firmware-vars "$(FIRMWARE_VARS)"
 
+# Test-only trigger in a disposable strict-QEMU image with two HTTPS workers.
+phase2-network-recovery-check:
+	K18_TEST_SCRATCH_ROOT=/tmp/k18-arm-test-scratch unshare --user --map-root-user --net $(PYTHON) tools/qemu_network_recovery.py \
+		--strict-qemu "$(STRICT_QEMU)" --strict-firmware-code "$(STRICT_FIRMWARE_CODE)" \
+		--firmware-vars "$(FIRMWARE_VARS)"
+
 # Isolated test image: deterministic entropy and echo handling never enter the
 # normal arm-product manifest.
 phase2-build-tcp-echo-test:
@@ -381,7 +387,7 @@ phase2-qemu-check: phase2-mmio-check phase2-fdt-check phase2-platform-check \
 
 phase2-check: check phase2-product phase2-builds phase2-qemu-check \
 	phase2-https-product-check phase2-ipv4-only-https-check \
-	phase2-dhcp-maintenance-check phase2-ipv6-https-check \
+	phase2-dhcp-maintenance-check phase2-ipv6-https-check phase2-network-recovery-check \
 	phase2-concurrent-https-product-check phase2-concurrent-https-cpu-matrix-check phase2-client-lifecycle-check
 
 reproduce-check: product

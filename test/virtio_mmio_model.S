@@ -127,7 +127,10 @@ _start:
     b       test_fail
 20:
     bl      test_runtime_reset
+    cbnz    x0, 21f
+    bl      test_reset_proof_mismatch
     cbz     x0, 17f
+21:
     ldr     x0, =msg_fail_reset_api
     b       test_fail
 17:
@@ -1158,6 +1161,8 @@ test_runtime_reset:
     mov     x2, #2
     bl      k18_virtio_queue_activate
     cbnz    x0, .Lruntime_reset_fail
+    // A successful explicit reset carries a one-shot, read-verified STATUS=0
+    // proof into init. Replacement negotiation must not issue another reset.
     adrp    x0, transport_state
     add     x0, x0, :lo12:transport_state
     mov     x1, #32
@@ -1229,7 +1234,7 @@ test_runtime_reset:
     cmp     w10, #1
     b.ne    .Lruntime_reset_fail
     ldr     w10, [x9, #MODEL_CTRL_RESET_COUNT]
-    cmp     w10, #3
+    cmp     w10, #2
     b.ne    .Lruntime_reset_fail
 
     mov     w21, #K18_VMIO_ERR_TIMEOUT
@@ -1301,6 +1306,53 @@ test_runtime_reset:
     mov     x0, #1
 .Lruntime_reset_done:
     ldp     x20, x21, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+
+// A reset proof is only valid while the backend still reads STATUS=0. Mutate
+// the fake device after reset and prove init rejects it without another write.
+test_reset_proof_mismatch:
+    stp     x29, x30, [sp, #-32]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    bl      queue_test_prepare
+    cbnz    x0, .Lproof_mismatch_fail
+    adrp    x0, transport_state
+    add     x0, x0, :lo12:transport_state
+    mov     x1, #32
+    bl      k18_virtio_mmio_reset
+    cbnz    x0, .Lproof_mismatch_fail
+    adrp    x9, model_ctx
+    add     x9, x9, :lo12:model_ctx
+    mov     w10, #1
+    str     w10, [x9, #K18_VMIO_REG_STATUS]
+    ldr     w19, [x9, #MODEL_CTRL_WRITE_COUNT]
+    adrp    x0, transport_state
+    add     x0, x0, :lo12:transport_state
+    adrp    x1, ops
+    add     x1, x1, :lo12:ops
+    mov     x2, #K18_VMIO_APERTURE_MIN
+    mov     x3, xzr
+    mov     x4, xzr
+    mov     x5, #32
+    LOAD_AUTH_CONTEXT
+    bl      k18_virtio_mmio_init
+    cmp     x0, #K18_VMIO_ERR_STATUS
+    b.ne    .Lproof_mismatch_fail
+    adrp    x9, model_ctx
+    add     x9, x9, :lo12:model_ctx
+    ldr     w10, [x9, #MODEL_CTRL_WRITE_COUNT]
+    cmp     w10, w19
+    b.ne    .Lproof_mismatch_fail
+    ldr     w10, [x9, #MODEL_CTRL_RESET_COUNT]
+    cmp     w10, #2
+    b.ne    .Lproof_mismatch_fail
+    mov     x0, xzr
+    b       .Lproof_mismatch_done
+.Lproof_mismatch_fail:
+    mov     x0, #1
+.Lproof_mismatch_done:
+    ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #32
     ret
 

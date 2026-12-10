@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "boot_abi.inc"
 #include "phase2_fdt_abi.inc"
 #include "phase2_platform_abi.inc"
@@ -107,9 +108,6 @@ k18_mmu_test_entry:
     mov     w9, #K18_MMU_TEST_CASE
     str     w9, [x20, #MMU_RUN_CASE_OFFSET]
 
-    adrp    x9, k18_boot_info_ptr
-    add     x9, x9, :lo12:k18_boot_info_ptr
-    str     x19, [x9]                     // Safe physical exception stack before alias setup.
     adrp    x9, k18_mmu_active
     add     x9, x9, :lo12:k18_mmu_active
     str     wzr, [x9]
@@ -120,10 +118,8 @@ k18_mmu_test_entry:
     add     x9, x9, :lo12:k18_fault_record
     str     xzr, [x9, #FAULT_MAGIC_OFFSET]
 
-    adrp    x9, k18_vectors
-    add     x9, x9, :lo12:k18_vectors
-    msr     VBAR_EL1, x9
-    isb
+    mov     x0, x19
+    bl      k18_install_boot_vectors
 
     // Observe the selected live firmware profile before replacing the inputs
     // with the bounded synthetic fixture used by the MMU contract tests.
@@ -234,6 +230,7 @@ k18_mmu_test_entry:
     add     x1, x1, :lo12:k18_platform_output
     adrp    x2, k18_memory_state
     add     x2, x2, :lo12:k18_memory_state
+    mov     x3, xzr
     bl      k18_mmu_build
     cbnz    x0, .Ltest_fail_mmu
     mov     x0, x21
@@ -241,6 +238,7 @@ k18_mmu_test_entry:
     add     x1, x1, :lo12:k18_mmu_output
     adrp    x2, k18_memory_state
     add     x2, x2, :lo12:k18_memory_state
+    mov     x3, xzr
     bl      k18_mmu_map_stack_aliases
     cbnz    x0, .Ltest_fail_alias
 

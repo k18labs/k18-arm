@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Run TCP service behavior and borrowed RX lifetime checks under AArch64 QEMU."""
 from pathlib import Path
 import os

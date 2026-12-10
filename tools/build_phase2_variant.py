@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Build a manifest-selected AArch64 EFI image, kernel image, or pair."""
 
 import argparse
@@ -59,9 +60,13 @@ def parse_manifest(manifest_path):
         raise BuildError("manifest root must be a JSON object")
     allowed = {"kind", "efi_sources", "kernel_sources", "efi_entry", "kernel_entry",
                "defines", "include_paths", "kernel_linker_script"}
+    allowed.add("modification_notice")
     unknown = set(data) - allowed
     if unknown:
         raise BuildError("unknown manifest keys: " + ", ".join(sorted(unknown)))
+    if ("modification_notice" in data and data["modification_notice"] !=
+            "Modified by K18 ARM contributors in 2026."):
+        raise BuildError("invalid manifest modification_notice")
     kind = data.get("kind")
     if kind not in KINDS:
         raise BuildError("kind must be efi-only, kernel-only, or efi-kernel")

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "boot_abi.inc"
 #include "clock_test_abi.inc"
 
@@ -134,6 +136,13 @@ k18_clock_test_after:
     str     x9, [x19, #CLOCK_RESULT_DAIF]
     mov     x9, #4                  // Pre/post samples plus deadline endpoints.
     str     x9, [x19, #CLOCK_RESULT_SAMPLES]
+#ifdef K18_TIMER_EVENT_STREAM_TEST
+    // Isolated opt-in probe: verify the EL1 Generic Timer event stream wakes
+    // WFE and remains within the selected EVNTI interval at live CNTFRQ.
+    mov     x0, x19
+    bl      k18_timer_event_stream_probe
+    cbnz    x0, .Lclock_test_bad
+#endif
     mov     x9, #1                  // Publish success only after all checks.
     str     x9, [x19, #CLOCK_RESULT_STATUS_OFF]
     mov     x9, x19

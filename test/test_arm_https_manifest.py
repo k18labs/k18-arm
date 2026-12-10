@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Tests for the fixed local HTTPS product manifest and embedded site source."""
 
 import json
@@ -49,6 +50,8 @@ class HttpsManifestTests(unittest.TestCase):
     def test_product_manifest_is_fixed_and_excludes_test_adapters(self):
         data = arm_https_manifest.manifest_spec(require_inputs=False)
         self.assertIn("K18_HTTPS_PRODUCT=1", data["defines"])
+        self.assertIn("K18_SMP_STARTUP=1", data["defines"])
+        self.assertIn("K18_SMP_RNG_STARTUP=1", data["defines"])
         self.assertIn("src/arm64/net_https_app.S", data["kernel_sources"])
         self.assertIn("src/arm64/net_http.S", data["kernel_sources"])
         self.assertIn("build/phase2/https-local/site_blob.S", data["kernel_sources"])
@@ -56,6 +59,43 @@ class HttpsManifestTests(unittest.TestCase):
         self.assertIn("src/arm64/ecdsa_der.S", data["kernel_sources"])
         self.assertNotIn("src/arm64/net_tls_test.S", data["kernel_sources"])
         self.assertNotIn("K18_TLS_TCP_TEST=1", data["defines"])
+
+    def test_product_manifest_includes_concurrent_ipv4_https_worker_path(self):
+        data = arm_https_manifest.manifest_spec(require_inputs=False)
+        required_sources = {
+            "src/arm64/net_client.S",
+            "src/arm64/net_service_worker.S",
+            "src/arm64/net_https_worker.S",
+            "src/arm64/net_smp_bridge.S",
+            "src/arm64/net_smp_egress.S",
+            "src/arm64/net_smp_route.S",
+            "src/arm64/smp_queue.S",
+            "src/arm64/smp_dispatch.S",
+            "src/arm64/smp_worker.S",
+            "src/arm64/smp_worker_sched.S",
+            "src/arm64/net_smp_product.S",
+        }
+        self.assertTrue(required_sources.issubset(data["kernel_sources"]))
+        self.assertIn("K18_SMP_PRODUCT_CANDIDATE=1", data["defines"])
+        self.assertIn("K18_SMP_PRODUCT_ROUTE_CANDIDATE=1", data["defines"])
+        self.assertIn("K18_SMP_CLIENT_TIMER_POLL=1", data["defines"])
+
+    def test_product_route_sources_exclude_qmp_debug_instrumentation(self):
+        data = arm_https_manifest.manifest_spec(require_inputs=False)
+        source_names = {
+            "src/arm64/net_smp_product.S",
+            "src/arm64/net_service.S",
+            "src/arm64/net_runtime.S",
+            "src/arm64/net_https_worker.S",
+            "src/arm64/smp_worker.S",
+        }
+        self.assertTrue(source_names.issubset(data["kernel_sources"]))
+        for relative in source_names:
+            source = (arm_https_manifest.ROOT / relative).read_text(encoding="utf-8")
+            self.assertNotIn("k18_" + "net_smp_product_diag_", source, relative)
+            self.assertNotIn("k18_" + "net_runtime_diag_tx_busy", source, relative)
+            self.assertNotIn("k18_" + "smp_worker_diag", source, relative)
+            self.assertNotIn("k18_" + "net_https_worker_diag", source, relative)
 
     def test_dual_stack_default_excludes_ipv6_only_when_explicitly_requested(self):
         default = arm_https_manifest.manifest_spec(require_inputs=False)

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Wire-level known answers for the transport-free AArch64 TLS server."""
 from datetime import datetime, timezone
 import hashlib
@@ -91,7 +92,8 @@ def make_cert():
     return cert.public_bytes(serialization.Encoding.DER)
 
 
-def reference(prefix, server, certificate, *, edge_cases=False):
+def reference(prefix, server, certificate, *, edge_cases=False, api_http_request=None,
+              api_http_response=None):
     """Compute each transcript boundary and both traffic epochs independently."""
     trace = prefix + server
     server_key = x25519.X25519PrivateKey.from_private_bytes(SERVER_PRIVATE)
@@ -123,7 +125,20 @@ def reference(prefix, server, certificate, *, edge_cases=False):
         "app_in": seal(app_rx, 0, b"request", 23), "app_out": seal(app_tx, 0, b"response", 23),
         "close": seal(app_rx, 0, b"\x01\x00", 21), "shutdown": seal(app_tx, 0, b"\x01\x00", 21), "repeated": seal(app_rx, 0, finished),
         "hash": final_hash,
+        # Test-only deterministic signer output for faster end-to-end models.
+        "sign_raw": r.to_bytes(32, "big") + s.to_bytes(32, "big"),
     }
+
+    if api_http_request is not None:
+        # Two independently sealed records split the HTTP request across an
+        # application-data boundary. Sequence numbers continue after Finished.
+        split = max(1, len(api_http_request) // 2)
+        records["api_http_a"] = seal(app_rx, 0, api_http_request[:split], 23)
+        records["api_http_b"] = seal(app_rx, 1, api_http_request[split:], 23)
+        records["api_http_close"] = seal(app_rx, 2, b"\x01\x00", 21)
+        records["api_http_unexpected"] = seal(app_rx, 2, handshake(1, b"x"), 22)
+    if api_http_response is not None:
+        records["api_http_response"] = seal(app_tx, 0, api_http_response, 23)
 
     if edge_cases:
         last = (1 << 20) - 1
@@ -139,7 +154,7 @@ def reference(prefix, server, certificate, *, edge_cases=False):
     return records
 
 
-def fixture(directory):
+def fixture(directory, *, api_http_request=None, api_http_response=None):
     cert = make_cert()
     (directory / "conn_identity.inc").write_bytes(embed_tls_identity.encode_include([cert], 7))
     share = b"\0\x1d" + vector(CLIENT.public_key().public_bytes_raw())
@@ -162,8 +177,14 @@ def fixture(directory):
         "bad_modes": record(client_hello(share, modes=b"\x02\x01")),
         "bad_padding": record(client_hello(share, b"\x01")), "bad_frame": record(direct)[:-1],
     }
+    if api_http_request is not None:
+        values["api_http_plain_request"] = api_http_request
+    if api_http_response is not None:
+        values["api_http_plain_response"] = api_http_response
     for tag, prefix, compat in (("direct", direct, CCS), ("retried", handshake(254, sha(initial)) + hrr + direct, b"")):
-        parts = reference(prefix, hello, cert, edge_cases=(tag == "direct"))
+        parts = reference(prefix, hello, cert, edge_cases=(tag == "direct"),
+                          api_http_request=api_http_request if tag == "direct" else None,
+                          api_http_response=api_http_response if tag == "direct" else None)
         parts["flight"] = record(hello) + compat + parts["flight"]
         parts["bad_tag"] = parts["finished"][:-1] + bytes([parts["finished"][-1] ^ 1])
         for name, data in parts.items():

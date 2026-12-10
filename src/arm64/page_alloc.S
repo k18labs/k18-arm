@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "phase2_memory_abi.inc"
 
 // x0=page count, x1=alignment in pages, x2=max physical address (0=unbounded).

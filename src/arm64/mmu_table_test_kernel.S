@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "boot_abi.inc"
 #include "phase2_fdt_abi.inc"
 #include "phase2_platform_abi.inc"
@@ -146,6 +147,7 @@ kernel_entry:
     mov     x1, x23
     adrp    x2, k18_memory_state
     add     x2, x2, :lo12:k18_memory_state
+    mov     x3, xzr
     bl      k18_mmu_build
     cmp     x0, #K18_MMU_STATUS_ARGUMENT
     b.ne    .Lfail_bad_argument
@@ -155,6 +157,7 @@ kernel_entry:
     adrp    x2, k18_memory_state
     add     x2, x2, :lo12:k18_memory_state
     add     x2, x2, #1
+    mov     x3, xzr
     bl      k18_mmu_build
     cmp     x0, #K18_MMU_STATUS_ARGUMENT
     b.ne    .Lfail_bad_state
@@ -311,6 +314,7 @@ kernel_entry:
     mov     x1, x23
     adrp    x2, k18_memory_state
     add     x2, x2, :lo12:k18_memory_state
+    mov     x3, xzr
     bl      k18_mmu_build
     cbnz    x0, .Lfail_mmu
 
@@ -453,6 +457,7 @@ kernel_entry:
     mov     x1, x23
     adrp    x2, k18_memory_state
     add     x2, x2, :lo12:k18_memory_state
+    mov     x3, xzr
     bl      k18_mmu_build
     ldp     x29, x30, [sp], #16
     ret

@@ -19,6 +19,31 @@ def fault_record(*, vector=4, ec=0x25, dfsc=0x0F, write=True,
 
 
 class MmuEnableTests(unittest.TestCase):
+    def test_live_register_inspection_selects_boot_cpu_from_smp_dump(self):
+        class FakeQmp:
+            def __init__(self):
+                self.call = None
+
+            def command(self, name, **arguments):
+                self.call = (name, arguments)
+                return (
+                    "CPU#0\nPC=0000000040101000 X19=0000000041000000 "
+                    "X29=0000000042000000 SP=0000000043000000 "
+                    "X30=0000000040100100 PSTATE=00000000600003c5\n"
+                    "CPU#1\nPC=0000000040102000 X19=0000000000000000 "
+                    "X29=0000000045000000 SP=0000000046000000 "
+                    "X30=0000000040100200 PSTATE=00000000600003c5\n"
+                )
+
+        qmp = FakeQmp()
+        registers, _ = smoke._registers(qmp)
+
+        self.assertEqual(qmp.call, ("human-monitor-command", {
+            "command-line": "info registers", "cpu-index": 0,
+        }))
+        self.assertEqual(registers["X19"], 0x41000000)
+        self.assertEqual(registers["PC"], 0x40101000)
+
     def test_live_profile_requires_exact_stock_or_validated_dtb_shape(self):
         self.assertEqual(smoke.validate_live_fdt_expectation(3, 0, 0, 3),
                          "FDT_MISSING (strict rejection)")

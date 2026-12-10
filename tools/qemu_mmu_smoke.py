@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Enable the Task 5 translation regime and audit MMU permission faults."""
 
 from __future__ import annotations
@@ -236,10 +237,31 @@ def audit_stack_alias_mappings(mappings: list[dict], result: dict) -> dict:
     return {"alias_leaves": len(expected), "guard_pages": len(guards)}
 
 
-def _registers(qmp) -> tuple[dict[str, int], str]:
-    response = qmp.hmp("info registers")
+def _registers_from_text(response: str, cpu_index: int = 0) -> dict[str, int]:
+    """Parse one CPU block from HMP output, defaulting to the boot CPU."""
+    headers = list(re.finditer(r"(?m)^\s*CPU\s*#\s*(\d+)\s*:?\s*$", response))
+    if headers:
+        selected = next((index for index, match in enumerate(headers)
+                         if int(match.group(1)) == cpu_index), None)
+        if selected is None:
+            raise RuntimeError(f"QEMU register output has no CPU#{cpu_index} block")
+        start = headers[selected].end()
+        end = headers[selected + 1].start() if selected + 1 < len(headers) else len(response)
+        response = response[start:end]
     values = {name: int(value, 16) for name, value in re.findall(
         r"\b(PC|X19|X29|SP|X30|PSTATE)=([0-9a-fA-F]{16})", response)}
+    return values
+
+
+def _registers(qmp, cpu_index: int = 0) -> tuple[dict[str, int], str]:
+    # Request the boot CPU explicitly. Some QEMU builds still return all CPU
+    # blocks for `info registers`; parse the requested block if so.
+    response = qmp.command("human-monitor-command", **{
+        "command-line": "info registers", "cpu-index": cpu_index,
+    })
+    if not isinstance(response, str):
+        raise RuntimeError("QEMU register output is not text")
+    values = _registers_from_text(response, cpu_index)
     return values, response
 
 
@@ -332,7 +354,7 @@ def audit_enabled_tables(qmp, directory: Path, result: dict, kernel: Path) -> di
         raise ValueError("QMP boot-info and test result map ranges differ")
     map_blob = qmp.read_physical(directory, map_address, map_bytes,
                                  "task6-audit-map.bin")
-    platform_blob = qmp.read_physical(directory, result["platform_out"], 1600,
+    platform_blob = qmp.read_physical(directory, result["platform_out"], 1824,
                                       "task6-audit-platform.bin")
     fdt_address, fdt_bytes = struct.unpack_from("<QQ", boot_info, 48)
     fdt_blob = qmp.read_physical(directory, fdt_address, fdt_bytes,
@@ -348,7 +370,7 @@ def audit_enabled_tables(qmp, directory: Path, result: dict, kernel: Path) -> di
         (result["kernel_base"], result["kernel_bytes"]),
         (result["kernel_stack_base"], result["kernel_stack_bytes"]),
         (result["exception_stack_base"], result["exception_stack_bytes"]),
-        (result["platform_out"], 1600),
+        (result["platform_out"], 1824),
         (result["memory_state"], 20544),
     )
     for address, size in exclusions:

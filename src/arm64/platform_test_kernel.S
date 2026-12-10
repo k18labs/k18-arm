@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "boot_abi.inc"
 #include "phase2_fdt_abi.inc"
 #include "phase2_platform_abi.inc"
@@ -123,6 +124,10 @@ kernel_entry:
     b.eq    .Lmap_conflict
     cmp     w0, #3
     b.eq    .Lmap_uart_overlap
+    cmp     w0, #4
+    b.eq    .Lmap_gic_timer
+    cmp     w0, #5
+    b.eq    .Lmap_gic_missing
     cmp     w0, #8
     b.hs    .Lmap_fdt_in_ram
     mov     x10, #80
@@ -192,6 +197,42 @@ kernel_entry:
     ldr     x10, =0x09fff000
     str     x10, [x9, #8]
     mov     x10, #2
+    str     x10, [x9, #24]
+    add     x9, x9, #40
+    b       .Lmap_ram_row
+.Lmap_gic_timer:
+    mov     x10, #160
+    str     x10, [x24, #MEMORY_MAP_BYTES_OFFSET]
+    mov     w10, #11
+    str     w10, [x9]
+    ldr     x10, =0x08000000
+    str     x10, [x9, #8]
+    mov     x10, #16
+    str     x10, [x9, #24]
+    add     x9, x9, #40
+    mov     w10, #11
+    str     w10, [x9]
+    ldr     x10, =0x08010000
+    str     x10, [x9, #8]
+    mov     x10, #16
+    str     x10, [x9, #24]
+    add     x9, x9, #40
+    mov     w10, #11
+    str     w10, [x9]
+    ldr     x10, =0x09000000
+    str     x10, [x9, #8]
+    mov     x10, #1
+    str     x10, [x9, #24]
+    add     x9, x9, #40
+    b       .Lmap_ram_row
+.Lmap_gic_missing:
+    mov     x10, #80
+    str     x10, [x24, #MEMORY_MAP_BYTES_OFFSET]
+    mov     w10, #11
+    str     w10, [x9]
+    ldr     x10, =0x09000000
+    str     x10, [x9, #8]
+    mov     x10, #1
     str     x10, [x9, #24]
     add     x9, x9, #40
 .Lmap_ram_row:
@@ -342,7 +383,9 @@ kernel_entry:
     str     w9, [x29, #K18_PLATFORM_TEST_EXPECTED]
     ldr     w9, [x20, #32]
     str     w9, [x29, #K18_PLATFORM_TEST_ACTUAL]
-    add     x20, x20, #36
+    ldr     w9, [x20, #36]
+    str     w9, [x29, #K18_PLATFORM_TEST_SMP_EXPECTED]
+    add     x20, x20, #40
     mov     x0, x21
     mov     x1, x22
     adrp    x2, .Lworkspace
@@ -386,6 +429,123 @@ kernel_entry:
     b.ne    .Lfixture_rejected
     adrp    x9, .Lplatform_out
     add     x9, x9, :lo12:.Lplatform_out
+    ldr     w10, [x29, #K18_PLATFORM_TEST_SMP_EXPECTED]
+    cbz     w10, .Lsmp_fixture_checked
+    add     x11, x9, #K18_PLATFORM_OUT_SMP_OFFSET
+    cmp     w10, #2
+    b.ne    .Lsmp_fixture_psci
+    ldr     w12, [x11, #K18_PLATFORM_SMP_CPU_COUNT]
+    cbz     w12, 1f
+    mov     w0, w12
+    mov     w23, #0
+    b       .Lfixture_discovery_failed
+1:
+    ldr     w12, [x11, #K18_PLATFORM_SMP_FLAGS]
+    cbz     w12, .Lsmp_fixture_checked
+    mov     w0, w12
+    mov     w23, #0
+    b       .Lfixture_discovery_failed
+.Lsmp_fixture_psci:
+    mov     w13, #2
+    mov     w14, #13
+    cmp     w10, #6
+    b.ne    7f
+    mov     w13, #1
+    mov     w14, #8               // CPU0 matched; disabled PSCI was ignored.
+    b       2f
+7:
+    cmp     w10, #3
+    b.ne    1f
+    mov     w14, #11              // PSCI + SMC + boot CPU matched
+    b       2f
+1:
+    cmp     w10, #4
+    b.ne    2f
+    mov     w13, #1
+2:
+    ldr     w12, [x11, #K18_PLATFORM_SMP_CPU_COUNT]
+    cmp     w12, w13
+    b.eq    3f
+    mov     w0, w12
+    mov     w23, w13
+    b       .Lfixture_discovery_failed
+3:
+    ldr     w12, [x11, #K18_PLATFORM_SMP_FLAGS]
+    and     w12, w12, #15
+    cmp     w12, w14
+    b.eq    4f
+    mov     w0, w12
+    mov     w23, w14
+    b       .Lfixture_discovery_failed
+4:
+    ldr     w12, [x11, #K18_PLATFORM_SMP_PSCI_VERSION]
+    cmp     w10, #6
+    b.ne    8f
+    cbz     w12, 5f
+    mov     w0, w12
+    mov     w23, wzr
+    b       .Lfixture_discovery_failed
+8:
+    cmp     w12, #10
+    b.eq    5f
+    mov     w0, w12
+    mov     w23, #10
+    b       .Lfixture_discovery_failed
+5:
+    ldr     w12, [x11, #K18_PLATFORM_SMP_BOOT_INDEX]
+    cmp     w10, #5
+    b.ne    6f
+    cmp     w12, #1
+    b.ne    .Lsmp_fixture_failed_boot
+    b       .Lsmp_fixture_check_rows
+.Lsmp_fixture_failed_boot:
+    mov     w0, w12
+    mov     w23, #1
+    b       .Lfixture_discovery_failed
+6:
+    cbz     w12, .Lsmp_fixture_check_rows
+    mov     w0, w12
+    mov     w23, #0
+    b       .Lfixture_discovery_failed
+.Lsmp_fixture_check_rows:
+    // Verify row payloads and flags, not only the SMP header. This catches
+    // accidental use of a full-record offset from the subrecord base.
+    add     x15, x11, #K18_PLATFORM_SMP_HEADER_BYTES
+    ldr     x16, [x15, #K18_PLATFORM_SMP_CPU_MPIDR]
+    ldr     w17, [x15, #K18_PLATFORM_SMP_CPU_FLAGS]
+    cmp     w10, #5
+    b.eq    .Lsmp_fixture_boot_last_rows
+    cmp     x16, #0
+    b.ne    .Lsmp_fixture_rows_failed
+    cmp     w17, #5
+    b.ne    .Lsmp_fixture_rows_failed
+    cmp     w10, #4
+    b.eq    .Lsmp_fixture_checked
+    cmp     w10, #6
+    b.eq    .Lsmp_fixture_checked
+    ldr     x16, [x15, #K18_PLATFORM_SMP_CPU_BYTES+K18_PLATFORM_SMP_CPU_MPIDR]
+    ldr     w17, [x15, #K18_PLATFORM_SMP_CPU_BYTES+K18_PLATFORM_SMP_CPU_FLAGS]
+    cmp     x16, #1
+    b.ne    .Lsmp_fixture_rows_failed
+    cmp     w17, #3
+    b.ne    .Lsmp_fixture_rows_failed
+    b       .Lsmp_fixture_checked
+.Lsmp_fixture_boot_last_rows:
+    cmp     x16, #1
+    b.ne    .Lsmp_fixture_rows_failed
+    cmp     w17, #3
+    b.ne    .Lsmp_fixture_rows_failed
+    ldr     x16, [x15, #K18_PLATFORM_SMP_CPU_BYTES+K18_PLATFORM_SMP_CPU_MPIDR]
+    ldr     w17, [x15, #K18_PLATFORM_SMP_CPU_BYTES+K18_PLATFORM_SMP_CPU_FLAGS]
+    cmp     x16, #0
+    b.ne    .Lsmp_fixture_rows_failed
+    cmp     w17, #5
+    b.eq    .Lsmp_fixture_checked
+.Lsmp_fixture_rows_failed:
+    mov     w0, w17
+    mov     w23, #0xfeed
+    b       .Lfixture_discovery_failed
+.Lsmp_fixture_checked:
     ldr     w10, [x9, #K18_PLATFORM_OUT_FLAGS]
     tst     w10, #K18_PLATFORM_FLAG_UART_AUTHORIZED
     b.eq    .Lauthorization_failed
@@ -417,11 +577,55 @@ kernel_entry:
     mov     x11, #0x1000
     cmp     x10, x11
     b.ne    .Lu_size_failed
-    b       .Lfixture_advance
+    b       .Lcheck_gic_record
 .Lcheck_two_page_uart:
     mov     x11, #0x2000
     cmp     x10, x11
     b.ne    .Lu_size_failed
+    b       .Lcheck_gic_record
+.Lcheck_gic_record:
+    ldr     w10, [x29, #K18_PLATFORM_TEST_TIMER_EXPECTED]
+    cbz     w10, .Lfixture_advance
+    add     x11, x9, #K18_PLATFORM_OUT_GIC_OFFSET
+    ldr     w12, [x11, #K18_PLATFORM_GIC_VERSION]
+    cmp     w12, #2
+    b.ne    .Lauthorization_failed
+    ldr     w12, [x11, #K18_PLATFORM_GIC_TIMER_INTID]
+    cmp     w12, #30
+    b.ne    .Lauthorization_failed
+    ldr     w12, [x11, #K18_PLATFORM_GIC_TIMER_FLAGS]
+    ldr     w13, [x9, #K18_PLATFORM_OUT_SMP_OFFSET + K18_PLATFORM_SMP_CPU_COUNT]
+    cbz     w13, .Ltimer_flags_single_cpu
+    cmp     w13, #K18_PLATFORM_SMP_MAX_CPUS
+    b.hi    .Lauthorization_failed
+    mov     w14, #1
+    lsl     w14, w14, w13
+    sub     w14, w14, #1
+    b       .Ltimer_flags_cpu_mask_ready
+.Ltimer_flags_single_cpu:
+    mov     w14, #1
+.Ltimer_flags_cpu_mask_ready:
+    lsl     w14, w14, #8
+    orr     w14, w14, #4
+    cmp     w12, w14
+    b.ne    .Lauthorization_failed
+    ldp     x12, x13, [x11, #K18_PLATFORM_GICD_BASE]
+    ldr     x14, =0x08000000
+    cmp     x12, x14
+    b.ne    .Lauthorization_failed
+    mov     x14, #0x10000
+    cmp     x13, x14
+    b.ne    .Lauthorization_failed
+    ldp     x12, x13, [x11, #K18_PLATFORM_GICC_BASE]
+    ldr     x14, =0x08010000
+    cmp     x12, x14
+    b.ne    .Lauthorization_failed
+    mov     x14, #0x10000
+    cmp     x13, x14
+    b.ne    .Lauthorization_failed
+    ldr     w12, [x9, #K18_PLATFORM_OUT_FLAGS]
+    tst     w12, #K18_PLATFORM_FLAG_GIC_AUTHORIZED
+    b.eq    .Lauthorization_failed
     b       .Lfixture_advance
 .Lfixture_fdt_rejected:
     cmn     w28, #1
@@ -446,7 +650,10 @@ kernel_entry:
     str     w26, [x29, #K18_PLATFORM_TEST_FIXTURES]
     b       .Lfixture_next
 .Lfixture_matrix_done:
-    cmp     x26, #63
+    adrp    x9, k18_platform_fixture_count
+    add     x9, x9, :lo12:k18_platform_fixture_count
+    ldr     w9, [x9]
+    cmp     w26, w9
     b.ne    .Lunexpected
     mov     w9, #1
     str     w9, [x29, #K18_PLATFORM_TEST_STATUS_OFFSET]

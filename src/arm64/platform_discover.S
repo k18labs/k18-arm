@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "boot_abi.inc"
 #include "phase2_fdt_abi.inc"
 #include "phase2_platform_abi.inc"
@@ -452,11 +453,34 @@ k18_platform_discover:
     cbnz    w0, .Ldiscover_mmio_blocked
     str     x25, [x21, #K18_PLATFORM_OUT_UART_BASE]
     str     x26, [x21, #K18_PLATFORM_OUT_UART_BYTES]
+    // Parse the enabled affinity table before validating the GIC PPI mask.
+    // QEMU encodes its active CPU set in the PPI flags' upper byte.
+    mov     x0, x19
+    mov     x1, x22
+    mov     x2, x21
+    bl      .Ldiscover_smp
+    cmp     w0, #2
+    b.eq    .Ldiscover_bad_fdt
+    cbnz    w0, .Ldiscover_unsupported
+    mov     x0, x19
+    mov     x1, x22
+    mov     x2, x20
+    mov     x3, x21
+    bl      .Ldiscover_gic_timer
+    cbz     w0, .Lgic_timer_discovery_ok
+    b       .Ldiscover_return
+.Lgic_timer_discovery_ok:
     mov     w9, #K18_PLATFORM_FLAG_CANDIDATES_VALID
     orr     w9, w9, #K18_PLATFORM_FLAG_UART_AUTHORIZED
     ldr     w10, [x21, #K18_PLATFORM_OUT_VIRTIO_COUNT]
-    cbz     w10, .Lplatform_flags_ready
+    cbz     w10, .Lplatform_gic_flag
     orr     w9, w9, #K18_PLATFORM_FLAG_VIRTIO_RECORDED
+.Lplatform_gic_flag:
+    add     x10, x21, #K18_PLATFORM_OUT_GIC_OFFSET
+    ldr     w11, [x10, #K18_PLATFORM_GIC_VERSION]
+    cmp     w11, #2
+    b.ne    .Lplatform_flags_ready
+    orr     w9, w9, #K18_PLATFORM_FLAG_GIC_AUTHORIZED
 .Lplatform_flags_ready:
     str     w9, [x21, #K18_PLATFORM_OUT_FLAGS]
     mov     w0, #K18_PLATFORM_STATUS_OK
@@ -478,9 +502,947 @@ k18_platform_discover:
     ldp     x29, x30, [sp], #128
     ret
 
+// Authorize the strict QEMU GICv2/timer relationship. x0=workspace,x1=FDT,
+// x2=boot_info,x3=platform output. A missing timer keeps the legacy
+// CPU0-only profile; when a timer exists, every GIC/timer check is required.
+// Returns a K18_PLATFORM_STATUS_* value and publishes the GIC record only
+// after both windows have passed the full EFI type-11 page coverage proof.
+.Ldiscover_gic_timer:
+    stp     x29, x30, [sp, #-176]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0                    // validated FDT workspace
+    mov     x20, x1                    // read-only FDT blob
+    mov     x21, x2                    // EFI map boot_info
+    mov     x22, x3                    // platform output
+    ldr     w25, [x22, #K18_PLATFORM_OUT_TIMER_NODE]
+    cbz     w25, .Lgictimer_ok
+    sub     w25, w25, #1               // timer node index
+    ldr     w23, [x19, #K18_FDT_WS_NODE_COUNT]
+    cmp     w25, w23
+    b.hs    .Lgictimer_bad_fdt
+    add     x9, x19, #K18_FDT_WS_NODES_OFFSET_VALUE
+    add     x9, x9, x25, lsl #5
+    ldr     w10, [x9, #K18_FDT_NODE_PARENT]
+    cbnz    w10, .Lgictimer_unsupported
+
+    // The pinned runtime supports exactly one enabled interrupt controller,
+    // and it must be the QEMU GICv2 root device.
+    mov     w24, #-1                   // selected GIC node
+    mov     w26, wzr                   // enabled controller count
+    mov     w27, #1
+.Lgictimer_controller_scan:
+    cmp     w27, w23
+    b.hs    .Lgictimer_controller_done
+    mov     x0, x19
+    mov     w1, w27
+    mov     x2, x20
+    adr     x3, .Linterrupt_controller_name
+    mov     w4, #20
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lgictimer_bad_fdt
+    cbz     w1, .Lgictimer_controller_next
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cbnz    w9, .Lgictimer_bad_fdt
+    mov     x0, x19
+    mov     w1, w27
+    mov     x2, x20
+    bl      .Lnode_enabled
+    cmp     w0, #2
+    b.eq    .Lgictimer_bad_fdt
+    cbz     w0, .Lgictimer_controller_next
+    add     w26, w26, #1
+    cmp     w26, #1
+    b.ne    .Lgictimer_unsupported
+    add     x9, x19, #K18_FDT_WS_NODES_OFFSET_VALUE
+    add     x9, x9, x27, lsl #5
+    ldr     w10, [x9, #K18_FDT_NODE_PARENT]
+    cbnz    w10, .Lgictimer_unsupported
+    mov     x0, x19
+    mov     w1, w27
+    mov     x2, x20
+    adr     x3, .Lgicv2_compatible
+    mov     w4, #18
+    bl      .Lhas_compatible
+    cmp     w0, #2
+    b.eq    .Lgictimer_bad_fdt
+    cbz     w0, .Lgictimer_unsupported
+    mov     w24, w27
+.Lgictimer_controller_next:
+    add     w27, w27, #1
+    b       .Lgictimer_controller_scan
+.Lgictimer_controller_done:
+    cmp     w26, #1
+    b.ne    .Lgictimer_unsupported
+
+    // Validate the GIC's 3-cell interrupt binding and nonzero unique phandle.
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    adr     x3, .Linterrupt_cells_name
+    mov     w4, #16
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lgictimer_bad_fdt
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lgictimer_bad_fdt
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    cmp     w10, #3
+    b.ne    .Lgictimer_unsupported
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    adr     x3, .Lphandle_name
+    mov     w4, #7
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lgictimer_bad_fdt
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lgictimer_bad_fdt
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldr     w28, [x9]
+    rev     w28, w28
+    cbz     w28, .Lgictimer_bad_fdt
+    str     w28, [sp, #96]
+
+    // If linux,phandle is present it must agree with phandle.
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    adr     x3, .Llinux_phandle_name
+    mov     w4, #13
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lgictimer_bad_fdt
+    cbz     w1, .Lgictimer_phandle_unique
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lgictimer_bad_fdt
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    ldr     w11, [sp, #96]
+    cmp     w10, w11
+    b.ne    .Lgictimer_bad_fdt
+.Lgictimer_phandle_unique:
+    mov     w27, wzr
+.Lgictimer_phandle_scan:
+    cmp     w27, w23
+    b.hs    .Lgictimer_gic_ranges
+    mov     x0, x19
+    mov     w1, w27
+    mov     x2, x20
+    adr     x3, .Lphandle_name
+    mov     w4, #7
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lgictimer_bad_fdt
+    cbz     w1, .Lgictimer_linux_phandle_scan
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lgictimer_bad_fdt
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    cmp     w10, #0
+    b.eq    .Lgictimer_linux_phandle_scan
+    ldr     w11, [sp, #96]
+    cmp     w10, w11
+    b.ne    .Lgictimer_linux_phandle_scan
+    cmp     w27, w24
+    b.ne    .Lgictimer_bad_fdt
+.Lgictimer_linux_phandle_scan:
+    mov     x0, x19
+    mov     w1, w27
+    mov     x2, x20
+    adr     x3, .Llinux_phandle_name
+    mov     w4, #13
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lgictimer_bad_fdt
+    cbz     w1, .Lgictimer_phandle_next
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lgictimer_bad_fdt
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    ldr     w11, [sp, #96]
+    cmp     w10, w11
+    b.ne    .Lgictimer_phandle_next
+    cmp     w27, w24
+    b.ne    .Lgictimer_bad_fdt
+.Lgictimer_phandle_next:
+    add     w27, w27, #1
+    b       .Lgictimer_phandle_scan
+
+.Lgictimer_gic_ranges:
+    // No transparent bus hierarchy is accepted for the interrupt controller.
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    mov     w3, #2
+    mov     w4, #2
+    bl      .Lvalidate_device_bus
+    cmp     w0, #2
+    b.eq    .Lgictimer_bad_fdt
+    cbnz    w0, .Lgictimer_unsupported
+    cmp     w1, #2
+    b.ne    .Lgictimer_unsupported
+    cmp     w2, #2
+    b.ne    .Lgictimer_unsupported
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    add     x3, sp, #112
+    mov     w4, #2
+    mov     w5, #2
+    bl      .Lread_two_reg_tuples
+    cbnz    w0, .Lgictimer_bad_fdt
+    // GICD and GICC are page-aligned, bounded, non-overlapping windows in the
+    // supported VA/PA aperture. The product only uses standard low registers.
+    ldp     x9, x10, [sp, #112]
+    ldp     x11, x12, [sp, #128]
+    cbz     x10, .Lgictimer_bad_fdt
+    cbz     x12, .Lgictimer_bad_fdt
+    tst     x9, #0xfff
+    b.ne    .Lgictimer_unsupported
+    tst     x10, #0xfff
+    b.ne    .Lgictimer_unsupported
+    tst     x11, #0xfff
+    b.ne    .Lgictimer_unsupported
+    tst     x12, #0xfff
+    b.ne    .Lgictimer_unsupported
+    cmp     x10, #0x1000
+    b.lo    .Lgictimer_unsupported
+    cmp     x10, #0x100000
+    b.hi    .Lgictimer_unsupported
+    cmp     x12, #0x1000
+    b.lo    .Lgictimer_unsupported
+    cmp     x12, #0x100000
+    b.hi    .Lgictimer_unsupported
+    adds    x13, x9, x10
+    b.cs    .Lgictimer_bad_fdt
+    adds    x14, x11, x12
+    b.cs    .Lgictimer_bad_fdt
+    lsr     x15, x13, #39
+    cbnz    x15, .Lgictimer_unsupported
+    lsr     x15, x14, #39
+    cbnz    x15, .Lgictimer_unsupported
+    cmp     x13, x11
+    b.ls    .Lgictimer_gic_exact_disjoint
+    cmp     x14, x9
+    b.ls    .Lgictimer_gic_exact_disjoint
+    b       .Lgictimer_unsupported
+.Lgictimer_gic_exact_disjoint:
+    // Rounded GIC pages may not alias another authorized device aperture.
+    and     x15, x9, #0xfffffffffffff000
+    and     x16, x11, #0xfffffffffffff000
+    adds    x17, x13, #4095
+    b.cs    .Lgictimer_bad_fdt
+    and     x17, x17, #0xfffffffffffff000
+    adds    x18, x14, #4095
+    b.cs    .Lgictimer_bad_fdt
+    and     x18, x18, #0xfffffffffffff000
+    cmp     x17, x16
+    b.ls    .Lgictimer_gic_pages_disjoint
+    cmp     x18, x15
+    b.ls    .Lgictimer_gic_pages_disjoint
+    b       .Lgictimer_unsupported
+.Lgictimer_gic_pages_disjoint:
+    ldr     x0, [x22, #K18_PLATFORM_OUT_UART_BASE]
+    ldr     x1, [x22, #K18_PLATFORM_OUT_UART_BYTES]
+    adds    x2, x0, x1
+    b.cs    .Lgictimer_bad_fdt
+    and     x0, x0, #0xfffffffffffff000
+    adds    x1, x2, #4095
+    b.cs    .Lgictimer_bad_fdt
+    and     x1, x1, #0xfffffffffffff000
+    // Compare both GIC intervals with the rounded UART interval.
+    cmp     x17, x0
+    b.ls    .Lgictimer_uart_disjoint_dist
+    cmp     x1, x15
+    b.ls    .Lgictimer_uart_disjoint_dist
+    b       .Lgictimer_unsupported
+.Lgictimer_uart_disjoint_dist:
+    cmp     x18, x0
+    b.ls    .Lgictimer_virtio_overlap_begin
+    cmp     x1, x16
+    b.ls    .Lgictimer_virtio_overlap_begin
+    b       .Lgictimer_unsupported
+.Lgictimer_virtio_overlap_begin:
+    ldr     w27, [x22, #K18_PLATFORM_OUT_VIRTIO_COUNT]
+    add     x26, x22, #K18_PLATFORM_OUT_VIRTIO_OFFSET
+    mov     w28, wzr
+.Lgictimer_virtio_overlap:
+    cmp     w28, w27
+    b.hs    .Lgictimer_timer_relation
+    add     x9, x26, x28, lsl #4
+    ldp     x10, x11, [x9]
+    adds    x12, x10, x11
+    b.cs    .Lgictimer_bad_fdt
+    and     x10, x10, #0xfffffffffffff000
+    adds    x11, x12, #4095
+    b.cs    .Lgictimer_bad_fdt
+    and     x11, x11, #0xfffffffffffff000
+    cmp     x17, x10
+    b.ls    8f
+    cmp     x11, x15
+    b.hi    .Lgictimer_unsupported
+8:  cmp     x18, x10
+    b.ls    9f
+    cmp     x11, x16
+    b.hi    .Lgictimer_unsupported
+9:  add     w28, w28, #1
+    b       .Lgictimer_virtio_overlap
+
+.Lgictimer_timer_relation:
+    // Resolve the timer's inherited interrupt-parent from itself or root.
+    mov     x0, x19
+    mov     w1, w25
+    mov     x2, x20
+    adr     x3, .Linterrupt_parent_name
+    mov     w4, #16
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lgictimer_bad_fdt
+    cbz     w1, .Lgictimer_timer_parent_root
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lgictimer_bad_fdt
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    ldr     w11, [sp, #96]
+    cmp     w10, w11
+    b.ne    .Lgictimer_unsupported
+    b       .Lgictimer_interrupts
+.Lgictimer_timer_parent_root:
+    mov     x0, x19
+    mov     w1, #0
+    mov     x2, x20
+    adr     x3, .Linterrupt_parent_name
+    mov     w4, #16
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lgictimer_unsupported
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lgictimer_bad_fdt
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    ldr     w11, [sp, #96]
+    cmp     w10, w11
+    b.ne    .Lgictimer_unsupported
+.Lgictimer_interrupts:
+    mov     x0, x19
+    mov     w1, w25
+    mov     x2, x20
+    adr     x3, .Linterrupts_extended_name
+    mov     w4, #19
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lgictimer_bad_fdt
+    cbnz    w1, .Lgictimer_unsupported
+    mov     x0, x19
+    mov     w1, w25
+    mov     x2, x20
+    adr     x3, .Linterrupts_name
+    mov     w4, #10
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lgictimer_bad_fdt
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #48
+    b.ne    .Lgictimer_bad_fdt
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x27, x20, x9
+    mov     w28, #0
+.Lgictimer_irq_tuple_loop:
+    cmp     w28, #4
+    b.hs    .Lgictimer_irq_valid
+    ldr     w9, [x27]
+    rev     w9, w9
+    cmp     w9, #1
+    b.ne    .Lgictimer_unsupported
+    ldr     w10, [x27, #4]
+    rev     w10, w10
+    adr     x11, .Lgictimer_irq_ids
+    ldr     w11, [x11, x28, lsl #2]
+    cmp     w10, w11
+    b.ne    .Lgictimer_unsupported
+    ldr     w10, [x27, #8]
+    rev     w10, w10
+    ldr     w11, [x22, #K18_PLATFORM_OUT_SMP_OFFSET + K18_PLATFORM_SMP_CPU_COUNT]
+    cbz     w11, .Lgictimer_single_cpu_mask
+    cmp     w11, #K18_PLATFORM_SMP_MAX_CPUS
+    b.hi    .Lgictimer_unsupported
+    mov     w12, #1
+    lsl     w12, w12, w11
+    sub     w12, w12, #1
+    b       .Lgictimer_cpu_mask_ready
+.Lgictimer_single_cpu_mask:
+    mov     w12, #1
+.Lgictimer_cpu_mask_ready:
+    lsl     w12, w12, #8
+    orr     w12, w12, #4
+    cmp     w10, w12
+    b.ne    .Lgictimer_unsupported
+    str     w12, [sp, #104]
+    add     x27, x27, #12
+    add     w28, w28, #1
+    b       .Lgictimer_irq_tuple_loop
+.Lgictimer_irq_valid:
+    // The EL1 non-secure physical timer is tuple 1: PPI number 14 => INTID 30.
+    // Authorize both complete rounded pages before publishing any interval.
+    ldr     x0, [sp, #112]
+    ldr     x1, [sp, #120]
+    mov     x2, x21
+    bl      .Lprove_uart_range
+    cbnz    w0, .Lgictimer_mmio_unproven
+    ldr     x0, [sp, #128]
+    ldr     x1, [sp, #136]
+    mov     x2, x21
+    bl      .Lprove_uart_range
+    cbnz    w0, .Lgictimer_mmio_unproven
+    // Property lookup leaves x0/x9 pointing into the FDT. Recompute the
+    // authorized output base before publishing so discovery never mutates firmware data.
+    add     x9, x22, #K18_PLATFORM_OUT_GIC_OFFSET
+    str     w24, [x9, #K18_PLATFORM_GIC_NODE]
+    mov     w10, #2
+    str     w10, [x9, #K18_PLATFORM_GIC_VERSION]
+    ldr     w10, [sp, #96]
+    str     w10, [x9, #K18_PLATFORM_GIC_PHANDLE]
+    mov     w10, #30
+    str     w10, [x9, #K18_PLATFORM_GIC_TIMER_INTID]
+    ldr     w10, [sp, #104]
+    str     w10, [x9, #K18_PLATFORM_GIC_TIMER_FLAGS]
+    ldp     x10, x11, [sp, #112]
+    stp     x10, x11, [x9, #K18_PLATFORM_GICD_BASE]
+    ldp     x10, x11, [sp, #128]
+    stp     x10, x11, [x9, #K18_PLATFORM_GICC_BASE]
+    b       .Lgictimer_ok
+.Lgictimer_bad_fdt:
+    mov     w0, #K18_PLATFORM_STATUS_FDT_INVALID
+    b       .Lgictimer_return
+.Lgictimer_unsupported:
+    mov     w0, #K18_PLATFORM_STATUS_UNSUPPORTED
+    b       .Lgictimer_return
+.Lgictimer_mmio_unproven:
+    mov     w0, #K18_PLATFORM_STATUS_MMIO_UNPROVEN
+    b       .Lgictimer_return
+.Lgictimer_ok:
+    mov     w0, #K18_PLATFORM_STATUS_OK
+.Lgictimer_return:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #176
+    ret
+
+// Strictly parse exactly two big-endian 64-bit address/size tuples.
+// x0=workspace,w1=node,x2=FDT,x3=32-byte output pair -> status.
+.Lread_two_reg_tuples:
+    stp     x29, x30, [sp, #-112]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0
+    mov     w20, w1
+    mov     x21, x2
+    mov     x22, x3
+    mov     w23, w4
+    mov     w24, w5
+    cmp     w23, #2
+    b.ne    .Lread_two_reg_bad
+    cmp     w24, #2
+    b.ne    .Lread_two_reg_bad
+    mov     x0, x19
+    mov     w1, w20
+    mov     x2, x21
+    adr     x3, .Lreg_name
+    mov     w4, #3
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lread_two_reg_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #32
+    b.ne    .Lread_two_reg_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x25, x21, x9
+    mov     w26, #0
+.Lread_two_reg_loop:
+    cmp     w26, #2
+    b.hs    .Lread_two_reg_ok
+    ldr     w9, [x25]
+    rev     w9, w9
+    uxtw    x27, w9
+    lsl     x27, x27, #32
+    ldr     w9, [x25, #4]
+    rev     w9, w9
+    orr     x27, x27, x9
+    ldr     w10, [x25, #8]
+    rev     w10, w10
+    uxtw    x28, w10
+    lsl     x28, x28, #32
+    ldr     w10, [x25, #12]
+    rev     w10, w10
+    orr     x28, x28, x10
+    cbz     x28, .Lread_two_reg_bad
+    adds    x9, x27, x28
+    b.cs    .Lread_two_reg_bad
+    add     x10, x22, x26, lsl #4
+    stp     x27, x28, [x10]
+    add     x25, x25, #16
+    add     w26, w26, #1
+    b       .Lread_two_reg_loop
+.Lread_two_reg_ok:
+    mov     w0, #0
+    b       .Lread_two_reg_return
+.Lread_two_reg_bad:
+    mov     w0, #1
+.Lread_two_reg_return:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #112
+    ret
+
+// Bounded, read-only PSCI and CPU discovery. No PSCI calls or secondary
+// startup occur here; CPU0 remains the only product CPU until later gates.
+// x0=validated FDT workspace, x1=FDT base, x2=platform output.
+// Returns w0=0 success, 1 unsupported, 2 malformed.
+.Ldiscover_smp:
+    stp     x29, x30, [sp, #-112]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0                    // workspace
+    mov     x20, x1                    // FDT blob
+    mov     x21, x2                    // output
+    add     x22, x21, #K18_PLATFORM_OUT_SMP_OFFSET
+    mov     w9, #-1
+    str     w9, [x22, #K18_PLATFORM_SMP_BOOT_INDEX]
+    str     w9, [x22, #K18_PLATFORM_SMP_CPUS_NODE]
+    ldr     w23, [x19, #K18_FDT_WS_NODE_COUNT]
+    cbz     w23, .Lsmp_bad
+    cmp     w23, #K18_FDT_MAX_NODES
+    b.hi    .Lsmp_bad
+
+    // Find one direct-root /cpus node by its bounded node-name record.
+    mov     w24, #1
+    mov     w25, #-1
+.Lsmp_find_cpus:
+    cmp     w24, w23
+    b.hs    .Lsmp_cpus_found
+    mov     x9, #K18_FDT_WS_NODES_OFFSET_VALUE
+    add     x9, x19, x9
+    add     x10, x9, x24, lsl #5
+    ldr     w11, [x10, #K18_FDT_NODE_PARENT]
+    cbnz    w11, .Lsmp_find_cpus_next
+    ldr     w11, [x10, #K18_FDT_NODE_NAME_LENGTH]
+    cmp     w11, #4
+    b.ne    .Lsmp_find_cpus_next
+    ldr     w11, [x10, #K18_FDT_NODE_NAME_OFFSET]
+    add     x11, x20, x11
+    ldr     w12, [x11]
+    ldr     w13, =0x73757063          // "cpus" little-endian
+    cmp     w12, w13
+    b.ne    .Lsmp_find_cpus_next
+    ldrb    w12, [x11, #4]
+    cbnz    w12, .Lsmp_find_cpus_next
+    cmn     w25, #1
+    b.ne    .Lsmp_bad
+    mov     w25, w24
+.Lsmp_find_cpus_next:
+    add     w24, w24, #1
+    b       .Lsmp_find_cpus
+.Lsmp_cpus_found:
+    cmn     w25, #1
+    b.eq    .Lsmp_no_cpus
+    mov     x0, x19
+    mov     w1, w25
+    mov     x2, x20
+    bl      .Lnode_enabled
+    cmp     w0, #2
+    b.eq    .Lsmp_bad
+    cbz     w0, .Lsmp_no_cpus
+    str     w25, [x22, #K18_PLATFORM_SMP_CPUS_NODE]
+
+    // /cpus requires explicit, supported widths: 1 or 2 address cells and
+    // zero size cells. CPU reg contains only the affinity value.
+    mov     x0, x19
+    mov     w1, w25
+    mov     x2, x20
+    adr     x3, .Lsmp_address_cells_name
+    mov     w4, #14
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lsmp_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lsmp_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldrb    w10, [x9]
+    ldrb    w11, [x9, #1]
+    ldrb    w12, [x9, #2]
+    ldrb    w13, [x9, #3]
+    lsl     w10, w10, #24
+    lsl     w11, w11, #16
+    lsl     w12, w12, #8
+    orr     w26, w10, w11
+    orr     w26, w26, w12
+    orr     w26, w26, w13
+    cmp     w26, #1
+    b.eq    .Lsmp_addr_cells_ok
+    cmp     w26, #2
+    b.ne    .Lsmp_bad
+.Lsmp_addr_cells_ok:
+    mov     x0, x19
+    mov     w1, w25
+    mov     x2, x20
+    adr     x3, .Lsmp_size_cells_name
+    mov     w4, #11
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lsmp_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lsmp_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldr     w10, [x9]
+    rev     w10, w10
+    cbnz    w10, .Lsmp_bad
+
+    // PSCI compatible and conduit must be unique and internally consistent.
+    mov     w27, #-1
+    str     wzr, [sp, #104]         // candidate PSCI version
+    mov     w24, #1
+.Lsmp_psci_loop:
+    cmp     w24, w23
+    b.hs    .Lsmp_psci_done
+    mov     x9, #K18_FDT_WS_NODES_OFFSET_VALUE
+    add     x9, x19, x9
+    add     x10, x9, x24, lsl #5
+    ldr     w11, [x10, #K18_FDT_NODE_PARENT]
+    cbnz    w11, .Lsmp_psci_next
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    adr     x3, .Lsmp_psci_10
+    mov     w4, #12
+    bl      .Lhas_compatible
+    cmp     w0, #2
+    b.eq    .Lsmp_bad
+    cbnz    w0, .Lsmp_psci_v10
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    adr     x3, .Lsmp_psci_02
+    mov     w4, #12
+    bl      .Lhas_compatible
+    cmp     w0, #2
+    b.eq    .Lsmp_bad
+    cbz     w0, .Lsmp_psci_next
+    mov     w9, #2
+    str     w9, [sp, #104]
+    b       .Lsmp_psci_match
+.Lsmp_psci_v10:
+    mov     w9, #10
+    str     w9, [sp, #104]
+.Lsmp_psci_match:
+    // Only inspect status after a root child is proven to be a PSCI node;
+    // unrelated devices may legitimately use other status values.
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    bl      .Lnode_enabled
+    cmp     w0, #2
+    b.eq    .Lsmp_bad
+    cbz     w0, .Lsmp_psci_next
+    // Retain a version only after the candidate PSCI node is enabled.
+    // Disabled compatible nodes must not override the active controller.
+    ldr     w28, [sp, #104]
+    cmn     w27, #1
+    b.ne    .Lsmp_bad
+    mov     w27, w24
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    adr     x3, .Lsmp_method_name
+    mov     w4, #6
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lsmp_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lsmp_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldr     w10, [x9]
+    ldr     w11, =0x00636d73
+    cmp     w10, w11               // "smc\0"
+    b.eq    .Lsmp_method_smc
+    ldr     w11, =0x00637668
+    cmp     w10, w11               // "hvc\0"
+    b.eq    .Lsmp_method_hvc
+    b       .Lsmp_unsupported
+.Lsmp_method_smc:
+    mov     w10, #1
+    b       .Lsmp_method_store
+.Lsmp_method_hvc:
+    mov     w10, #2
+.Lsmp_method_store:
+    str     w10, [sp, #96]         // method retained across loop
+.Lsmp_psci_next:
+    add     w24, w24, #1
+    b       .Lsmp_psci_loop
+.Lsmp_psci_done:
+    cmn     w27, #1
+    b.eq    .Lsmp_cpus_iter
+    mov     w9, #1
+    ldr     w10, [sp, #96]
+    cmp     w10, #1
+    b.eq    .Lsmp_store_psci
+    orr     w9, w9, #4
+    b       .Lsmp_store_psci_common
+.Lsmp_store_psci:
+    orr     w9, w9, #2
+.Lsmp_store_psci_common:
+    str     w9, [x22, #K18_PLATFORM_SMP_FLAGS]
+    str     w28, [x22, #K18_PLATFORM_SMP_PSCI_VERSION]
+
+    // Enumerate only enabled direct children with device_type="cpu". Store
+    // exact validated affinities; capacity is fixed and every write bounded.
+.Lsmp_cpus_iter:
+    mov     w24, #1
+.Lsmp_cpu_loop:
+    cmp     w24, w23
+    b.hs    .Lsmp_cpu_done
+    mov     x9, #K18_FDT_WS_NODES_OFFSET_VALUE
+    add     x9, x19, x9
+    add     x10, x9, x24, lsl #5
+    ldr     w11, [x10, #K18_FDT_NODE_PARENT]
+    cmp     w11, w25
+    b.ne    .Lsmp_cpu_next
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    adr     x3, .Lsmp_device_type_name
+    mov     w4, #11
+    bl      .Lfind_property
+    cmp     w1, #2
+    b.eq    .Lsmp_bad
+    cbz     w1, .Lsmp_cpu_next
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w9, #4
+    b.ne    .Lsmp_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldr     w10, [x9]
+    ldr     w11, =0x00757063
+    cmp     w10, w11               // "cpu\0"
+    b.ne    .Lsmp_cpu_next
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    bl      .Lnode_enabled
+    cmp     w0, #2
+    b.eq    .Lsmp_bad
+    cbz     w0, .Lsmp_cpu_next
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    adr     x3, .Lsmp_reg_name
+    mov     w4, #3
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lsmp_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_LENGTH]
+    lsl     w10, w26, #2
+    cmp     w9, w10
+    b.ne    .Lsmp_bad
+    ldr     w9, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x9, x20, x9
+    ldrb    w10, [x9]
+    ldrb    w11, [x9, #1]
+    ldrb    w12, [x9, #2]
+    ldrb    w13, [x9, #3]
+    lsl     x10, x10, #24
+    lsl     x11, x11, #16
+    lsl     x12, x12, #8
+    orr     x10, x10, x11
+    orr     x10, x10, x12
+    orr     x10, x10, x13
+    cmp     w26, #1
+    b.eq    .Lsmp_affinity_valid
+    ldrb    w11, [x9, #4]
+    ldrb    w12, [x9, #5]
+    ldrb    w13, [x9, #6]
+    ldrb    w14, [x9, #7]
+    lsl     x11, x11, #24
+    lsl     x12, x12, #16
+    lsl     x13, x13, #8
+    orr     x11, x11, x12
+    orr     x11, x11, x13
+    orr     x11, x11, x14
+    lsl     x10, x10, #32
+    orr     x10, x10, x11
+.Lsmp_affinity_valid:
+    // Architectural MPIDR affinity fields only: Aff0..2 and Aff3.
+    ldr     x11, =0x000000ff00ffffff
+    // Reject any bits outside the affinity mask.
+    bic     x12, x10, x11
+    cbnz    x12, .Lsmp_bad
+    ldr     w12, [x22, #K18_PLATFORM_SMP_CPU_COUNT]
+    cmp     w12, #K18_PLATFORM_SMP_MAX_CPUS
+    b.hs    .Lsmp_unsupported
+    // x22 already points at the SMP subrecord; the ABI's CPUS_OFFSET is
+    // relative to the complete platform record.
+    add     x13, x22, #K18_PLATFORM_SMP_HEADER_BYTES
+    mov     w14, #0
+.Lsmp_dup_scan:
+    cmp     w14, w12
+    b.hs    .Lsmp_cpu_store
+    add     x15, x13, x14, lsl #4
+    ldr     x16, [x15, #K18_PLATFORM_SMP_CPU_MPIDR]
+    cmp     x16, x10
+    b.eq    .Lsmp_bad
+    add     w14, w14, #1
+    b       .Lsmp_dup_scan
+.Lsmp_cpu_store:
+    add     x15, x13, x12, lsl #4
+    str     x10, [x15, #K18_PLATFORM_SMP_CPU_MPIDR]
+    mov     w16, #1
+    mrs     x17, mpidr_el1
+    and     x17, x17, x11
+    cmp     x17, x10
+    b.ne    .Lsmp_nonboot
+    ldr     w17, [x22, #K18_PLATFORM_SMP_BOOT_INDEX]
+    cmn     w17, #1
+    b.ne    .Lsmp_bad
+    str     w12, [x22, #K18_PLATFORM_SMP_BOOT_INDEX]
+    orr     w16, w16, #4
+.Lsmp_nonboot:
+    str     w16, [x15, #K18_PLATFORM_SMP_CPU_FLAGS]
+    // Secondary CPUs must explicitly declare PSCI as their enable method.
+    ldr     w17, [x22, #K18_PLATFORM_SMP_BOOT_INDEX]
+    cmp     w17, w12
+    b.eq    .Lsmp_cpu_flags_store
+    mov     x0, x19
+    mov     w1, w24
+    mov     x2, x20
+    adr     x3, .Lsmp_enable_method_name
+    mov     w4, #13
+    bl      .Lfind_property
+    cmp     w1, #1
+    b.ne    .Lsmp_unsupported
+    ldr     w17, [x0, #K18_FDT_PROPERTY_LENGTH]
+    cmp     w17, #5
+    b.ne    .Lsmp_unsupported
+    ldr     w17, [x0, #K18_FDT_PROPERTY_VALUE_OFFSET]
+    add     x17, x20, x17
+    ldr     w18, [x17]
+    ldr     w9, =0x69637370       // "psci" in little-endian word order
+    cmp     w18, w9
+    b.ne    .Lsmp_unsupported
+    ldrb    w18, [x17, #4]
+    cbnz    w18, .Lsmp_unsupported
+    ldr     w17, [x22, #K18_PLATFORM_SMP_FLAGS]
+    tbz     w17, #0, .Lsmp_unsupported
+    ldr     w17, [x22, #K18_PLATFORM_SMP_CPU_COUNT]
+    // x22 already points at the SMP subrecord; the ABI's CPUS_OFFSET is
+    // relative to the complete platform record.
+    add     x13, x22, #K18_PLATFORM_SMP_HEADER_BYTES
+    add     x15, x13, x17, lsl #4
+    ldr     w16, [x15, #K18_PLATFORM_SMP_CPU_FLAGS]
+    orr     w16, w16, #2
+    str     w16, [x15, #K18_PLATFORM_SMP_CPU_FLAGS]
+.Lsmp_cpu_flags_store:
+    ldr     w12, [x22, #K18_PLATFORM_SMP_CPU_COUNT]
+    add     w12, w12, #1
+    str     w12, [x22, #K18_PLATFORM_SMP_CPU_COUNT]
+.Lsmp_cpu_next:
+    add     w24, w24, #1
+    b       .Lsmp_cpu_loop
+.Lsmp_cpu_done:
+    ldr     w9, [x22, #K18_PLATFORM_SMP_CPU_COUNT]
+    cbz     w9, .Lsmp_bad
+    ldr     w10, [x22, #K18_PLATFORM_SMP_BOOT_INDEX]
+    cmn     w10, #1
+    b.eq    .Lsmp_bad
+    ldr     w9, [x22, #K18_PLATFORM_SMP_FLAGS]
+    orr     w9, w9, #8
+    str     w9, [x22, #K18_PLATFORM_SMP_FLAGS]
+    b       .Lsmp_return_success
+.Lsmp_no_cpus:
+    // Without an enabled CPU container there is no usable topology. Clear
+    // any PSCI metadata discovered earlier so callers retain CPU0 fallback.
+    str     wzr, [x22, #K18_PLATFORM_SMP_FLAGS]
+    str     wzr, [x22, #K18_PLATFORM_SMP_PSCI_VERSION]
+    str     wzr, [x22, #K18_PLATFORM_SMP_CPU_COUNT]
+    mov     w9, #-1
+    str     w9, [x22, #K18_PLATFORM_SMP_BOOT_INDEX]
+    str     w9, [x22, #K18_PLATFORM_SMP_CPUS_NODE]
+.Lsmp_return_success:
+    mov     w0, #0
+    b       .Lsmp_return
+.Lsmp_bad:
+    mov     w0, #2
+    b       .Lsmp_return
+.Lsmp_unsupported:
+    mov     w0, #1
+.Lsmp_return:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #112
+    ret
+
+.Lsmp_address_cells_name: .asciz "#address-cells"
+.Lsmp_size_cells_name:   .asciz "#size-cells"
+.Lsmp_psci_10:            .asciz "arm,psci-1.0"
+.Lsmp_psci_02:            .asciz "arm,psci-0.2"
+.Lsmp_method_name:        .asciz "method"
+.Lsmp_device_type_name:   .asciz "device_type"
+.Lsmp_enable_method_name: .asciz "enable-method"
+.Lsmp_reg_name:           .asciz "reg"
+
 // Accept a direct root child, or one child bus only when the bus explicitly
 // proves identity translation. Child widths may be smaller than root widths.
 // Returns w0=0 valid, w1/w2=reg address/size widths, 1 unsupported, 2 malformed.
+.p2align 2
 .Lvalidate_device_bus:
     stp     x29, x30, [sp, #-80]!
     mov     x29, sp
@@ -1523,6 +2485,15 @@ k18_platform_discover:
 .Laddress_cells_name: .asciz "#address-cells"
 .Lsize_cells_name: .asciz "#size-cells"
 .Linterrupts_name: .asciz "interrupts"
+.Linterrupts_extended_name: .asciz "interrupts-extended"
+.Linterrupt_parent_name: .asciz "interrupt-parent"
+.Linterrupt_controller_name: .asciz "interrupt-controller"
+.Linterrupt_cells_name: .asciz "#interrupt-cells"
+.Lphandle_name: .asciz "phandle"
+.Llinux_phandle_name: .asciz "linux,phandle"
+.Lgicv2_compatible: .asciz "arm,cortex-a15-gic"
+.balign 4
+.Lgictimer_irq_ids: .word 13, 14, 11, 10
 .Ldevice_type_name: .asciz "device_type"
 .Lmemory_type_string: .asciz "memory"
 .Lreserved_memory_name: .ascii "reserved-memory"

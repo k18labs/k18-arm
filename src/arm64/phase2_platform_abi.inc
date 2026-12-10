@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// Version 2 fixed platform output record. Fields are little-endian.
+// Modified by K18 ARM contributors in 2026.
+// Version 4 fixed platform output record. Fields are little-endian.
 .ifndef PHASE2_PLATFORM_ABI_INC
 .equ PHASE2_PLATFORM_ABI_INC, 1
 
 .equ K18_PLATFORM_MAGIC,                 0x31504638314b // K18FP1
-.equ K18_PLATFORM_ABI_VERSION,           2
-.equ K18_PLATFORM_OUT_BYTES,             1600
+.equ K18_PLATFORM_ABI_VERSION,           4
+.equ K18_PLATFORM_OUT_BYTES,             1824
 .equ K18_PLATFORM_MAX_VIRTIO,            32
 .equ K18_PLATFORM_MAX_RESERVATIONS,      64
 .equ K18_PLATFORM_RANGE_BYTES,           16
@@ -23,6 +24,32 @@
 .equ K18_PLATFORM_OUT_VIRTIO_COHERENT_MASK, 56 // bit i: candidate i has inherited DMA coherence.
 .equ K18_PLATFORM_OUT_VIRTIO_OFFSET,     64
 .equ K18_PLATFORM_OUT_RESERVED_OFFSET,   576
+.equ K18_PLATFORM_OUT_SMP_OFFSET,        1600
+.equ K18_PLATFORM_OUT_GIC_OFFSET,        1760
+.equ K18_PLATFORM_GIC_BYTES,              64
+.equ K18_PLATFORM_GIC_NODE,                0
+.equ K18_PLATFORM_GIC_VERSION,             4 // Supported GICv2 = 2.
+.equ K18_PLATFORM_GIC_PHANDLE,             8
+.equ K18_PLATFORM_GIC_TIMER_INTID,        12 // EL1 non-secure physical timer = 30.
+.equ K18_PLATFORM_GIC_TIMER_FLAGS,        16
+.equ K18_PLATFORM_GIC_RESERVED,           20
+.equ K18_PLATFORM_GICD_BASE,               24
+.equ K18_PLATFORM_GICD_BYTES,              32
+.equ K18_PLATFORM_GICC_BASE,               40
+.equ K18_PLATFORM_GICC_BYTES,              48
+.equ K18_PLATFORM_SMP_MAX_CPUS,          8
+.equ K18_PLATFORM_SMP_HEADER_BYTES,      32
+.equ K18_PLATFORM_SMP_CPU_BYTES,         16
+.equ K18_PLATFORM_SMP_FLAGS,             0 // bit 0 PSCI present, bit 1 SMC, bit 2 HVC, bit 3 boot CPU matched
+.equ K18_PLATFORM_SMP_PSCI_VERSION,      4 // 0 unknown, 2 PSCI 0.2, 10 PSCI 1.0
+.equ K18_PLATFORM_SMP_CPU_COUNT,         8 // enabled CPU rows
+.equ K18_PLATFORM_SMP_BOOT_INDEX,        12 // index in row array; 0xffffffff if absent
+.equ K18_PLATFORM_SMP_CPUS_NODE,         16 // FDT node index; 0xffffffff if absent
+.equ K18_PLATFORM_SMP_RESERVED,          20
+.equ K18_PLATFORM_SMP_CPUS_OFFSET,       (K18_PLATFORM_OUT_SMP_OFFSET + K18_PLATFORM_SMP_HEADER_BYTES)
+.equ K18_PLATFORM_SMP_CPU_MPIDR,          0
+.equ K18_PLATFORM_SMP_CPU_FLAGS,          8 // bit 0 enabled; bit 1 enable-method=psci; bit 2 boot CPU
+.equ K18_PLATFORM_SMP_CPU_RESERVED,      12
 
 .equ K18_PLATFORM_STATUS_OK,              0
 .equ K18_PLATFORM_STATUS_ARGUMENT,        1
@@ -38,6 +65,7 @@
 .equ K18_PLATFORM_FLAG_CANDIDATES_VALID,  (1 << 0)
 .equ K18_PLATFORM_FLAG_UART_AUTHORIZED,   (1 << 1)
 .equ K18_PLATFORM_FLAG_VIRTIO_RECORDED,   (1 << 2)
+.equ K18_PLATFORM_FLAG_GIC_AUTHORIZED,    (1 << 3)
 
 // Test-only RAM result record consumed through QMP; no guest diagnostic UART.
 .equ K18_PLATFORM_TEST_MAGIC,             0x315453455438314b // K18TEST1
@@ -49,6 +77,7 @@
 .equ K18_PLATFORM_TEST_LIVE_STATUS,      16
 .equ K18_PLATFORM_TEST_FIXTURES,         20
 .equ K18_PLATFORM_TEST_FAILURE_STAGE,    24
+.equ K18_PLATFORM_TEST_SMP_EXPECTED,     44 // test-only topology assertion selector
 .equ K18_PLATFORM_TEST_EXPECTED,         28
 .equ K18_PLATFORM_TEST_ACTUAL,           32
 .equ K18_PLATFORM_TEST_TIMER_EXPECTED,   36

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 from pathlib import Path
 import sys
 import struct
@@ -84,6 +85,12 @@ class PlatformActivationTests(unittest.TestCase):
              ("dynamic_reserved_memory", 8), ("reserved_missing_ranges", 8),
              ("reserved_memory_cell_mismatch", 8),
              ("single_timer", 0), ("duplicate_timer", 8),
+             ("timer_missing_gic", 8), ("timer_bad_parent", 8),
+             ("timer_bad_ppi", 8), ("timer_short_interrupts", 5),
+             ("gic_missing_ranges", 5), ("gic_overlap", 8),
+             ("gic_unaligned", 8), ("gic_bad_cells", 8),
+             ("gic_duplicate_phandle", 5), ("duplicate_gic", 8),
+             ("gic_mmio_unproven", 7),
              ("one_cell_reg_tuples", 0), ("unsupported_root_cells", 8),
              ("wrong_root_profile", 8), ("singleton_root_profile", 0),
              ("root_profile_extra_entry", 8),
@@ -100,7 +107,19 @@ class PlatformActivationTests(unittest.TestCase):
              ("dma_coherent_malformed_value", 5),
              ("dma_coherent_duplicate", 5),
              ("dma_coherency_conflict", 5),
-             ("dma_parent_out_of_range", 5), ("dma_parent_cycle", 5)],
+             ("dma_parent_out_of_range", 5), ("dma_parent_cycle", 5),
+             ("smp_valid_psci", 0), ("smp_active_disabled_psci", 0),
+             ("smp_missing_psci_method", 5),
+             ("smp_bad_cpu_widths", 5), ("smp_duplicate_mpidr", 5),
+             ("smp_bad_cpu_reg", 5), ("smp_too_many_cpus", 8),
+             ("smp_valid_smc", 0), ("smp_disabled_psci", 8),
+             ("smp_disabled_psci_single_cpu", 0),
+             ("smp_disabled_cpu_container", 0),
+             ("smp_disabled_cpu", 0),
+             ("smp_missing_boot_cpu", 5), ("smp_duplicate_psci", 5),
+             ("smp_missing_enable_method", 8), ("smp_unknown_conduit", 8),
+             ("smp_boot_last", 0), ("smp_timer_two_cpu", 0),
+             ("smp_timer_bad_cpu_mask", 8)],
         )
 
     def test_live_profile_decoder_rejects_unsupported_consumed_cell_counts(self):
@@ -267,8 +286,8 @@ class PlatformActivationTests(unittest.TestCase):
                 (9, 0x4f454000, 2), (7, 0x4f456000, 0x0baa),
             )
         ))
-        output = bytearray(1600)
-        struct.pack_into("<I", output, 8, 2)
+        output = bytearray(1824)
+        struct.pack_into("<I", output, 8, 4)
         struct.pack_into("<I", output, 16, 7)
         struct.pack_into("<QQ", output, 24, 0x09000000, 0x1000)
         struct.pack_into("<I", output, 40, 1)

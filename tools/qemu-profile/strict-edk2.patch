@@ -18,7 +18,7 @@ index 6d2fea6..ba6c12d 100644
  
  #include <Guid/Fdt.h>
  #include <Guid/FdtHob.h>
-@@ -368,6 +372,180 @@ STATIC FDT_CLIENT_PROTOCOL  mFdtClientProtocol = {
+@@ -368,6 +372,194 @@ STATIC FDT_CLIENT_PROTOCOL  mFdtClientProtocol = {
    GetOrInsertChosenNode,
  };
  
@@ -166,6 +166,20 @@ index 6d2fea6..ba6c12d 100644
 +  // These are the PL011 and 32 transport slots on QEMU virt-10.2.
 +  Status = PublishQemuVirtMmio (0x09000000, EFI_PAGE_SIZE);
 +  TraceQemuVirt ("UART", Status);
++  if (EFI_ERROR (Status)) {
++    goto Done;
++  }
++
++  // Advertise the GICv2 register frames in the pinned QEMU virt-10.2 profile.
++  // Kernel code still requires strict FDT decoding and type-11 coverage.
++  Status = PublishQemuVirtMmio (0x08000000, 0x10000);
++  TraceQemuVirt ("GICD", Status);
++  if (EFI_ERROR (Status)) {
++    goto Done;
++  }
++
++  Status = PublishQemuVirtMmio (0x08010000, 0x10000);
++  TraceQemuVirt ("GICC", Status);
 +  if (EFI_ERROR (Status)) {
 +    goto Done;
 +  }

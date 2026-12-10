@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: Apache-2.0
+// CPU0-only bridge from a runtime RX borrow to copied worker ingress.
+#include "net_smp_bridge_abi.inc"
+
+.section .text.net_smp_bridge,"ax"
+.balign 4
+
+.global k18_net_smp_cpu0_dispatch_rx
+.type k18_net_smp_cpu0_dispatch_rx,%function
+k18_net_smp_cpu0_dispatch_rx:
+    stp     x29, x30, [sp, #-112]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    str     x27, [sp, #80]
+    mov     x19, x0                  // client slot
+    mov     x20, x1                  // client generation
+    mov     x27, xzr
+
+    // The boot binding carries the affinity and slot. Only logical CPU0
+    // (slot zero) may borrow or rearm a device-owned buffer.
+    mrs     x9, TPIDR_EL1
+    ldr     x10, =0xffff000000000000
+    and     x11, x9, x10
+    ldr     x10, =K18_SMP_BINDING_TAG
+    cmp     x11, x10
+    b.ne    .Lbridge_not_cpu0
+    ubfx    x11, x9, #K18_SMP_BINDING_SLOT_SHIFT, #8
+    cbnz    x11, .Lbridge_not_cpu0
+    mrs     x10, MPIDR_EL1
+    ldr     x11, =K18_MPIDR_AFFINITY_MASK
+    and     x10, x10, x11
+    adrp    x9, k18_smp_state
+    add     x9, x9, :lo12:k18_smp_state
+    ldr     x11, [x9, #K18_SMP_MAGIC_OFFSET]
+    ldr     x12, =K18_SMP_MAGIC
+    cmp     x11, x12
+    b.ne    .Lbridge_not_cpu0
+    ldr     w11, [x9, #K18_SMP_BOOT_SLOT_OFFSET]
+    cbnz    w11, .Lbridge_not_cpu0
+    ldr     x9, [x9, #K18_SMP_CPUS_OFFSET + K18_SMP_CPU_MPIDR]
+    ldr     x11, =K18_MPIDR_AFFINITY_MASK
+    and     x9, x9, x11
+    cmp     x9, x10
+    b.ne    .Lbridge_not_cpu0
+
+    // Resolve the manager-owned sticky assignment and independent qgen.
+    mov     x0, x19
+    mov     x1, x20
+    bl      k18_net_client_context_acquire
+    cbnz    x0, .Lbridge_client_error
+    mov     x27, #1                  // lease is local until RX publish succeeds
+    mov     x23, x5                  // sticky worker
+    mov     x24, x6                  // dispatcher queue generation
+    mov     x0, x19
+    mov     x1, x20
+    mov     x2, x24
+    bl      k18_net_client_completion_valid
+    cbnz    x0, .Lbridge_client_error
+
+    // Borrow into this bounded stack record. The pointer is used only as the
+    // synchronous submit_rx source; the dispatcher copies before returning.
+    mov     x22, sp
+    add     x22, x22, #96
+    adrp    x0, k18_net_runtime_state
+    add     x0, x0, :lo12:k18_net_runtime_state
+    mov     x1, x22
+    bl      k18_net_runtime_rx_borrow
+    cbz     x0, .Lbridge_borrow_ok
+    cmp     x0, #K18_NETRT_ERR_PACKET
+    b.eq    .Lbridge_rearm_consumed_packet
+    b       .Lbridge_return
+.Lbridge_borrow_ok:
+    ldr     x21, [x22, #K18_NETRT_RX_OUT_PTR]
+    ldr     x25, [x22, #K18_NETRT_RX_OUT_LEN]
+    cbz     x21, .Lbridge_bad_borrow
+    cmp     x25, #K18_DISPATCH_FRAME_MIN
+    b.lo    .Lbridge_bad_borrow
+    cmp     x25, #K18_DISPATCH_MAX_FRAME_BYTES
+    b.hi    .Lbridge_bad_borrow
+
+    adrp    x0, k18_smp_dispatch_state
+    add     x0, x0, :lo12:k18_smp_dispatch_state
+    mov     x1, x23
+    mov     x2, x24
+    mov     x3, x20
+    mov     x4, x21
+    mov     x5, x25
+    mov     x6, x19                  // client slot in slab metadata
+    bl      k18_smp_dispatch_submit_rx_leased
+    mov     x26, x0
+    cbnz    x26, .Lbridge_release_rx_lease
+    mov     x27, xzr                  // ownership transferred to ingress slab
+    b       .Lbridge_rearm_rx
+.Lbridge_release_rx_lease:
+    bl      .Lbridge_release_pin
+.Lbridge_rearm_rx:
+
+    // The RX borrow ends only after the copied-frame submit attempt. Full or
+    // malformed queues drop this frame but still return ownership to CPU0.
+    adrp    x0, k18_net_runtime_state
+    add     x0, x0, :lo12:k18_net_runtime_state
+    bl      k18_net_runtime_rx_rearm
+    cbnz    x0, .Lbridge_return
+    mov     x0, x26
+    b       .Lbridge_return
+.Lbridge_bad_borrow:
+    // A malformed borrow cannot be sent to a worker, but must still be
+    // retired on CPU0. Report the dispatch argument error after rearm.
+    mov     x26, #K18_DISPATCH_INVALID
+    bl      .Lbridge_release_pin
+    adrp    x0, k18_net_runtime_state
+    add     x0, x0, :lo12:k18_net_runtime_state
+    bl      k18_net_runtime_rx_rearm
+    cbnz    x0, .Lbridge_return
+    mov     x0, x26
+    b       .Lbridge_return
+.Lbridge_rearm_consumed_packet:
+    // ERR_PACKET means the used entry was consumed and DMA ownership returned
+    // to CPU without creating an active borrow. Runtime rearm supports this
+    // exact no-active-borrow state; other DMA/queue errors fail closed above.
+    mov     x26, #K18_NETRT_ERR_PACKET
+    bl      .Lbridge_release_pin
+    adrp    x0, k18_net_runtime_state
+    add     x0, x0, :lo12:k18_net_runtime_state
+    bl      k18_net_runtime_rx_rearm
+    cbnz    x0, .Lbridge_return
+    mov     x0, x26
+    b       .Lbridge_return
+.Lbridge_not_cpu0:
+    mov     x0, #K18_NET_SMP_BRIDGE_NOT_CPU0
+    b       .Lbridge_return
+.Lbridge_client_error:
+    mov     x0, #K18_NET_SMP_BRIDGE_CLIENT
+.Lbridge_return:
+    mov     x26, x0
+    bl      .Lbridge_release_pin
+    cbnz    x0, .Lbridge_release_error
+    mov     x0, x26
+    b       .Lbridge_return_epilogue
+.Lbridge_release_error:
+    mov     x0, #K18_NET_SMP_BRIDGE_CLIENT
+.Lbridge_return_epilogue:
+    ldr     x27, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #112
+    ret
+.size k18_net_smp_cpu0_dispatch_rx, .-k18_net_smp_cpu0_dispatch_rx
+
+.type .Lbridge_release_pin,%function
+.Lbridge_release_pin:
+    // This helper may call the lease manager, so preserve the bridge's LR.
+    str     x30, [sp, #88]
+    cbz     x27, 1f
+    mov     x0, x19
+    mov     x1, x20
+    bl      k18_net_client_context_release
+    cbnz    x0, 2f
+    mov     x27, xzr
+1:  mov     x0, xzr
+    ldr     x30, [sp, #88]
+    ret
+2:  mov     x27, xzr
+    mov     x0, #K18_NET_SMP_BRIDGE_CLIENT
+    ldr     x30, [sp, #88]
+    ret
+
+// Enqueue a frame borrowed by an existing CPU0 service turn. This entry point
+// deliberately has no runtime borrow/rearm calls: callers retain that one
+// borrow until after dispatcher_submit_rx has synchronously copied the bytes.
+.global k18_net_smp_cpu0_dispatch_borrowed
+.type k18_net_smp_cpu0_dispatch_borrowed,%function
+k18_net_smp_cpu0_dispatch_borrowed:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    mov     x19, x0                 // client slot
+    mov     x20, x1                 // client generation
+    mov     x21, x2                 // borrowed frame
+    mov     x22, x3                 // borrowed length
+    mov     x25, xzr
+    cmp     x19, #K18_NET_CLIENT_MAX
+    b.hs    .Lborrowed_argument
+    cbz     x20, .Lborrowed_argument
+    cbz     x21, .Lborrowed_argument
+    cmp     x22, #K18_DISPATCH_FRAME_MIN
+    b.lo    .Lborrowed_argument
+    cmp     x22, #K18_DISPATCH_MAX_FRAME_BYTES
+    b.hi    .Lborrowed_argument
+    adds    x9, x21, x22
+    b.cs    .Lborrowed_argument
+
+    // Match the authenticated logical CPU0 binding and boot MPIDR, as the
+    // RX-owning bridge does. Workers cannot submit frames back into ingress.
+    mrs     x9, TPIDR_EL1
+    ldr     x10, =0xffff000000000000
+    and     x11, x9, x10
+    ldr     x10, =K18_SMP_BINDING_TAG
+    cmp     x11, x10
+    b.ne    .Lborrowed_not_cpu0
+    ubfx    x11, x9, #K18_SMP_BINDING_SLOT_SHIFT, #8
+    cbnz    x11, .Lborrowed_not_cpu0
+    mrs     x10, MPIDR_EL1
+    ldr     x11, =K18_MPIDR_AFFINITY_MASK
+    and     x10, x10, x11
+    adrp    x9, k18_smp_state
+    add     x9, x9, :lo12:k18_smp_state
+    ldr     x11, [x9, #K18_SMP_MAGIC_OFFSET]
+    ldr     x12, =K18_SMP_MAGIC
+    cmp     x11, x12
+    b.ne    .Lborrowed_not_cpu0
+    ldr     w11, [x9, #K18_SMP_BOOT_SLOT_OFFSET]
+    cbnz    w11, .Lborrowed_not_cpu0
+    ldr     x9, [x9, #K18_SMP_CPUS_OFFSET + K18_SMP_CPU_MPIDR]
+    ldr     x11, =K18_MPIDR_AFFINITY_MASK
+    and     x9, x9, x11
+    cmp     x9, x10
+    b.ne    .Lborrowed_not_cpu0
+
+    mov     x0, x19
+    mov     x1, x20
+    bl      k18_net_client_context_acquire
+    cbnz    x0, .Lborrowed_client
+    mov     x25, #1
+    mov     x23, x5
+    mov     x24, x6
+    mov     x0, x19
+    mov     x1, x20
+    mov     x2, x24
+    bl      k18_net_client_completion_valid
+    cbnz    x0, .Lborrowed_client
+
+    adrp    x0, k18_smp_dispatch_state
+    add     x0, x0, :lo12:k18_smp_dispatch_state
+    mov     x1, x23
+    mov     x2, x24
+    mov     x3, x20
+    mov     x4, x21
+    mov     x5, x22
+    mov     x6, x19
+    bl      k18_smp_dispatch_submit_rx_leased
+    cbnz    x0, .Lborrowed_release_pin
+    mov     x25, xzr
+    b       .Lborrowed_return
+.Lborrowed_release_pin:
+    mov     x26, x0
+    mov     x0, x19
+    mov     x1, x20
+    bl      k18_net_client_context_release
+    cbnz    x0, .Lborrowed_lease_error
+    mov     x25, xzr
+    mov     x0, x26
+    b       .Lborrowed_return
+.Lborrowed_argument:
+    mov     x0, #K18_NET_SMP_BRIDGE_CLIENT
+    b       .Lborrowed_return
+.Lborrowed_not_cpu0:
+    mov     x0, #K18_NET_SMP_BRIDGE_NOT_CPU0
+    b       .Lborrowed_return
+.Lborrowed_client:
+    cbz     x25, .Lborrowed_client_unpinned
+    mov     x26, #K18_NET_SMP_BRIDGE_CLIENT
+    mov     x0, x19
+    mov     x1, x20
+    bl      k18_net_client_context_release
+    cbnz    x0, .Lborrowed_lease_error
+    mov     x25, xzr
+    mov     x0, x26
+    b       .Lborrowed_return
+.Lborrowed_client_unpinned:
+    mov     x0, #K18_NET_SMP_BRIDGE_CLIENT
+    b       .Lborrowed_return
+.Lborrowed_return:
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+.Lborrowed_lease_error:
+    mov     x0, #K18_NET_SMP_BRIDGE_CLIENT
+    b       .Lborrowed_return
+.size k18_net_smp_cpu0_dispatch_borrowed, .-k18_net_smp_cpu0_dispatch_borrowed

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 // Exercise the HTTPS request assembler at its authenticated input boundary.
 #include "../src/arm64/net_https_app.S"
 
@@ -187,21 +188,38 @@ k18_tls13_connection_output:
     ret
 
 // Fail if the model unexpectedly enters a different boundary.
+.global k18_net_service_init_ctx
+.global k18_net_service_step_ctx
+.global k18_net_service_connection_info_ctx
+.global k18_net_service_receive_ctx
+.global k18_net_service_send_ctx
+.global k18_net_service_close_ctx
 k18_rng_init:
 k18_clock_frequency:
 k18_clock_read:
 k18_net_service_init:
+k18_net_service_init_ctx:
 k18_net_service_step:
+k18_net_service_step_ctx:
 k18_net_service_connection_info:
+k18_net_service_connection_info_ctx:
 k18_net_service_receive:
+k18_net_service_receive_ctx:
 k18_net_service_send:
+k18_net_service_send_ctx:
 k18_net_service_close:
+k18_net_service_close_ctx:
 k18_tls13_stream_init:
 k18_tls13_connection_init:
 k18_tls13_connection_tick:
 k18_tls13_connection_shutdown:
 write_qemu_line:
     b       .Lfail
+
+.section .bss,"aw",%nobits
+.balign 16
+.global k18_net_service_state
+k18_net_service_state: .zero K18_NET_SERVICE_STATE_BYTES
 
 .section .rodata,"a"
 model_fragment_1: .ascii "GET / "

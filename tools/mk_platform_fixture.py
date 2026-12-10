@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Generate the compact ELF-side FDT fixture for platform assembly tests."""
 
 from __future__ import annotations
@@ -20,6 +21,23 @@ def make_tree(*, root_props=None, **kwargs):
             ("#size-cells", struct.pack(">I", 2)),
         ]
     return make_fdt_tree(root_props=root_props, **kwargs)
+
+
+def timer_cpu_mask(children, flags):
+    """Return a shallow FDT fixture copy with all four timer PPI flags set."""
+    result = list(children)
+    for index, (name, props, *nested) in enumerate(result):
+        if name != "timer":
+            continue
+        updated = list(props)
+        for prop_index, (key, value) in enumerate(updated):
+            if key == "interrupts":
+                tuples = list(struct.unpack(">12I", value))
+                tuples[2::3] = [flags] * 4
+                updated[prop_index] = (key, struct.pack(">12I", *tuples))
+                result[index] = (name, updated, *nested)
+                return result
+    raise ValueError("timer fixture has no interrupts property")
 
 
 def make_nested_tree(*, children, reservations=(), root_props=None):
@@ -227,12 +245,72 @@ def fixture_cases():
          ("#size-cells", struct.pack(">I", 2)), ("ranges", b"")],
         [("secure@42000000", [("reg", struct.pack(">QQ", 0x42000000, 0x1000))])],
     )]
-    with_timer = list(children) + [
-        ("timer", [("compatible", b"arm,armv8-timer\0")]),
+    timer_root_props = [
+        ("compatible", b"linux,dummy-virt\0"),
+        ("#address-cells", struct.pack(">I", 2)),
+        ("#size-cells", struct.pack(">I", 2)),
+        ("interrupt-parent", struct.pack(">I", 0x8002)),
     ]
+    timer_node = ("timer", [
+        ("compatible", b"arm,armv8-timer\0arm,armv7-timer\0"),
+        ("interrupts", struct.pack(">IIIIIIIIIIII",
+                                   1, 13, 0x104, 1, 14, 0x104,
+                                   1, 11, 0x104, 1, 10, 0x104)),
+    ])
+    gic_node = ("intc@8000000", [
+        ("compatible", b"arm,cortex-a15-gic\0"),
+        ("interrupt-controller", b""),
+        ("#interrupt-cells", struct.pack(">I", 3)),
+        ("phandle", struct.pack(">I", 0x8002)),
+        ("reg", struct.pack(">QQQQ", 0x08000000, 0x10000,
+                             0x08010000, 0x10000)),
+    ])
+    with_timer = list(children) + [timer_node, gic_node]
     duplicate_timers = list(with_timer) + [
-        ("timer-copy", [("compatible", b"arm,armv8-timer\0")]),
+        ("timer-copy", timer_node[1]),
     ]
+    timer_missing_gic = list(children) + [timer_node]
+    timer_bad_parent_root = list(timer_root_props)
+    timer_bad_parent_root[-1] = ("interrupt-parent", struct.pack(">I", 0x8003))
+    timer_bad_ppi = list(with_timer)
+    timer_bad_ppi[-2] = (timer_node[0], [timer_node[1][0],
+                                         ("interrupts", struct.pack(">IIIIIIIIIIII",
+                                              1, 13, 0x104, 1, 15, 0x104,
+                                              1, 11, 0x104, 1, 10, 0x104))])
+    timer_short_interrupts = list(with_timer)
+    timer_short_interrupts[-2] = (timer_node[0], [timer_node[1][0],
+                                                 ("interrupts", struct.pack(">III", 1, 14, 0x104))])
+    gic_missing_ranges = list(with_timer)
+    gic_missing_ranges[-1] = (gic_node[0], gic_node[1][:-1])
+    gic_overlap = list(with_timer)
+    gic_overlap[-1] = (gic_node[0], gic_node[1][:-1] + [
+        ("reg", struct.pack(">QQQQ", 0x08000000, 0x10000,
+                             0x08000000, 0x10000))])
+    gic_unaligned = list(with_timer)
+    gic_unaligned[-1] = (gic_node[0], gic_node[1][:-1] + [
+        ("reg", struct.pack(">QQQQ", 0x08000001, 0x10000,
+                             0x08010000, 0x10000))])
+    gic_bad_cells = list(with_timer)
+    gic_bad_cells[-1] = (gic_node[0], [
+        ("compatible", b"arm,cortex-a15-gic\0"),
+        ("interrupt-controller", b""),
+        ("#interrupt-cells", struct.pack(">I", 2)),
+        ("phandle", struct.pack(">I", 0x8002)),
+        ("reg", struct.pack(">QQQQ", 0x08000000, 0x10000,
+                             0x08010000, 0x10000)),
+    ])
+    gic_duplicate_phandle = list(with_timer)
+    gic_duplicate_phandle[-1] = (gic_node[0], gic_node[1] + [
+        ("linux,phandle", struct.pack(">I", 0x8003))])
+    duplicate_gic = list(with_timer) + [
+        ("intc@9000000", [
+            ("compatible", b"arm,cortex-a15-gic\0"),
+            ("interrupt-controller", b""),
+            ("#interrupt-cells", struct.pack(">I", 3)),
+            ("phandle", struct.pack(">I", 0x8003)),
+            ("reg", struct.pack(">QQQQ", 0x09000000, 0x10000,
+                                 0x09010000, 0x10000)),
+        ])]
     one_cell_root = [
         ("compatible", b"linux,dummy-virt\0"),
         ("#address-cells", struct.pack(">I", 1)),
@@ -340,8 +418,19 @@ def fixture_cases():
         ("dynamic_reserved_memory", make_nested_tree(children=reserved_dynamic), 8, 1),
         ("reserved_missing_ranges", make_nested_tree(children=reserved_missing_ranges), 8, 1),
         ("reserved_memory_cell_mismatch", make_nested_tree(children=reserved_bad_cells), 8, 1),
-        ("single_timer", make_tree(children=with_timer), 0, 1),
-        ("duplicate_timer", make_tree(children=duplicate_timers), 8, 1),
+        ("single_timer", make_tree(root_props=timer_root_props, children=with_timer), 0, 1),
+        ("duplicate_timer", make_tree(root_props=timer_root_props, children=duplicate_timers), 8, 1),
+        ("timer_missing_gic", make_tree(root_props=timer_root_props, children=timer_missing_gic), 8, 1),
+        ("timer_bad_parent", make_tree(root_props=timer_bad_parent_root, children=with_timer), 8, 1),
+        ("timer_bad_ppi", make_tree(root_props=timer_root_props, children=timer_bad_ppi), 8, 1),
+        ("timer_short_interrupts", make_tree(root_props=timer_root_props, children=timer_short_interrupts), 5, 1),
+        ("gic_missing_ranges", make_tree(root_props=timer_root_props, children=gic_missing_ranges), 5, 1),
+        ("gic_overlap", make_tree(root_props=timer_root_props, children=gic_overlap), 8, 1),
+        ("gic_unaligned", make_tree(root_props=timer_root_props, children=gic_unaligned), 8, 1),
+        ("gic_bad_cells", make_tree(root_props=timer_root_props, children=gic_bad_cells), 8, 1),
+        ("gic_duplicate_phandle", make_tree(root_props=timer_root_props, children=gic_duplicate_phandle), 5, 1),
+        ("duplicate_gic", make_tree(root_props=timer_root_props, children=duplicate_gic), 8, 1),
+        ("gic_mmio_unproven", make_tree(root_props=timer_root_props, children=with_timer), 7, 1),
         ("one_cell_reg_tuples", make_tree(root_props=one_cell_root,
                                            children=one_cell_children), 0, 1),
         ("unsupported_root_cells", make_tree(root_props=unsupported_cells_root,
@@ -400,6 +489,101 @@ def fixture_cases():
          ("interconnect-names", b"dma-mem\0")],
         [children[2]])
     dma_coherent_repeated = list(dma_coherent_direct)
+    smp_children = list(children) + [
+        ("cpus", [("#address-cells", struct.pack(">I", 2)),
+                  ("#size-cells", struct.pack(">I", 0))], [
+            ("cpu@0", [("device_type", b"cpu\0"),
+                       ("reg", struct.pack(">Q", 0))]),
+            ("cpu@1", [("device_type", b"cpu\0"),
+                       ("reg", struct.pack(">Q", 1)),
+                       ("enable-method", b"psci\0")]),
+        ]),
+        ("psci", [("compatible", b"arm,psci-1.0\0"),
+                   ("method", b"hvc\0")]),
+    ]
+    smp_timer_two_cpu = timer_cpu_mask(
+        list(with_timer) + smp_children[-2:], 0x304)
+    smp_timer_bad_cpu_mask = list(with_timer) + smp_children[-2:]
+    smp_missing_method = list(smp_children)
+    smp_missing_method[-1] = ("psci", [("compatible", b"arm,psci-1.0\0")])
+    smp_bad_cpu_widths = list(smp_children)
+    smp_bad_cpu_widths[-2] = ("cpus", [("#size-cells", struct.pack(">I", 0))],
+                              smp_children[-2][2])
+    smp_duplicate_mpidr = list(smp_children)
+    smp_cpus = smp_children[-2]
+    smp_duplicate_mpidr[-2] = (
+        smp_cpus[0], smp_cpus[1], [smp_cpus[2][0],
+                                   (smp_cpus[2][1][0],
+                                    [("device_type", b"cpu\0"),
+                                     ("reg", struct.pack(">Q", 0))])])
+    smp_bad_cpu_reg = list(smp_children)
+    smp_cpus = smp_children[-2]
+    smp_bad_cpu_reg[-2] = (
+        smp_cpus[0], smp_cpus[1], [smp_cpus[2][0],
+                                   (smp_cpus[2][1][0],
+                                    [("device_type", b"cpu\0"),
+                                     ("reg", struct.pack(">I", 1)),
+                                     ("enable-method", b"psci\0")])])
+    smp_too_many_cpus = list(children) + [
+        ("cpus", [("#address-cells", struct.pack(">I", 2)),
+                  ("#size-cells", struct.pack(">I", 0))],
+         [(f"cpu@{i:x}", [("device_type", b"cpu\0"),
+                           ("reg", struct.pack(">Q", i))] +
+          ([("enable-method", b"psci\0")] if i else []))
+          for i in range(9)]),
+        ("psci", [("compatible", b"arm,psci-1.0\0"),
+                   ("method", b"hvc\0")]),
+    ]
+    smp_smc = list(smp_children)
+    smp_smc[-1] = ("psci", [("compatible", b"arm,psci-1.0\0"),
+                            ("method", b"smc\0")])
+    smp_disabled_psci = list(smp_children)
+    smp_disabled_psci[-1] = (
+        "psci", smp_children[-1][1] + [("status", b"disabled\0")])
+    smp_disabled_psci_one_cpu = list(smp_children)
+    smp_disabled_psci_one_cpu[-1] = smp_disabled_psci[-1]
+    smp_disabled_psci_one_cpu[-2] = (
+        "cpus", smp_children[-2][1], [smp_children[-2][2][0]])
+    smp_active_disabled_psci = list(smp_children) + [
+        ("psci", [("compatible", b"arm,psci-0.2\0"),
+                  ("method", b"smc\0"), ("status", b"disabled\0")])]
+    smp_disabled_cpu = list(smp_children)
+    smp_cpus = smp_children[-2]
+    smp_disabled_cpu[-2] = (
+        smp_cpus[0], smp_cpus[1], [smp_cpus[2][0],
+                                   (smp_cpus[2][1][0],
+                                    [("device_type", b"cpu\0"),
+                                     ("reg", struct.pack(">Q", 1)),
+                                     ("status", b"disabled\0")])])
+    smp_missing_boot = list(smp_children)
+    smp_cpus = smp_children[-2]
+    smp_missing_boot[-2] = (
+        smp_cpus[0], smp_cpus[1], [
+            (smp_cpus[2][0][0], [("device_type", b"cpu\0"),
+                                 ("reg", struct.pack(">Q", 1)),
+                                 ("enable-method", b"psci\0")]),
+            (smp_cpus[2][1][0], [("device_type", b"cpu\0"),
+                                 ("reg", struct.pack(">Q", 2)),
+                                 ("enable-method", b"psci\0")])])
+    smp_duplicate_psci = list(smp_children) + [smp_children[-1]]
+    smp_missing_enable_method = list(smp_children)
+    smp_cpus = smp_children[-2]
+    smp_missing_enable_method[-2] = (
+        smp_cpus[0], smp_cpus[1], [smp_cpus[2][0],
+                                   (smp_cpus[2][1][0],
+                                    [("device_type", b"cpu\0"),
+                                     ("reg", struct.pack(">Q", 1))])])
+    smp_unknown_conduit = list(smp_children)
+    smp_unknown_conduit[-1] = ("psci", [("compatible", b"arm,psci-1.0\0"),
+                                        ("method", b"fid\0")])
+    smp_boot_last = list(smp_children)
+    smp_cpus = smp_children[-2]
+    smp_boot_last[-2] = (smp_cpus[0], smp_cpus[1],
+                         [smp_cpus[2][1], smp_cpus[2][0]])
+    smp_disabled_cpu_container = list(smp_children)
+    smp_cpus = smp_children[-2]
+    smp_disabled_cpu_container[-2] = (
+        smp_cpus[0], smp_cpus[1] + [("status", b"disabled\0")], smp_cpus[2])
     cases.extend([
         ("dma_coherent_direct", make_tree(children=dma_coherent_direct), 0, 1),
         ("dma_coherent_ancestor", make_tree(root_props=root_coherent_props,
@@ -420,12 +604,47 @@ def fixture_cases():
         ("dma_coherency_conflict", make_tree(children=dma_coherency_conflict), 5, 0),
         ("dma_parent_out_of_range", make_tree(children=children), 5, 0),
         ("dma_parent_cycle", make_tree(children=children), 5, 0),
+        # No /cpus or PSCI remains a valid CPU0-only profile; these cases
+        # exercise discovery metadata without starting another processor.
+        ("smp_valid_psci", make_tree(children=smp_children), 0, 1),
+        ("smp_active_disabled_psci",
+         make_tree(children=smp_active_disabled_psci), 0, 1),
+        ("smp_missing_psci_method", make_tree(children=smp_missing_method), 5, 1),
+        ("smp_bad_cpu_widths", make_tree(children=smp_bad_cpu_widths), 5, 1),
+        ("smp_duplicate_mpidr", make_tree(children=smp_duplicate_mpidr), 5, 1),
+        ("smp_bad_cpu_reg", make_tree(children=smp_bad_cpu_reg), 5, 1),
+        ("smp_too_many_cpus", make_tree(children=smp_too_many_cpus), 8, 1),
+        ("smp_valid_smc", make_tree(children=smp_smc), 0, 1),
+        ("smp_disabled_psci", make_tree(children=smp_disabled_psci), 8, 1),
+        ("smp_disabled_psci_single_cpu",
+         make_tree(children=smp_disabled_psci_one_cpu), 0, 1),
+        ("smp_disabled_cpu_container",
+         make_tree(children=smp_disabled_cpu_container), 0, 1),
+        ("smp_disabled_cpu", make_tree(children=smp_disabled_cpu), 0, 1),
+        ("smp_missing_boot_cpu", make_tree(children=smp_missing_boot), 5, 1),
+        ("smp_duplicate_psci", make_tree(children=smp_duplicate_psci), 5, 1),
+        ("smp_missing_enable_method", make_tree(children=smp_missing_enable_method), 8, 1),
+        ("smp_unknown_conduit", make_tree(children=smp_unknown_conduit), 8, 1),
+        ("smp_boot_last", make_tree(children=smp_boot_last), 0, 1),
+        ("smp_timer_two_cpu", make_tree(root_props=timer_root_props,
+                                         children=smp_timer_two_cpu), 0, 1),
+        ("smp_timer_bad_cpu_mask",
+         make_tree(root_props=timer_root_props, children=smp_timer_bad_cpu_mask), 8, 1),
     ])
     reservation_counts = {"memreserve_entry": 1, "static_reserved_memory": 1}
-    timer_nodes = {"single_timer": 6}
+    timer_nodes = {"single_timer": 6, "duplicate_timer": 6,
+                   "smp_timer_two_cpu": 6,
+                   "timer_missing_gic": 6, "timer_bad_parent": 6,
+                   "timer_bad_ppi": 6, "timer_short_interrupts": 6,
+                   "gic_missing_ranges": 6, "gic_overlap": 6,
+                   "gic_unaligned": 6, "gic_bad_cells": 6,
+                   "gic_duplicate_phandle": 6, "duplicate_gic": 6,
+                   "gic_mmio_unproven": 6}
     map_cases = {"uart_adjacent_mmio": 1,
                  "uart_conflicting_ram_descriptor": 2,
                  "uart_rounded_virtio_overlap": 3,
+                 "single_timer": 4, "gic_mmio_unproven": 5,
+                 "smp_timer_two_cpu": 4, "smp_timer_bad_cpu_mask": 4,
                  "memory_contains_type9_fdt": 9,
                  "memory_contains_unusable_fdt_pages": 8,
                  "memory_contains_acpi_nvs_fdt_pages": 10,
@@ -442,7 +661,13 @@ def fixture_cases():
 
 def render() -> str:
     cases = fixture_cases()
+    smp_expected = {"valid": 2, "smp_valid_psci": 1, "smp_valid_smc": 3,
+                    "smp_disabled_cpu": 4, "smp_boot_last": 5,
+                    "smp_disabled_psci_single_cpu": 6,
+                    "smp_disabled_cpu_container": 2}
     lines = [
+        "// SPDX-License-Identifier: Apache-2.0",
+        "// Modified by K18 ARM contributors in 2026.",
         "// Generated by tools/mk_platform_fixture.py; do not edit.",
         '.section .rodata,"a"',
         ".balign 8",
@@ -458,8 +683,10 @@ def render() -> str:
                   f"    .long {len(data)}", f"    .long {expected}", f"    .long {virtio_count}",
                   f"    .long {reservation_count}", f"    .long {timer_node}",
                   f"    .long {map_case}", f"    .long {coherent_mask}",
-                  f"    .long {parent_corruption}"]
-    lines += ["    .zero 36"]
+                  f"    .long {parent_corruption}",
+                  f"    .long {smp_expected.get(name, 0)}"]
+    lines += ["    .zero 40", ".global k18_platform_fixture_count",
+              "k18_platform_fixture_count:", f"    .long {len(cases)}"]
     for (name, data, _expected, _virtio_count, _reservation_count, _timer_node,
          _map_case, _coherent_mask, _parent_corruption) in cases:
         lines += ["    .balign 8", f".Lplatform_fdt_{name}:"]

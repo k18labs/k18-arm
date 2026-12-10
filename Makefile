@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 CLANG ?= clang
 LLD_LINK ?= lld-link
 LD_LLD ?= ld.lld
@@ -37,10 +38,15 @@ PHASE2_MANIFESTS := mmio-probe fdt-test platform-test memory-test mmu-tables-tes
 	phase2-build-memory-test phase2-build-mmu-tables-test phase2-build-mmu-test \
 	phase2-build-clock-test phase2-build-virtio-hw-probe phase2-virtio-hw-probe-check \
 	phase2-build-tcp-echo-test phase2-tcp-echo-check \
+	phase2-concurrent-https-harness-check \
+	phase2-build-smp-state-test phase2-smp-state-reorder-check phase2-smp-fault-check phase2-smp-start-check phase2-smp-worker-assignment-check phase2-smp-queue-check phase2-smp-dispatch-check phase2-smp-bridge-check phase2-smp-demux-check \
 	phase2-build-arm-product phase2-product-check phase2-live-dhcp-check \
 	phase2-https-product-check phase2-ipv4-only-https-check phase2-dhcp-maintenance-check \
+	phase2-concurrent-https-product-check phase2-client-lifecycle-check \
 	phase2-ipv6-https-check \
-	phase2-build-p256-test p256-test ipv6-neighbor-model-check \
+	phase2-build-p256-test p256-test ipv6-neighbor-model-check net-client-model-check \
+	phase2-net-client-check phase2-net-service-worker-check \
+	phase2-net-https-client-api-check \
 	clean
 
 all: product
@@ -74,6 +80,22 @@ host-check:
 
 ipv6-neighbor-model-check:
 	CLANG="$(CLANG)" QEMU="$(QEMU)" $(PYTHON) -m unittest discover -s test -p test_net_ipv6_control_model.py -v
+
+net-client-model-check:
+	CLANG="$(CLANG)" QEMU="$(QEMU)" $(PYTHON) -m unittest discover -s test -p test_net_client_model.py -v
+
+phase2-net-client-check: net-client-model-check
+
+phase2-smp-demux-check:
+	CLANG="$(CLANG)" QEMU="$(QEMU)" $(PYTHON) -m unittest discover -s test -p test_net_smp_demux.py -v
+
+# DMA-free, caller-context TCP frame processing used by network workers.
+phase2-net-service-worker-check:
+	CLANG="$(CLANG)" QEMU="$(QEMU)" $(PYTHON) -m unittest discover -s test -p test_net_service_worker.py -v
+
+# Explicit bounded TLS client-state API model with a test-only deterministic signer.
+phase2-net-https-client-api-check:
+	CLANG="$(CLANG)" QEMU="$(QEMU)" $(PYTHON) -m unittest discover -s test -p test_net_https_client_api.py -v
 
 sha256-check: test-artifacts
 	$(PYTHON) tools/qemu_sha256_smoke.py --efi "$(TEST_EFI)" --qemu "$(QEMU)" \
@@ -178,13 +200,28 @@ phase2-ipv4-only-https-check:
 
 # This live peer needs an isolated, rootless Linux TAP network.
 phase2-dhcp-maintenance-check:
-	unshare --user --map-root-user --net $(PYTHON) tools/qemu_product_dhcp_smoke.py \
+	K18_TEST_SCRATCH_ROOT=/tmp/k18-arm-test-scratch unshare --user --map-root-user --net $(PYTHON) tools/qemu_product_dhcp_smoke.py \
 		--strict-qemu "$(STRICT_QEMU)" --strict-firmware-code "$(STRICT_FIRMWARE_CODE)" \
 		--firmware-vars "$(FIRMWARE_VARS)" --maintenance all
 
+# Strict two-vCPU product gate: concurrent TLS handshakes, partial HTTP overlap,
+# renewal while sessions are live, and wire-observed tuple overlap.
+phase2-concurrent-https-product-check:
+	K18_TEST_SCRATCH_ROOT=/tmp/k18-arm-test-scratch unshare --user --map-root-user --net $(PYTHON) tools/qemu_product_dhcp_smoke.py \
+		--strict-qemu "$(STRICT_QEMU)" --strict-firmware-code "$(STRICT_FIRMWARE_CODE)" \
+		--firmware-vars "$(FIRMWARE_VARS)" --maintenance renew --lease 12,4,8 \
+		--smp-cpus 2 --concurrent-clients
+
+# Prove a clean TLS/TCP close, client-row reap, and a third distinct verified
+# HTTPS lifetime on the strict two-CPU product.
+phase2-client-lifecycle-check:
+	K18_TEST_SCRATCH_ROOT=/tmp/k18-arm-test-scratch unshare --user --map-root-user --net $(PYTHON) tools/qemu_https_client_lifecycle.py \
+		--strict-qemu "$(STRICT_QEMU)" --strict-firmware-code "$(STRICT_FIRMWARE_CODE)" \
+		--firmware-vars "$(FIRMWARE_VARS)"
+
 # The private wire supplies DHCPv4 and Router Advertisements to the default HTTPS build.
 phase2-ipv6-https-check:
-	unshare --user --map-root-user --net $(PYTHON) tools/qemu_ipv6_https_smoke.py \
+	K18_TEST_SCRATCH_ROOT=/tmp/k18-arm-test-scratch unshare --user --map-root-user --net $(PYTHON) tools/qemu_ipv6_https_smoke.py \
 		--strict-qemu "$(STRICT_QEMU)" --strict-firmware-code "$(STRICT_FIRMWARE_CODE)" \
 		--firmware-vars "$(FIRMWARE_VARS)"
 
@@ -192,6 +229,46 @@ phase2-ipv6-https-check:
 # normal arm-product manifest.
 phase2-build-tcp-echo-test:
 	$(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/tcp-echo-test.json --out $(PHASE2_BUILD)/tcp-echo-test
+
+# Directly exercise boot-CPU-last state-slot remapping with synthetic topology.
+phase2-build-smp-state-test:
+	$(PYTHON) tools/build_phase2_variant.py --manifest tools/phase2-build/smp-state-test.json --out $(PHASE2_BUILD)/smp-state-test
+
+phase2-smp-state-reorder-check: phase2-build-smp-state-test
+	$(PYTHON) tools/qemu_smp_state_reorder_smoke.py --efi $(PHASE2_BUILD)/smp-state-test/BOOTAA64.EFI \
+		--kernel $(PHASE2_BUILD)/smp-state-test/KERNEL.ELF --qemu "$(QEMU)" \
+		--firmware-code "$(FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+# Run production vectors on multiple CPUs with a separate, test-only PSCI caller.
+phase2-smp-fault-check:
+	$(PYTHON) tools/qemu_smp_fault_smoke.py --clang "$(CLANG)" --qemu "$(QEMU)"
+
+phase2-smp-start-check:
+	$(PYTHON) tools/qemu_smp_start_smoke.py --qemu "$(STRICT_QEMU)" \
+		--firmware-code "$(STRICT_FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+# Strict multi-CPU assignment fixture and its relocation diagnostic unit checks.
+phase2-smp-worker-assignment-check:
+	$(PYTHON) -m unittest discover -s test -p test_qemu_smp_worker_assignment.py -v
+	$(PYTHON) tools/qemu_smp_worker_assignment_smoke.py --qemu "$(STRICT_QEMU)" \
+		--firmware-code "$(STRICT_FIRMWARE_CODE)" --firmware-vars "$(FIRMWARE_VARS)"
+
+# Isolated CPU-owned SPSC queue vectors; this model is never linked to product.
+phase2-smp-queue-check:
+	CLANG="$(CLANG)" QEMU="$(QEMU)" $(PYTHON) -m unittest discover -s test -p test_smp_queue.py -v
+
+# Isolated copied-frame CPU0/worker ownership gate; never linked to product.
+phase2-smp-dispatch-check:
+	CLANG="$(CLANG)" QEMU="$(QEMU)" $(PYTHON) -m unittest discover -s test -p test_smp_dispatch.py -v
+
+# Isolated CPU0 runtime-borrow to copied-ingress bridge ownership gate.
+phase2-smp-bridge-check:
+	CLANG="$(CLANG)" QEMU="$(QEMU)" $(PYTHON) -m unittest discover -s test -p test_smp_bridge.py -v
+
+# Host-only harness gate for overlapping OpenSSL sessions and TAP TCP tuple evidence.
+# It does not claim the current guest product supports concurrent clients.
+phase2-concurrent-https-harness-check:
+	$(PYTHON) -m unittest discover -s test -p test_qemu_concurrent_https_clients.py -v
 
 phase2-tcp-echo-check: phase2-build-tcp-echo-test
 	$(PYTHON) tools/qemu_tcp_service_smoke.py --efi $(PHASE2_BUILD)/tcp-echo-test/BOOTAA64.EFI \
@@ -289,7 +366,10 @@ phase2-clock-check: phase2-build-clock-test test-artifacts
 phase2-qemu-check: phase2-mmio-check phase2-fdt-check phase2-platform-check \
 	phase2-memory-check phase2-mmu-tables-check phase2-mmu-check phase2-clock-check
 
-phase2-check: check phase2-product phase2-builds phase2-qemu-check phase2-https-product-check
+phase2-check: check phase2-product phase2-builds phase2-qemu-check \
+	phase2-https-product-check phase2-ipv4-only-https-check \
+	phase2-dhcp-maintenance-check phase2-ipv6-https-check \
+	phase2-concurrent-https-product-check phase2-client-lifecycle-check
 
 reproduce-check: product
 	@first=$$(sha256sum "$(EFI_IMAGE)" "$(KERNEL_ELF)"); \

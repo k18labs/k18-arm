@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "boot_abi.inc"
 #include "phase2_fdt_abi.inc"
 #include "phase2_platform_abi.inc"
 #include "phase2_memory_abi.inc"
 #include "phase2_mmu_abi.inc"
+#include "smp_abi.inc"
 
 // Build three architectural levels for 39-bit TTBR0 with 4 KiB granules:
 // L1 root [38:30], L2 [29:21], and L3 page leaves [20:12].  There is no L0.
@@ -29,6 +31,7 @@ k18_mmu_build:
     stp     x23, x24, [sp, #48]
     stp     x25, x26, [sp, #64]
     stp     x27, x28, [sp, #80]
+    str     x3, [sp, #96]                 // optional validated per-core state
     mov     x19, x0                         // boot_info
     mov     x20, x1                         // validated Task 3 record
     mov     x21, x2                         // Task 4 state
@@ -117,6 +120,29 @@ k18_mmu_build:
     cmp     w23, #K18_MEMORY_MAX_ROWS
     b.hi    .Lmmu_memory_bad
     cbz     w23, .Lmmu_memory_bad
+
+    // Product builds pass the fixed, kernel-owned per-core state. Test-only
+    // callers may pass zero and keep the legacy single-stack contract.
+    ldr     x27, [sp, #96]
+    cbz     x27, .Lmmu_smp_optional_done
+    adrp    x9, k18_smp_state
+    add     x9, x9, :lo12:k18_smp_state
+    cmp     x27, x9
+    b.ne    .Lmmu_memory_bad
+    ldr     x9, [x27, #K18_SMP_MAGIC_OFFSET]
+    ldr     x10, =K18_SMP_MAGIC
+    cmp     x9, x10
+    b.ne    .Lmmu_memory_bad
+    ldr     w9, [x27, #K18_SMP_VERSION_OFFSET]
+    cmp     w9, #K18_SMP_VERSION
+    b.ne    .Lmmu_memory_bad
+    ldr     w9, [x27, #K18_SMP_STATUS_OFFSET]
+    cbnz    w9, .Lmmu_memory_bad
+    ldr     w9, [x27, #K18_SMP_CPU_COUNT_OFFSET]
+    cbz     w9, .Lmmu_memory_bad
+    cmp     w9, #K18_SMP_MAX_CPUS
+    b.hi    .Lmmu_memory_bad
+.Lmmu_smp_optional_done:
 
     // Check the final map envelope and require its descriptor count to match
     // the normalized snapshot before using any ranges.
@@ -377,6 +403,33 @@ k18_mmu_build:
     mov     x2, #K18_MMU_NORMAL_RW_XN
     bl      .Lmmu_map_object
     cbnz    x0, .Lmmu_return
+
+    // Allocated secondary stacks were removed from conventional extents by
+    // page_alloc; add their physical identity mappings back explicitly.
+    ldr     x27, [sp, #96]
+    cbz     x27, .Lmmu_secondary_stacks_done
+    ldr     w28, [x27, #K18_SMP_CPU_COUNT_OFFSET]
+    mov     w25, #1
+.Lmmu_map_secondary_stacks:
+    cmp     w25, w28
+    b.hs    .Lmmu_secondary_stacks_done
+    add     x9, x27, #K18_SMP_CPUS_OFFSET
+    add     x9, x9, x25, lsl #7
+    ldr     x0, [x9, #K18_SMP_CPU_KERNEL_PA]
+    ldr     x1, [x9, #K18_SMP_CPU_KERNEL_BYTES]
+    mov     x2, #K18_MMU_NORMAL_RW_XN
+    bl      .Lmmu_map_object
+    cbnz    x0, .Lmmu_return
+    add     x9, x27, #K18_SMP_CPUS_OFFSET
+    add     x9, x9, x25, lsl #7
+    ldr     x0, [x9, #K18_SMP_CPU_EXCEPTION_PA]
+    ldr     x1, [x9, #K18_SMP_CPU_EXCEPTION_BYTES]
+    mov     x2, #K18_MMU_NORMAL_RW_XN
+    bl      .Lmmu_map_object
+    cbnz    x0, .Lmmu_return
+    add     w25, w25, #1
+    b       .Lmmu_map_secondary_stacks
+.Lmmu_secondary_stacks_done:
 
     // Only a fully page-rounded and type-11-covered UART aperture is mapped.
     adrp    x9, k18_mmu_stage

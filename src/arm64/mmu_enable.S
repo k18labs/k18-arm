@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "boot_abi.inc"
 #include "phase2_memory_abi.inc"
 #include "phase2_mmu_abi.inc"
+#include "smp_abi.inc"
 
 // Task 6 adds the guarded stack aliases without changing the reviewed Task 5
 // output record. Tables are still addressed by their physical identity while
@@ -11,6 +14,7 @@
     .global k18_mmu_map_stack_aliases
     .type k18_mmu_map_stack_aliases,%function
 k18_mmu_map_stack_aliases:
+    cbnz    x3, .Lsmp_alias
     cbz     x0, .Lalias_argument
     cbz     x1, .Lalias_argument
     cbz     x2, .Lalias_argument
@@ -284,6 +288,366 @@ k18_mmu_map_stack_aliases:
     ldp     x29, x30, [sp], #112
     ret
 
+// SMP product mapping. The caller supplies the private per-core record in x3.
+// Each CPU gets one 2 MiB VA slot in each reserved window, with a mapped stack
+// surrounded by unmapped guard space. All table pages are reserved before any
+// live page-table entry is published.
+.Lsmp_alias:
+    cbz     x0, .Lsmp_alias_argument
+    cbz     x1, .Lsmp_alias_argument
+    cbz     x2, .Lsmp_alias_argument
+    tst     x0, #(BOOT_INFO_ALIGN-1)
+    b.ne    .Lsmp_alias_argument
+    tst     x1, #7
+    b.ne    .Lsmp_alias_argument
+    tst     x2, #7
+    b.ne    .Lsmp_alias_argument
+    tst     x3, #63
+    b.ne    .Lsmp_alias_argument
+    stp     x29, x30, [sp, #-288]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x3
+    ldr     x9, [x19, #MAGIC_OFFSET]
+    ldr     x10, =BOOT_INFO_MAGIC
+    cmp     x9, x10
+    b.ne    .Lsmp_alias_boot_info
+    ldr     w9, [x19, #VERSION_OFFSET]
+    cmp     w9, #BOOT_INFO_VERSION
+    b.ne    .Lsmp_alias_boot_info
+    ldr     w9, [x19, #SIZE_OFFSET]
+    cmp     w9, #BOOT_INFO_SIZE
+    b.ne    .Lsmp_alias_boot_info
+    ldr     x9, [x20, #K18_MMU_OUT_MAGIC]
+    ldr     x10, =K18_MMU_MAGIC
+    cmp     x9, x10
+    b.ne    .Lsmp_alias_argument_frame
+    ldr     w9, [x20, #K18_MMU_OUT_STATUS]
+    cbnz    w9, .Lsmp_alias_argument_frame
+    ldr     w23, [x20, #K18_MMU_OUT_PA_BITS]
+    cmp     w23, #32
+    b.lo    .Lsmp_alias_pa_width
+    cmp     w23, #48
+    b.hi    .Lsmp_alias_pa_width
+    mov     x9, #1
+    lslv    x23, x9, x23                  // Selected PA ceiling.
+    ldr     x24, [x20, #K18_MMU_OUT_TTBR0]
+    tst     x24, #(K18_MMU_PAGE_BYTES-1)
+    b.ne    .Lsmp_alias_argument_frame
+    adrp    x9, k18_smp_state
+    add     x9, x9, :lo12:k18_smp_state
+    cmp     x22, x9
+    b.ne    .Lsmp_alias_memory
+    ldr     x9, [x22, #K18_SMP_MAGIC_OFFSET]
+    ldr     x10, =K18_SMP_MAGIC
+    cmp     x9, x10
+    b.ne    .Lsmp_alias_memory
+    ldr     w9, [x22, #K18_SMP_VERSION_OFFSET]
+    cmp     w9, #K18_SMP_VERSION
+    b.ne    .Lsmp_alias_memory
+    ldr     w9, [x22, #K18_SMP_STATUS_OFFSET]
+    cbnz    w9, .Lsmp_alias_memory
+    ldr     w25, [x22, #K18_SMP_CPU_COUNT_OFFSET]
+    cbz     w25, .Lsmp_alias_range
+    cmp     w25, #K18_SMP_MAX_CPUS
+    b.hi    .Lsmp_alias_range
+    adrp    x9, k18_memory_state
+    add     x9, x9, :lo12:k18_memory_state
+    cmp     x21, x9
+    b.ne    .Lsmp_alias_memory
+    ldr     x9, [x21, #K18_MEMORY_MAGIC_OFFSET]
+    ldr     x10, =K18_MEMORY_MAGIC
+    cmp     x9, x10
+    b.ne    .Lsmp_alias_memory
+    ldr     w9, [x21, #K18_MEMORY_VERSION_OFFSET]
+    cmp     w9, #K18_MEMORY_VERSION
+    b.ne    .Lsmp_alias_memory
+    ldr     w9, [x21, #K18_MEMORY_STATUS_OFFSET]
+    cbnz    w9, .Lsmp_alias_memory
+
+    // Keep the reviewed guard-window ABI, and reserve one 2 MiB slot per CPU.
+    ldr     x9, [x20, #K18_MMU_OUT_STACK_GUARD_BASE]
+    ldr     x10, =K18_MMU_KERNEL_GUARD_VA
+    cmp     x9, x10
+    b.ne    .Lsmp_alias_range
+    ldr     x9, [x20, #K18_MMU_OUT_EXCEPTION_GUARD_BASE]
+    ldr     x10, =K18_MMU_EXCEPTION_GUARD_VA
+    cmp     x9, x10
+    b.ne    .Lsmp_alias_range
+    ldr     x9, [x20, #K18_MMU_OUT_STACK_GUARD_BYTES]
+    cmp     x9, #K18_MMU_GUARD_BYTES
+    b.ne    .Lsmp_alias_range
+    ldr     x9, [x20, #K18_MMU_OUT_EXCEPTION_GUARD_BYTES]
+    cmp     x9, #K18_MMU_GUARD_BYTES
+    b.ne    .Lsmp_alias_range
+    ldr     x9, =K18_MMU_KERNEL_GUARD_VA
+    ldr     x10, =0x01000000
+    adds    x11, x9, x10
+    b.cs    .Lsmp_alias_range
+    ldr     x12, =0x8000000000
+    cmp     x11, x12
+    b.hi    .Lsmp_alias_range
+    ldr     x9, =K18_MMU_EXCEPTION_GUARD_VA
+    adds    x11, x9, x10
+    b.cs    .Lsmp_alias_range
+    cmp     x11, x12
+    b.hi    .Lsmp_alias_range
+    ldr     x9, =K18_MMU_KERNEL_GUARD_VA
+    ldr     x10, =K18_MMU_EXCEPTION_GUARD_VA
+    ubfx    x11, x9, #30, #9
+    ubfx    x12, x10, #30, #9
+    cmp     x11, x12
+    b.ne    .Lsmp_alias_range
+    add     x26, x24, x11, lsl #3
+    ldr     x13, [x26]
+    cbnz    x13, .Lsmp_alias_conflict
+
+    // Check every stack extent, including physical width and in-row overlap.
+    mov     w27, wzr
+.Lsmp_alias_validate:
+    cmp     w27, w25
+    b.hs    .Lsmp_alias_validate_done
+    add     x9, x22, #K18_SMP_CPUS_OFFSET
+    add     x9, x9, x27, lsl #7
+    ldr     x10, [x9, #K18_SMP_CPU_KERNEL_PA]
+    ldr     x11, [x9, #K18_SMP_CPU_KERNEL_BYTES]
+    ldr     x12, [x9, #K18_SMP_CPU_EXCEPTION_PA]
+    ldr     x13, [x9, #K18_SMP_CPU_EXCEPTION_BYTES]
+    cbz     x10, .Lsmp_alias_range
+    cmp     x11, #KERNEL_STACK_SIZE
+    b.ne    .Lsmp_alias_range
+    cbz     x12, .Lsmp_alias_range
+    cmp     x13, #EXCEPTION_STACK_SIZE
+    b.ne    .Lsmp_alias_range
+    orr     x14, x10, x12
+    tst     x14, #(K18_MMU_PAGE_BYTES-1)
+    b.ne    .Lsmp_alias_range
+    adds    x14, x10, x11
+    b.cs    .Lsmp_alias_range
+    cmp     x14, x23
+    b.hi    .Lsmp_alias_pa_width
+    adds    x15, x12, x13
+    b.cs    .Lsmp_alias_range
+    cmp     x15, x23
+    b.hi    .Lsmp_alias_pa_width
+    cmp     x10, x15
+    b.hs    .Lsmp_alias_validate_next
+    cmp     x12, x14
+    b.lo    .Lsmp_alias_range
+.Lsmp_alias_validate_next:
+    add     w27, w27, #1
+    b       .Lsmp_alias_validate
+.Lsmp_alias_validate_done:
+    // Refuse a pre-existing table slot instead of changing its attributes.
+    ldr     w9, [x20, #K18_MMU_OUT_TABLE_COUNT]
+    lsl     w28, w25, #1
+    add     w28, w28, #1                // One L2 plus two L3 tables per CPU.
+    add     w10, w9, w28
+    cmp     w10, #K18_MMU_MAX_TABLE_PAGES
+    b.hi    .Lsmp_alias_tables
+
+    // Reserve the L2 and both L3 tables per CPU before publishing the root link.
+    mov     x0, #1
+    mov     x1, #1
+    mov     x2, #0
+    bl      k18_page_alloc
+    cbz     x0, .Lsmp_alias_tables
+    cmp     x0, x23
+    b.hs    .Lsmp_alias_pa_width
+    str     x0, [sp, #128]
+    mov     w27, wzr
+.Lsmp_alias_alloc_kernel_tables:
+    cmp     w27, w25
+    b.hs    .Lsmp_alias_alloc_exception_start
+    mov     x0, #1
+    mov     x1, #1
+    mov     x2, #0
+    bl      k18_page_alloc
+    cbz     x0, .Lsmp_alias_tables
+    cmp     x0, x23
+    b.hs    .Lsmp_alias_pa_width
+    add     x9, sp, #136
+    add     x9, x9, x27, lsl #3
+    str     x0, [x9]
+    add     w27, w27, #1
+    b       .Lsmp_alias_alloc_kernel_tables
+.Lsmp_alias_alloc_exception_start:
+    mov     w27, wzr
+.Lsmp_alias_alloc_exception_tables:
+    cmp     w27, w25
+    b.hs    .Lsmp_alias_alloc_done
+    mov     x0, #1
+    mov     x1, #1
+    mov     x2, #0
+    bl      k18_page_alloc
+    cbz     x0, .Lsmp_alias_tables
+    cmp     x0, x23
+    b.hs    .Lsmp_alias_pa_width
+    add     x9, sp, #200
+    add     x9, x9, x27, lsl #3
+    str     x0, [x9]
+    add     w27, w27, #1
+    b       .Lsmp_alias_alloc_exception_tables
+.Lsmp_alias_alloc_done:
+    // Every table is zeroed by the trusted allocator; populate private L3s.
+    mov     w27, wzr
+    movz    x14, #0x0f03
+    movk    x14, #0x60, lsl #48            // Normal WBWA, inner-shareable, RW/XN.
+.Lsmp_alias_map_cpu:
+    cmp     w27, w25
+    b.hs    .Lsmp_alias_map_done
+    add     x9, x22, #K18_SMP_CPUS_OFFSET
+    add     x9, x9, x27, lsl #7
+    ldr     x10, [x9, #K18_SMP_CPU_KERNEL_PA]
+    ldr     x11, [x9, #K18_SMP_CPU_KERNEL_BYTES]
+    ldr     x12, =K18_MMU_KERNEL_GUARD_VA
+    add     x12, x12, #K18_MMU_PAGE_BYTES
+    add     x12, x12, x27, lsl #21
+    ubfx    x13, x12, #12, #9
+    add     x15, sp, #136
+    add     x15, x15, x27, lsl #3
+    ldr     x15, [x15]
+.Lsmp_alias_kernel_leaves:
+    cbz     x11, .Lsmp_alias_exception_begin
+    orr     x16, x10, x14
+    str     x16, [x15, x13, lsl #3]
+    add     x10, x10, #K18_MMU_PAGE_BYTES
+    sub     x11, x11, #K18_MMU_PAGE_BYTES
+    add     x13, x13, #1
+    b       .Lsmp_alias_kernel_leaves
+.Lsmp_alias_exception_begin:
+    ldr     x10, [x9, #K18_SMP_CPU_EXCEPTION_PA]
+    ldr     x12, =K18_MMU_EXCEPTION_GUARD_VA
+    add     x12, x12, #K18_MMU_PAGE_BYTES
+    add     x12, x12, x27, lsl #21
+    ubfx    x13, x12, #12, #9
+    add     x15, sp, #200
+    add     x15, x15, x27, lsl #3
+    ldr     x15, [x15]
+    add     x16, x10, x14
+    str     x16, [x15, x13, lsl #3]
+    // Publish alias metadata for later per-core startup and exception code.
+    str     x12, [x9, #K18_SMP_CPU_EXCEPTION_ALIAS]
+    ldr     x16, [x9, #K18_SMP_CPU_EXCEPTION_BYTES]
+    add     x16, x12, x16
+    str     x16, [x9, #K18_SMP_CPU_EXCEPTION_TOP]
+    ldr     x12, =K18_MMU_KERNEL_GUARD_VA
+    add     x12, x12, #K18_MMU_PAGE_BYTES
+    add     x12, x12, x27, lsl #21
+    str     x12, [x9, #K18_SMP_CPU_KERNEL_ALIAS]
+    ldr     x16, [x9, #K18_SMP_CPU_KERNEL_BYTES]
+    add     x16, x12, x16
+    str     x16, [x9, #K18_SMP_CPU_KERNEL_TOP]
+    add     w27, w27, #1
+    b       .Lsmp_alias_map_cpu
+.Lsmp_alias_map_done:
+    // Attach the new L3 tables under one private L2 and publish its root link.
+    ldr     x9, [sp, #128]
+    mov     w27, wzr
+.Lsmp_alias_l2_links:
+    cmp     w27, w25
+    b.hs    .Lsmp_alias_exception_l2_begin
+    ldr     x10, =K18_MMU_KERNEL_GUARD_VA
+    add     x10, x10, #K18_MMU_PAGE_BYTES
+    add     x10, x10, x27, lsl #21
+    ubfx    x11, x10, #21, #9
+    add     x12, sp, #136
+    add     x12, x12, x27, lsl #3
+    ldr     x12, [x12]
+    orr     x12, x12, #3
+    str     x12, [x9, x11, lsl #3]
+    add     w27, w27, #1
+    b       .Lsmp_alias_l2_links
+.Lsmp_alias_exception_l2_begin:
+    mov     w27, wzr
+.Lsmp_alias_exception_l2:
+    cmp     w27, w25
+    b.hs    .Lsmp_alias_publish
+    ldr     x10, =K18_MMU_EXCEPTION_GUARD_VA
+    add     x10, x10, #K18_MMU_PAGE_BYTES
+    add     x10, x10, x27, lsl #21
+    ubfx    x11, x10, #21, #9
+    add     x12, sp, #200
+    add     x12, x12, x27, lsl #3
+    ldr     x12, [x12]
+    orr     x12, x12, #3
+    str     x12, [x9, x11, lsl #3]
+    add     w27, w27, #1
+    b       .Lsmp_alias_exception_l2
+.Lsmp_alias_publish:
+    dsb     sy
+    orr     x9, x9, #3
+    str     x9, [x26]
+    dsb     sy
+    // Publish complete table/leaf counters only after the per-core mappings
+    // and root link are fully installed.
+    ldr     w10, [x20, #K18_MMU_OUT_TABLE_COUNT]
+    add     w10, w10, w28
+    str     w10, [x20, #K18_MMU_OUT_TABLE_COUNT]
+    ldr     w10, [x20, #K18_MMU_OUT_MAPPING_COUNT]
+    add     w11, w25, w25, lsl #4  // 17 leaves per configured CPU.
+    add     w10, w10, w11
+    str     w10, [x20, #K18_MMU_OUT_MAPPING_COUNT]
+    dsb     sy
+    // Preserve legacy scalar symbols for CPU0's MMU handoff and QMP checks.
+    add     x9, x22, #K18_SMP_CPUS_OFFSET
+    ldr     x10, [x9, #K18_SMP_CPU_KERNEL_ALIAS]
+    adrp    x11, k18_mmu_kernel_stack_alias_base
+    add     x11, x11, :lo12:k18_mmu_kernel_stack_alias_base
+    str     x10, [x11]
+    ldr     x10, [x9, #K18_SMP_CPU_KERNEL_TOP]
+    adrp    x11, k18_mmu_kernel_stack_alias_top
+    add     x11, x11, :lo12:k18_mmu_kernel_stack_alias_top
+    str     x10, [x11]
+    ldr     x10, [x9, #K18_SMP_CPU_EXCEPTION_ALIAS]
+    adrp    x11, k18_mmu_exception_stack_alias_base
+    add     x11, x11, :lo12:k18_mmu_exception_stack_alias_base
+    str     x10, [x11]
+    ldr     x10, [x9, #K18_SMP_CPU_EXCEPTION_TOP]
+    adrp    x11, k18_mmu_exception_stack_alias_top
+    add     x11, x11, :lo12:k18_mmu_exception_stack_alias_top
+    str     x10, [x11]
+    mov     x0, #0
+    b       .Lsmp_alias_return
+.Lsmp_alias_argument:
+    mov     x0, #K18_MMU_STATUS_ARGUMENT
+    ret
+.Lsmp_alias_argument_frame:
+    mov     x0, #K18_MMU_STATUS_ARGUMENT
+    b       .Lsmp_alias_return
+.Lsmp_alias_boot_info:
+    mov     x0, #K18_MMU_STATUS_BOOT_INFO
+    b       .Lsmp_alias_return
+.Lsmp_alias_memory:
+    mov     x0, #K18_MMU_STATUS_MEMORY
+    b       .Lsmp_alias_return
+.Lsmp_alias_pa_width:
+    mov     x0, #K18_MMU_STATUS_PA_WIDTH
+    b       .Lsmp_alias_return
+.Lsmp_alias_range:
+    mov     x0, #K18_MMU_STATUS_RANGE
+    b       .Lsmp_alias_return
+.Lsmp_alias_tables:
+    mov     x0, #K18_MMU_STATUS_TABLES
+    b       .Lsmp_alias_return
+.Lsmp_alias_conflict:
+    mov     x0, #K18_MMU_STATUS_CONFLICT
+.Lsmp_alias_return:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #288
+    ret
+
 // noreturn tail transition. The caller has already built/audited the tables,
 // stored the exception-stack alias, installed VBAR_EL1, and masked interrupts.
 // Arm's MMU guide documents TLB invalidation ordering (DSB, TLBI, DSB, ISB);
@@ -293,12 +657,22 @@ k18_mmu_map_stack_aliases:
     .global k18_mmu_enable
     .type k18_mmu_enable,%function
 k18_mmu_enable:
+#ifdef K18_SMP_STARTUP
+    mov     w12, wzr
+    b       .Linstall_local_translation
+    .global k18_smp_mmu_enable
+k18_smp_mmu_enable:
+    mov     w12, #1                      // Preserve local SCTLR feature bits.
+    ic      iallu
+.Linstall_local_translation:
+#endif
     msr     DAIFSet, #15
     dsb     sy
     msr     MAIR_EL1, x2
     msr     TCR_EL1, x1
     msr     TTBR0_EL1, x0
     dsb     sy
+    isb
     tlbi    VMALLE1
     dsb     sy
     isb
@@ -313,6 +687,9 @@ k18_mmu_enable:
     orr     x9, x9, x10                   // SCTLR_EL1.WXN.
     msr     SCTLR_EL1, x9
     isb
+#ifdef K18_SMP_STARTUP
+    cbnz    w12, .Lsecondary_stack_switch
+#endif
     // The vector uses the physical exception stack until this flag is visible.
     adrp    x9, k18_mmu_active
     add     x9, x9, :lo12:k18_mmu_active
@@ -325,6 +702,11 @@ k18_mmu_enable:
     .type k18_mmu_enabled_continue,%function
 k18_mmu_enabled_continue:
     b       k18_kernel_after_mmu
+#ifdef K18_SMP_STARTUP
+.Lsecondary_stack_switch:
+    mov     sp, x3
+    b       k18_smp_after_mmu
+#endif
 
     .section .bss,"aw",%nobits
     .balign 8
@@ -346,3 +728,4 @@ k18_mmu_exception_stack_alias_top:
     .zero 8
 
     .section .note.GNU-stack,"",%progbits
+// SPDX-License-Identifier: Apache-2.0

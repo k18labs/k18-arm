@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 // Task 7 test-only counter records. Not part of boot-info or product ABI.
 .ifndef K18_CLOCK_TEST_ABI_INC
 .equ K18_CLOCK_TEST_ABI_INC, 1
@@ -28,6 +30,8 @@
 .equ CLOCK_RESULT_DEADLINE_RESULT,120
 .equ CLOCK_RESULT_HCR_EL2,    128
 .equ CLOCK_RESULT_ID_AA64MMFR1_EL1, 136
+.equ CLOCK_RESULT_EVENT_ELAPSED, 144
+.equ CLOCK_RESULT_EVENT_LIMIT, 152
 
 .equ CLOCK_EL2_FAULT_RECORD_BYTES, 48
 .equ CLOCK_EL2_FAULT_MAGIC,        0x544c55414638314b

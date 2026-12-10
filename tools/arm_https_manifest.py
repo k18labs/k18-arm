@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Canonical source manifest for the local K18 ARM HTTPS product build."""
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ KERNEL_SOURCES = [
     "src/arm64/fdt_validate.S",
     "src/arm64/platform_discover.S",
     "src/arm64/memory_init.S",
+    "src/arm64/smp_state.S",
+    "src/arm64/smp.S",
     "src/arm64/page_alloc.S",
     "src/arm64/mmu_tables.S",
     "src/arm64/mmu_enable.S",
@@ -42,6 +45,17 @@ KERNEL_SOURCES = [
     "src/arm64/net_tcp_conn.S",
     "src/arm64/net_tcp_frame.S",
     "src/arm64/net_service.S",
+    "src/arm64/net_client.S",
+    "src/arm64/net_service_worker.S",
+    "src/arm64/net_https_worker.S",
+    "src/arm64/net_smp_bridge.S",
+    "src/arm64/net_smp_egress.S",
+    "src/arm64/net_smp_route.S",
+    "src/arm64/smp_queue.S",
+    "src/arm64/smp_dispatch.S",
+    "src/arm64/smp_worker.S",
+    "src/arm64/smp_worker_sched.S",
+    "src/arm64/net_smp_product.S",
     "src/arm64/sha256.S",
     "src/arm64/hmac_hkdf.S",
     "src/arm64/aes_gcm.S",
@@ -65,7 +79,12 @@ KERNEL_SOURCES = [
     "src/arm64/net_https_app.S",
     "build/phase2/https-local/site_blob.S",
 ]
-DEFINES = ["K18_PHASE2=1", "K18_PRODUCT=1", "K18_HTTPS_PRODUCT=1"]
+DEFINES = ["K18_PHASE2=1", "K18_PRODUCT=1", "K18_HTTPS_PRODUCT=1", "K18_SMP_STARTUP=1",
+           "K18_SMP_RNG_STARTUP=1", "K18_SMP_WORKER_ASSIGNMENT=1",
+           "K18_SMP_PRODUCT_CANDIDATE=1", "K18_SMP_PRODUCT_ROUTE_CANDIDATE=1",
+           "K18_SMP_CLIENT_TIMER_POLL=1", "K18_DISPATCH_CLIENT_LEASES=1"]
+if os.environ.get("K18_LIFECYCLE_DIAG") == "1":
+    DEFINES.append("K18_LIFECYCLE_DIAG=1")
 IPV6_SOURCES = [
     "src/arm64/net_icmp6.S",
     "src/arm64/net_tcp_frame6.S",
@@ -126,6 +145,7 @@ def manifest_spec(require_inputs: bool = True, *, ipv6: bool = True) -> dict[str
     if require_inputs:
         validate_product_site_size((OUT / "site" / "site.bin").stat().st_size)
     return {
+        "modification_notice": "Modified by K18 ARM contributors in 2026.",
         "kind": "efi-kernel",
         "efi_sources": EFI_SOURCES,
         "kernel_sources": sources,

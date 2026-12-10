@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "ecdsa_der_abi.inc"
 
 .section .text.ecdsa_der,"ax"

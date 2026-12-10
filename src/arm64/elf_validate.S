@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 // Validate the restricted ELF64 format used by the K18 ARM firmware loader.
 // x0 = readable file buffer, x1 = bytes, x2 = separate 40-byte output.
 // Returns 0 on success. Only caller-saved registers and a bounded local

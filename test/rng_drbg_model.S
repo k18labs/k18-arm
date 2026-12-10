@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "rng_abi.inc"
 
 .section .text.boot,"ax"
@@ -17,6 +19,7 @@ _start:
     str w9, [x10]
     bl k18_rng_init
     cbnz x0, fail_init
+
     ldr x0, =k18_rng_state
     ldr w9, [x0, #32]
     cmp w9, #1
@@ -51,14 +54,14 @@ _start:
 
     // Pre-fill the API's local AES block and verify the common success exit clears it.
     mov x24, sp
-    sub x0, x24, #64
+    sub x0, x24, #80
     mov x1, #16
     bl fill_out
     ldr x0, =out
     mov x1, #1
     bl k18_random_bytes
     cbnz x0, fail_generate
-    sub x0, x24, #64
+    sub x0, x24, #80
     mov x1, #16
     bl zero_bytes
     cbnz x0, fail_block_wipe
@@ -102,6 +105,19 @@ _start:
     cmp x0, #K18_RNG_ARGUMENT
     b.ne fail_overlap
     ldr x0, =k18_rng_seed
+    mov x1, #1
+    bl k18_random_bytes
+    cmp x0, #K18_RNG_ARGUMENT
+    b.ne fail_overlap
+    // A caller on one CPU cannot corrupt another CPU's reserved state either.
+    ldr x0, =k18_rng_state
+    add x0, x0, #K18_RNG_STATE_BYTES
+    mov x1, #1
+    bl k18_random_bytes
+    cmp x0, #K18_RNG_ARGUMENT
+    b.ne fail_overlap
+    ldr x0, =k18_rng_seed
+    add x0, x0, #32
     mov x1, #1
     bl k18_random_bytes
     cmp x0, #K18_RNG_ARGUMENT
@@ -184,7 +200,7 @@ _start:
     mov w9, #65
     str w9, [x10, #K18_RNG_RESEED_COUNTER]
     mov x24, sp
-    sub x0, x24, #64
+    sub x0, x24, #80
     mov x1, #16
     bl fill_out
     ldr x0, =out
@@ -195,7 +211,7 @@ _start:
     bl k18_random_bytes
     cmp x0, #K18_RNG_SOURCE
     b.ne fail_wipe_status
-    sub x0, x24, #64
+    sub x0, x24, #80
     mov x1, #16
     bl zero_bytes
     cbnz x0, fail_block_wipe
@@ -259,6 +275,20 @@ _start:
     str wzr, [x10]
     bl k18_rng_init
     cbnz x0, fail_init
+
+    // The SMP rejection cleanup preserves its caller return address and wipes
+    // the complete slot, including health history and the private seed buffer.
+    mov x0, #0
+    bl k18_rng_clear_slot
+    cbnz x0, fail_clear_slot
+    ldr x0, =k18_rng_state
+    mov x1, #K18_RNG_STATE_BYTES
+    bl zero_bytes
+    cbnz x0, fail_clear_slot
+    ldr x0, =k18_rng_seed
+    mov x1, #32
+    bl zero_bytes
+    cbnz x0, fail_clear_slot
 
     ldr x0, =pass_message
     bl semihost_write0
@@ -326,6 +356,7 @@ fail_wipe_output: ldr x0, =msg_wipe_output; b fail
 fail_wipe_state: ldr x0, =msg_wipe_state; b fail
 fail_wipe_seed: ldr x0, =msg_wipe_seed; b fail
 fail_wipe_disabled: ldr x0, =msg_wipe_disabled; b fail
+fail_clear_slot: ldr x0, =msg_clear_slot; b fail
 fail_block_wipe: ldr x0, =msg_block_wipe; b fail
 fail_reseed: ldr x0, =msg_reseed; b fail
 fail_reseed_vector: ldr x0, =msg_reseed_vector; b fail
@@ -419,6 +450,7 @@ msg_wipe_state: .asciz "RNG_DRBG_FAIL_WIPE_STATE\n"
 msg_wipe_seed: .asciz "RNG_DRBG_FAIL_WIPE_SEED\n"
 msg_wipe_disabled: .asciz "RNG_DRBG_FAIL_WIPE_DISABLED\n"
 msg_block_wipe: .asciz "RNG_DRBG_FAIL_STACK_BLOCK_WIPE\n"
+msg_clear_slot: .asciz "RNG_DRBG_FAIL_SLOT_CLEAR\n"
 msg_reseed: .asciz "RNG_DRBG_FAIL_RESEED\n"
 msg_reseed_vector: .asciz "RNG_DRBG_FAIL_RESEED_VECTOR\n"
 msg_repeat_after_failure: .asciz "RNG_DRBG_FAIL_REPEAT_AFTER_FAILURE\n"

@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: Apache-2.0
+// CPU0 egress bridge model: runtime copy, BUSY retry, and terminal drop.
+#include "net_smp_egress_abi.inc"
+
+.section .text.boot,"ax"
+.global _start
+_start:
+    ldr     x9, =cpu0_stack_top
+    mov     sp, x9
+    ldr     x9, =K18_SMP_BINDING_TAG
+    msr     tpidr_el1, x9
+    isb
+    ldr     x0, =k18_smp_dispatch_state
+    mov     x1, #0x99
+    bl      k18_smp_dispatch_init
+    cbnz    x0, fail_init
+    ldr     x9, =client_valid
+    mov     w10, #1
+    str     w10, [x9]
+
+    bl      submit_frame
+    cbnz    x0, fail_submit
+    ldr     x9, =mock_status
+    str     wzr, [x9]
+    mov     x0, #0
+    mov     x1, #0x99
+    mov     x2, #100
+    bl      k18_net_smp_cpu0_drain_tx
+    cmp     x0, #K18_NET_SMP_EGRESS_OK
+    b.ne    fail_ok_drain
+    ldr     x9, =client_lease_count
+    ldr     w10, [x9]
+    cbnz    w10, fail_lease_count
+    ldr     w9, mock_calls
+    cmp     w9, #1
+    b.ne    fail_runtime_calls
+    bl      assert_empty
+
+    // BUSY leaves the exact CPU-owned slab pending. The next drain retries
+    // those bytes before taking another descriptor.
+    bl      submit_frame
+    cbnz    x0, fail_submit
+    mov     w9, #K18_NETRT_ERR_BUSY
+    ldr     x10, =mock_status
+    str     w9, [x10]
+    mov     x0, #0
+    mov     x1, #0x99
+    mov     x2, #200
+    bl      k18_net_smp_cpu0_drain_tx
+    cmp     x0, #K18_NET_SMP_EGRESS_BUSY
+    b.ne    fail_busy_drain
+    ldr     x9, =client_lease_count
+    ldr     w10, [x9]
+    cmp     w10, #1
+    b.ne    fail_lease_count
+    ldr     x9, =k18_net_smp_egress_pending
+    ldr     w10, [x9, #K18_NET_SMP_EGRESS_PENDING_VALID]
+    cmp     w10, #1
+    b.ne    fail_busy_pending
+    ldr     x11, [x9, #K18_NET_SMP_EGRESS_PENDING_SLAB]
+    ldr     x12, =saved_slab
+    str     x11, [x12]
+    ldr     w9, mock_calls
+    cmp     w9, #2
+    b.ne    fail_runtime_calls
+    // A corrupted pending source pointer must fail closed before the runtime
+    // or dispatcher release sees it; then restore the valid address to prove
+    // the same lease remains retryable.
+    ldr     x9, =k18_net_smp_egress_pending
+    ldr     x10, =source_frame
+    str     x10, [x9, #K18_NET_SMP_EGRESS_PENDING_SLAB]
+    mov     x0, #0
+    mov     x1, #0x99
+    mov     x2, #200
+    bl      k18_net_smp_cpu0_drain_tx
+    cmp     x0, #K18_NET_SMP_EGRESS_STATE
+    b.ne    fail_pointer_guard
+    ldr     w9, mock_calls
+    cmp     w9, #2
+    b.ne    fail_pointer_guard
+    ldr     x9, =k18_net_smp_egress_pending
+    ldr     x10, =saved_slab
+    ldr     x10, [x10]
+    str     x10, [x9, #K18_NET_SMP_EGRESS_PENDING_SLAB]
+    mov     w10, #65
+    str     w10, [x9, #K18_NET_SMP_EGRESS_PENDING_LENGTH]
+    mov     x0, #0
+    mov     x1, #0x99
+    mov     x2, #200
+    bl      k18_net_smp_cpu0_drain_tx
+    cmp     x0, #K18_NET_SMP_EGRESS_STATE
+    b.ne    fail_lease_guard
+    ldr     w9, mock_calls
+    cmp     w9, #2
+    b.ne    fail_lease_guard
+    ldr     x9, =k18_net_smp_egress_pending
+    mov     w10, #64
+    str     w10, [x9, #K18_NET_SMP_EGRESS_PENDING_LENGTH]
+    str     wzr, [x9, #K18_NET_SMP_EGRESS_PENDING_CLIENT_SLOT]
+    mov     x0, #0
+    mov     x1, #0x99
+    mov     x2, #200
+    bl      k18_net_smp_cpu0_drain_tx
+    cmp     x0, #K18_NET_SMP_EGRESS_STATE
+    b.ne    fail_lease_guard
+    ldr     w9, mock_calls
+    cmp     w9, #2
+    b.ne    fail_lease_guard
+    ldr     x9, =k18_net_smp_egress_pending
+    mov     w10, #1
+    str     w10, [x9, #K18_NET_SMP_EGRESS_PENDING_CLIENT_SLOT]
+    mov     w9, #1
+    ldr     x10, =mock_status
+    str     w9, [x10]
+    mov     x0, #0
+    mov     x1, #0x99
+    mov     x2, #201
+    bl      k18_net_smp_cpu0_drain_tx
+    cmp     x0, #K18_NET_SMP_EGRESS_RUNTIME
+    b.ne    fail_terminal_drain
+    ldr     x9, =k18_net_smp_egress_pending
+    ldr     w10, [x9, #K18_NET_SMP_EGRESS_PENDING_VALID]
+    cbnz    w10, fail_busy_pending
+    ldr     x9, mock_last_slab
+    ldr     x10, saved_slab
+    cmp     x9, x10
+    b.ne    fail_retry_slab
+    bl      assert_empty
+    ldr     x9, =client_lease_count
+    ldr     w10, [x9]
+    cbnz    w10, fail_lease_count
+
+    // A new terminally rejected runtime output is dropped once and its
+    // dispatcher lease is released without repeating the TX call.
+    bl      submit_frame
+    cbnz    x0, fail_submit
+    mov     w9, #K18_NETRT_ERR_TIMEOUT
+    ldr     x10, =mock_status
+    str     w9, [x10]
+    mov     x0, #0
+    mov     x1, #0x99
+    mov     x2, #300
+    bl      k18_net_smp_cpu0_drain_tx
+    cmp     x0, #K18_NET_SMP_EGRESS_RUNTIME
+    b.ne    fail_terminal_drain
+    bl      assert_empty
+    ldr     w9, mock_calls
+    cmp     w9, #4
+    b.ne    fail_runtime_calls
+
+    // Draining clients are rejected and their queued output is dropped
+    // without exposing stale bytes to the runtime.
+    bl      submit_frame
+    cbnz    x0, fail_submit
+    ldr     x9, =client_valid
+    str     wzr, [x9]
+    mov     x0, #0
+    mov     x1, #0x99
+    mov     x2, #350
+    bl      k18_net_smp_cpu0_drain_tx
+    cmp     x0, #K18_NET_SMP_EGRESS_STALE
+    b.ne    fail_stale_drain
+    bl      assert_empty
+    ldr     x9, =client_lease_count
+    ldr     w10, [x9]
+    cbnz    w10, fail_lease_count
+    ldr     w9, mock_calls
+    cmp     w9, #4
+    b.ne    fail_runtime_calls
+
+    // Worker 1 binding cannot access the CPU0 runtime egress path.
+    ldr     x9, =(K18_SMP_BINDING_TAG | (1 << K18_SMP_BINDING_SLOT_SHIFT))
+    msr     tpidr_el1, x9
+    isb
+    mov     x0, #0
+    mov     x1, #0x99
+    mov     x2, #400
+    bl      k18_net_smp_cpu0_drain_tx
+    cmp     x0, #K18_NET_SMP_EGRESS_NOT_CPU0
+    b.ne    fail_cpu_gate
+
+    ldr     x0, =pass_message
+    bl      semihost_write0
+    ldr     x1, =exit_success
+    b       semihost_exit
+
+submit_frame:
+    stp     x29, x30, [sp, #-32]!
+    stp     x19, x20, [sp, #16]
+    ldr     x0, =k18_smp_dispatch_state
+    mov     x1, #0
+    mov     x2, #0x99
+    mov     x3, #0x55
+    ldr     x4, =source_frame
+    mov     x5, #64
+    mov     x6, #1
+    mov     x19, x3
+    mov     x20, x6
+    mov     x0, x20
+    mov     x1, x19
+    bl      k18_net_client_context_acquire
+    cbnz    x0, .Lsubmit_frame_return
+    ldr     x0, =k18_smp_dispatch_state
+    mov     x1, #0
+    mov     x2, #0x99
+    mov     x3, x19
+    ldr     x4, =source_frame
+    mov     x5, #64
+    mov     x6, x20
+    bl      k18_smp_dispatch_submit_tx_leased
+    mov     x19, x0
+    cbz     x19, .Lsubmit_frame_return
+    mov     x0, x20
+    mov     x1, #0x55
+    bl      k18_net_client_context_release
+    mov     x0, x19
+.Lsubmit_frame_return:
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+
+assert_empty:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    ldr     x0, =k18_smp_dispatch_state
+    mov     x1, #0
+    mov     x2, #0x99
+    bl      k18_smp_dispatch_take_tx
+    cmp     x0, #K18_DISPATCH_EMPTY
+    b.ne    fail_not_empty
+    ldp     x29, x30, [sp], #16
+    ret
+
+.macro FAIL label, message
+\label:
+    ldr     x0, =\message
+    bl      semihost_write0
+    ldr     x1, =exit_failure
+    b       semihost_exit
+.endm
+FAIL fail_init, msg_init
+FAIL fail_submit, msg_submit
+FAIL fail_ok_drain, msg_ok_drain
+FAIL fail_busy_drain, msg_busy_drain
+FAIL fail_busy_pending, msg_busy_pending
+FAIL fail_terminal_drain, msg_terminal_drain
+FAIL fail_retry_slab, msg_retry_slab
+FAIL fail_runtime_calls, msg_runtime_calls
+FAIL fail_not_empty, msg_not_empty
+FAIL fail_cpu_gate, msg_cpu_gate
+FAIL fail_stale_drain, msg_stale_drain
+FAIL fail_pointer_guard, msg_pointer_guard
+FAIL fail_lease_guard, msg_lease_guard
+FAIL fail_client_identity, msg_client_identity
+FAIL fail_lease_count, msg_lease_count
+
+semihost_write0:
+    mov     x1, x0
+    mov     x0, #4
+    hlt     #0xf000
+    ret
+semihost_exit:
+    mov     x0, #0x20
+    hlt     #0xf000
+
+// Runtime TX stub validates the copied source and records the slab identity.
+.global k18_net_runtime_tx_submit
+k18_net_runtime_tx_submit:
+    cbz     x1, fail_runtime_frame
+    cmp     x2, #64
+    b.ne    fail_runtime_frame
+    ldrb    w9, [x1]
+    cmp     w9, #0x5a
+    b.ne    fail_runtime_frame
+    ldr     x9, =mock_last_slab
+    str     x1, [x9]
+    ldr     w9, mock_calls
+    add     w9, w9, #1
+    ldr     x10, =mock_calls
+    str     w9, [x10]
+    ldr     w0, mock_status
+    ret
+FAIL fail_runtime_frame, msg_runtime_frame
+
+.global k18_net_client_completion_valid
+k18_net_client_completion_valid:
+    cmp     x0, #1
+    b.ne    fail_client_identity
+    cmp     x1, #0x55
+    b.ne    fail_client_identity
+    cmp     x2, #0x99
+    b.ne    fail_client_identity
+    ldr     x9, =client_valid
+    ldr     w9, [x9]
+    cbz     w9, 1f
+    mov     x0, #K18_NET_CLIENT_OK
+    ret
+1:  mov     x0, #K18_NET_CLIENT_STALE
+    ret
+
+.global k18_net_client_context_acquire
+k18_net_client_context_acquire:
+    cmp     x0, #1
+    b.ne    fail_client_identity
+    cmp     x1, #0x55
+    b.ne    fail_client_identity
+    ldr     x9, =client_lease_count
+    ldr     w10, [x9]
+    add     w10, w10, #1
+    str     w10, [x9]
+    mov     x0, #K18_NET_CLIENT_OK
+    ret
+
+.global k18_net_client_context_release
+k18_net_client_context_release:
+    ldr     x9, =client_lease_count
+    ldr     w10, [x9]
+    cbz     w10, fail_lease_count
+    sub     w10, w10, #1
+    str     w10, [x9]
+    mov     x0, #K18_NET_CLIENT_OK
+    ret
+
+.section .rodata,"a"
+pass_message: .asciz "NET_SMP_EGRESS_MODEL_PASS"
+msg_init: .asciz "dispatcher initialization failed"
+msg_submit: .asciz "egress dispatch submission failed"
+msg_ok_drain: .asciz "successful CPU0 egress drain failed"
+msg_busy_drain: .asciz "busy runtime drain did not retain work"
+msg_busy_pending: .asciz "pending egress ownership record is invalid"
+msg_terminal_drain: .asciz "terminal runtime failure was not dropped"
+msg_retry_slab: .asciz "BUSY retry changed the retained slab"
+msg_runtime_calls: .asciz "unexpected number of runtime TX attempts"
+msg_not_empty: .asciz "released egress descriptor was not reusable"
+msg_cpu_gate: .asciz "secondary CPU reached CPU0 egress runtime"
+msg_runtime_frame: .asciz "runtime egress bytes or bounds invalid"
+msg_stale_drain: .asciz "stale client egress reached runtime or leaked lease"
+msg_client_identity: .asciz "wrong client identity reached egress validation"
+msg_lease_count: .asciz "client row reference was leaked or released early"
+msg_pointer_guard: .asciz "corrupt pending pointer reached runtime or released lease"
+msg_lease_guard: .asciz "corrupt pending length/client identity reached runtime"
+exit_success: .word 0x20026
+exit_failure: .word 0x20023
+
+.section .data,"aw"
+.balign 64
+source_frame:
+    .fill 64, 1, 0x5a
+mock_status: .word 0
+mock_calls: .word 0
+.balign 8
+mock_last_slab: .quad 0
+saved_slab: .quad 0
+client_valid: .word 0
+client_lease_count: .word 0
+.global k18_net_runtime_state
+k18_net_runtime_state: .zero 1024
+.balign 64
+.global k18_smp_state
+k18_smp_state:
+    .quad K18_SMP_MAGIC
+    .word K18_SMP_VERSION
+    .word 0
+    .word 1
+    .word 0
+    .quad 0
+    .quad 0
+    .quad 0
+    .quad 0
+    .quad 0
+    .quad 0
+    .quad 0
+    .zero (K18_SMP_CPU_BYTES * K18_SMP_MAX_CPUS)
+
+.section .bss,"aw",%nobits
+.balign 16
+cpu0_stack: .skip 4096
+cpu0_stack_top:
+.section .note.GNU-stack,"",%progbits

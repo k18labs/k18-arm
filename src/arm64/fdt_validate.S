@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "phase2_fdt_abi.inc"
 
 // k18_fdt_validate(x0=blob, x1=exact bytes, x2=workspace) -> x0=status.

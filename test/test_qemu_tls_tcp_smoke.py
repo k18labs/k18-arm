@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Contract tests for the strict QEMU/OpenSSL TLS-over-TCP harness."""
 
 import io
@@ -29,9 +30,20 @@ class QemuTlsTcpSmokeTests(unittest.TestCase):
         self.assertIn("-cpu", argv)
         self.assertEqual(argv[argv.index("-cpu") + 1], "neoverse-n2")
         self.assertEqual(argv[argv.index("-machine") + 1], "virt-10.2,acpi=off")
+        self.assertEqual(argv[argv.index("-smp") + 1], "1")
         netdev = argv[argv.index("-netdev") + 1]
         self.assertIn("hostfwd=tcp:127.0.0.1:28443-:18443", netdev)
         self.assertIn("-semihosting-config", argv)
+
+    def test_qemu_argv_bounds_smp_cpu_count(self):
+        for count in (1, 2, 8):
+            argv = harness.qemu_argv("qemu", "code", "vars", "disk",
+                                     host_port=28443, smp_cpus=count)
+            self.assertEqual(argv[argv.index("-smp") + 1], str(count))
+        for count in (0, 9, "2", True):
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "SMP CPU count"):
+                harness.qemu_argv("qemu", "code", "vars", "disk",
+                                  host_port=28443, smp_cpus=count)
 
     def test_openssl_argv_pins_tls13_authentication_and_supported_crypto(self):
         argv = harness.openssl_argv("openssl", "localhost", 28443, "ca.pem")

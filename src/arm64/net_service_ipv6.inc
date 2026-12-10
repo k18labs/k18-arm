@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 // Private dual-stack extension of the single-owner TCP service.
 .equ SVC6_TX_DAD,           1
 .equ SVC6_TX_CONTROL,       2
@@ -34,7 +35,7 @@
 // x0 = IPv4-compatible service state.
 .Lsvc6_init:
     svc6_state x9
-    add     x10, x9, #SVC6_BYTES
+    add     x10, x9, #SVC6_CONTROL
 1:
     stp     xzr, xzr, [x9], #16
     cmp     x9, x10
@@ -42,7 +43,7 @@
     ldr     w1, [x0, #K18_NET_SERVICE_ST_TICK_HZ]
     add     x2, x0, #K18_NET_SERVICE_ST_LOCAL_MAC
     svc6_state x9
-    add     x0, x9, #SVC6_CONTROL
+    mov     x0, x27
     b       k18_net_ipv6_control_init
 
 // Select the on-link next hop for x0=peer. Populate the scratch snapshot,
@@ -56,7 +57,7 @@
     bl      k18_clock_read
     mov     x21, x0
     mov     x1, x0
-    add     x0, x20, #SVC6_CONTROL
+    mov     x0, x27
     add     x2, x20, #SVC6_SNAPSHOT
     bl      k18_net_ipv6_control_snapshot
     cmp     x0, #K18_IPV6_CONTROL_READY
@@ -117,7 +118,7 @@
     stp     x19, x30, [sp, #-16]!
     svc6_state x19
     mov     x2, x1
-    add     x0, x19, #SVC6_CONTROL
+    mov     x0, x27
     add     x1, x19, #SVC6_PATH_HOP
     add     x3, x19, #SVC6_PATH_MAC
     bl      k18_net_ipv6_control_lookup
@@ -213,13 +214,14 @@
     ldrb    w10, [x9, #SVC6_FAMILY]
     cmp     w10, #6
     b.ne    k18_net_runtime_tx_submit
-    stp     x19, x20, [sp, #-48]!
+    stp     x19, x20, [sp, #-64]!
     stp     x21, x22, [sp, #16]
-    str     x30, [sp, #32]
+    stp     x23, x30, [sp, #32]
     mov     x19, x0
     mov     x20, x1
     mov     x21, x2
     mov     x22, x3
+    mov     x23, x4
     bl      .Lsvc6_current_path
     cbnz    x0, .Lsvc6_submit_return
     bl      .Lsvc6_lookup
@@ -227,8 +229,7 @@
     svc6_state x9
     ldr     w10, [x9, #SVC6_PATH_MAC]
     ldrh    w11, [x9, #SVC6_PATH_MAC + 4]
-    adrp    x12, k18_net_service_state
-    add     x12, x12, :lo12:k18_net_service_state
+    mov     x12, x23
     ldr     w13, [x12, #K18_NET_SERVICE_ST_REMOTE_MAC]
     ldrh    w14, [x12, #K18_NET_SERVICE_ST_REMOTE_MAC + 4]
     cmp     w10, w13
@@ -251,9 +252,10 @@
 .Lsvc6_submit_peer_changed:
     mov     x0, #K18_NETRT_TX_DEFERRED
 .Lsvc6_submit_return:
-    ldr     x30, [sp, #32]
+    ldp     x23, x30, [sp, #32]
     ldp     x21, x22, [sp, #16]
-    ldp     x19, x20, [sp], #48
+    ldp     x19, x20, [sp]
+    add     sp, sp, #64
     ret
 .Lsvc6_submit_busy:
     mov     x0, #K18_NETRT_ERR_BUSY
@@ -330,7 +332,7 @@
     bl      k18_clock_read
     mov     x22, x0
     mov     x1, x0
-    add     x0, x20, #SVC6_CONTROL
+    mov     x0, x27
     bl      k18_net_ipv6_control_local
     cmp     x0, #K18_IPV6_CONTROL_PENDING
     b.ne    .Lsvc6_check_peer_path
@@ -338,7 +340,7 @@
     cmp     x9, x1
     ccmp    x10, x2, #0, eq
     b.ne    .Lsvc6_check_peer_path
-    add     x0, x20, #SVC6_CONTROL
+    mov     x0, x27
     mov     x1, x22
     bl      k18_net_ipv6_control_dad_sent
     b       .Lsvc6_check_peer_path
@@ -346,7 +348,7 @@
     bl      k18_clock_read
     mov     x22, x0
     mov     x1, x0
-    add     x0, x20, #SVC6_CONTROL
+    mov     x0, x27
     bl      k18_net_ipv6_control_local
     cmp     w21, #SVC6_TX_DAD
     mov     w9, #K18_IPV6_CONTROL_PENDING
@@ -368,7 +370,7 @@
     ldr     x10, [x20, #SVC6_TX_ROUTER_MAC]
     cbz     x10, .Lsvc6_owned_deadline
     mov     x1, x22
-    add     x0, x20, #SVC6_CONTROL
+    mov     x0, x27
     add     x2, x20, #SVC6_SNAPSHOT
     bl      k18_net_ipv6_control_snapshot
     cmp     x0, #K18_IPV6_CONTROL_READY
@@ -575,7 +577,7 @@
     bl      k18_clock_read
     mov     x25, x0
     mov     x1, x0
-    add     x0, x24, #SVC6_CONTROL
+    mov     x0, x27
     bl      k18_net_ipv6_control_local
     mov     x26, x0
     add     x13, x19, #K18_NET_SERVICE_ST_IP
@@ -620,7 +622,7 @@
     cmp     w11, w12
     b.ne    .Lsvc_step_rearm_drop
 .Lsvc6_nd_apply:
-    add     x0, x24, #SVC6_CONTROL
+    mov     x0, x27
     add     x1, x19, #K18_NET_SERVICE_ST_IP
     add     x2, x24, #SVC6_ICMP_OUT
     add     x3, x19, #K18_NET_SERVICE_ST_ETH + K18_ETH_OUT_SRC
@@ -634,7 +636,7 @@
     ldrb    w9, [x24, #SVC6_TX_KIND]
     cmp     w9, #SVC6_TX_DAD
     b.ne    .Lsvc6_nd_maybe_reply
-    add     x0, x24, #SVC6_CONTROL
+    mov     x0, x27
     mov     x1, x25
     bl      k18_net_ipv6_control_local
     cmp     x0, #K18_IPV6_CONTROL_PENDING
@@ -646,7 +648,7 @@
     b.ne    .Lsvc6_nd_done
     cmp     x26, #K18_IPV6_CONTROL_READY
     b.ne    .Lsvc6_nd_done
-    add     x0, x24, #SVC6_CONTROL
+    mov     x0, x27
     mov     x1, x25
     bl      k18_net_ipv6_control_local
     cmp     x0, #K18_IPV6_CONTROL_READY
@@ -717,7 +719,7 @@
     bl      k18_clock_read
     mov     x25, x0
     mov     x1, x0
-    add     x0, x24, #SVC6_CONTROL
+    mov     x0, x27
     bl      k18_net_ipv6_control_step
     mov     x21, x0
     cmp     x21, #K18_IPV6_CONTROL_DAD
@@ -745,7 +747,7 @@
     stp     x9, x10, [x24, #SVC6_ND_VIEW + K18_NET_IP_OUT_DEST]
     str     w11, [x24, #SVC6_ND_MAC]
     strh    w12, [x24, #SVC6_ND_MAC + 4]
-    add     x0, x24, #SVC6_CONTROL
+    mov     x0, x27
     mov     x1, x25
     bl      k18_net_ipv6_control_local
     mov     x26, xzr
@@ -788,7 +790,7 @@
     b.eq    .Lsvc6_nd_build
     bl      k18_clock_read
     mov     x1, x0
-    add     x0, x24, #SVC6_CONTROL
+    mov     x0, x27
     add     x2, x24, #SVC6_SNAPSHOT
     bl      k18_net_ipv6_control_snapshot
     cmp     x0, #K18_IPV6_CONTROL_READY
@@ -887,6 +889,7 @@
 
 .pushsection .bss,"aw",%nobits
 .balign 16
-.Lsvc6_state:
+.global k18_net_service_ipv6_state
+k18_net_service_ipv6_state:
     .zero SVC6_BYTES
 .popsection

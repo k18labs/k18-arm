@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "net_runtime_abi.inc"
 #include "phase2_memory_abi.inc"
 #include "phase2_platform_abi.inc"

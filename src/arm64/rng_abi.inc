@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 .equ K18_RNG_OK,          0
 .equ K18_RNG_ARGUMENT,    1
 .equ K18_RNG_UNSUPPORTED, 2
@@ -6,9 +7,11 @@
 .equ K18_RNG_STATE,       5
 .equ K18_RNG_LENGTH,      6
 .equ K18_RNG_RESEED,      7
+// Modified by K18 ARM contributors in 2026.
 
 .equ K18_RNG_MAX_REQUEST, 64
 .equ K18_RNG_RESEED_LIMIT,64
+.equ K18_RNG_MAX_CPUS,  8
 .equ K18_RNG_STATE_BYTES, 64
 .equ K18_RNG_KEY,         0
 .equ K18_RNG_V,           16

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "net_dhcp_client_abi.inc"
 
 .equ K18_DHCPC_MAGIC,   0x44484343

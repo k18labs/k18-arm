@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
 import unittest
 
@@ -46,6 +47,18 @@ class Phase2IntegrationTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("bash tools/qemu-profile/build-strict-firmware.sh", workflow)
         self.assertIn("make clean && make phase2-check && make reproduce-check", workflow)
+
+    def test_phase2_check_includes_all_live_network_acceptance_gates(self):
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        phase2_check = makefile.split("phase2-check:", 1)[1].split("\n\n", 1)[0]
+        for target in (
+            "phase2-https-product-check", "phase2-ipv4-only-https-check",
+            "phase2-dhcp-maintenance-check", "phase2-ipv6-https-check",
+            "phase2-concurrent-https-product-check",
+            "phase2-client-lifecycle-check",
+        ):
+            with self.subTest(target=target):
+                self.assertIn(target, phase2_check)
 
 
 if __name__ == "__main__":

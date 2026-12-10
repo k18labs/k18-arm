@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 // ABI for K18's bounded, single-connection TCP service.
 .ifndef K18_NET_SERVICE_ABI_INC
 .equ K18_NET_SERVICE_ABI_INC, 1
@@ -90,17 +91,29 @@
 .equ K18_NET_SERVICE_INFO_REMOTE_IP,  12
 .equ K18_NET_SERVICE_INFO_REMOTE_PORT,16
 
+// init(x0=listen port, x1=tick Hz) compatibility wrapper selects slot zero.
+// init_ctx(x0=service state,x1=private IPv6 state,x2=shared IPv6 control,
+// x3=listen port,x4=tick Hz)
+// initializes that owner after the shared runtime reaches LEASE_BOUND.
+// step_ctx(x0=service,x1=private IPv6,x2=shared control,x3=now),
+// send_ctx(x0=service,x1=private IPv6,x2=shared control,x3=data,x4=bytes,x5=now),
+// close_ctx(x0=service,x1=private IPv6,x2=shared control,x3=now)
+// operate on explicit caller-owned state. The runtime DMA/RX/TX queue is still
+// shared and must remain single-owner until Task 7 routing is integrated.
 // init(x0=listen port, x1=tick Hz) initializes the global service after the
 // canonical network runtime reaches LEASE_BOUND. It requires k18_random_bytes
 // to be initialized and refuses to listen if an unpredictable ISN is unavailable.
-// step(x0=now ticks) polls timers, receives at most one packet, copies delivered
+// step(x0=now ticks) compatibility wrapper uses slot zero. step_ctx polls
+// timers, receives at most one packet, copies delivered
 // payload before RX rearm, and sends bounded zero-window/window-update ACKs.
 // DHCP maintenance shares the service TX queue. ARP and DHCP replies are
 // consumed by the same RX owner before TCP filtering.
-// send(x0=data,x1=bytes,x2=now) queues up to 1024 bytes once. QUEUED means the
+// send(x0=data,x1=bytes,x2=now) compatibility wrapper uses slot zero.
+// send_ctx queues up to 1024 bytes once. QUEUED means the
 // TCP bytes were accepted but the frame awaits TX completion; do not resubmit.
 // BUSY means the new bytes were not accepted because a prior frame is pending.
-// receive(x0=output,x1=capacity) returns x0=status,x1=bytes copied; EMPTY means
+// receive(x0=output,x1=capacity) compatibility wrapper uses slot zero.
+// receive_ctx(x0=service,x1=output,x2=capacity) returns x0=status,x1=bytes copied; EMPTY means
 // no payload is pending. Draining schedules a window-update ACK on the next
 // step; a one-byte probe also elicits an ACK without advancing RCV.NXT.
 // close(x0=now) queues an active TCP close.

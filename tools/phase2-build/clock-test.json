@@ -1,4 +1,5 @@
 {
+  "modification_notice": "Modified by K18 ARM contributors in 2026.",
   "kind": "efi-kernel",
   "efi_sources": [
     "src/arm64/sha256.S",
@@ -12,6 +13,7 @@
     "src/arm64/kernel_mmu_test.S",
     "src/arm64/mmu_tables.S",
     "src/arm64/memory_init.S",
+    "src/arm64/smp_state.S",
     "src/arm64/page_alloc.S",
     "src/arm64/platform_discover.S",
     "src/arm64/fdt_validate.S",

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "net_http_abi.inc"
 
 // Bounded GET/HEAD selector over K18's immutable packed site image.
@@ -530,8 +531,14 @@ k18_http_route:
     cmp     x10, x12
     b.hi    .Ltable
     add     x13, x21, x10
-    ldrh    w14, [x13]              // Response index.
-    ldrh    w15, [x13, #2]          // Path byte count.
+    // Path records are byte-packed and may be unaligned. Decode little-endian
+    // 16-bit fields explicitly for strict-alignment CPUs.
+    ldrb    w14, [x13]
+    ldrb    w15, [x13, #1]
+    orr     w14, w14, w15, lsl #8   // Response index.
+    ldrb    w15, [x13, #2]
+    ldrb    w16, [x13, #3]
+    orr     w15, w15, w16, lsl #8   // Path byte count.
     cmp     w14, w24
     b.hs    .Ltable
     cbz     w15, .Ltable

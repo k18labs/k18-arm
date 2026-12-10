@@ -1,4 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "rng_abi.inc"
+#ifdef K18_SMP_STARTUP
+#include "smp_abi.inc"
+.if K18_RNG_MAX_CPUS != K18_SMP_MAX_CPUS
+.error "per-core RNG storage must match the SMP maximum"
+.endif
+#endif
 
 // Source-only model links omit AES; DRBG entry points are unused there.
 .weak arm_aes128_encrypt_block
@@ -11,8 +19,15 @@
 k18_rng_source_init:
     stp     x19, x20, [sp, #-16]!
     stp     x21, x30, [sp, #-16]!
+    bl      .Lcurrent_slot
+    cmn     x0, #1
+    b.eq    .Lsource_bad_binding
     adrp    x19, k18_rng_seed
     add     x19, x19, :lo12:k18_rng_seed
+    add     x19, x19, x0, lsl #5
+    adrp    x21, k18_rng_state
+    add     x21, x21, :lo12:k18_rng_state
+    add     x21, x21, x0, lsl #6
 #ifdef K18_RNG_TEST
     bl      k18_rng_test_feature
     mov     x20, x0
@@ -24,12 +39,16 @@ k18_rng_source_init:
     cmp     x20, #1
     b.ne    .Lunsupported
     mov     x0, x19
+    mov     x1, x21
     bl      k18_rng_collect_seed
     b       .Lsource_init_done
 .Lunsupported:
     mov     x0, x19
     bl      .Lwipe_seed
     mov     x0, #K18_RNG_UNSUPPORTED
+    b       .Lsource_init_done
+.Lsource_bad_binding:
+    mov     x0, #K18_RNG_STATE
 .Lsource_init_done:
     ldp     x21, x30, [sp], #16
     ldp     x19, x20, [sp], #16
@@ -41,13 +60,13 @@ k18_rng_source_init:
 // Private helper: x0 points to a 32-byte writable seed buffer.
 k18_rng_collect_seed:
     cbz     x0, .Largument
+    cbz     x1, .Largument
     stp     x19, x30, [sp, #-16]!
     stp     x20, x21, [sp, #-16]!
     stp     x22, x23, [sp, #-16]!
     mov     x19, x0
     mov     x20, #0              // byte offset
-    adrp    x21, k18_rng_state
-    add     x21, x21, :lo12:k18_rng_state
+    mov     x21, x1
     ldr     w23, [x21, #K18_RNG_SOURCE_HEALTH]
 .Lword:
     mov     x22, #8              // bounded attempts for this word
@@ -104,8 +123,15 @@ k18_rng_init:
     stp     x19, x20, [sp, #-16]!
     stp     x21, x30, [sp, #-16]!
     stp     x22, x23, [sp, #-16]!
+    bl      .Lcurrent_slot
+    cmn     x0, #1
+    b.eq    .Linit_bad_binding
     adrp    x19, k18_rng_state
     add     x19, x19, :lo12:k18_rng_state
+    add     x19, x19, x0, lsl #6
+    adrp    x20, k18_rng_seed
+    add     x20, x20, :lo12:k18_rng_seed
+    add     x20, x20, x0, lsl #5
     // Keep the continuous source health state across re-instantiation.
     ldr     x22, [x19, #K18_RNG_PREVIOUS_RAW]
     ldr     w23, [x19, #K18_RNG_SOURCE_HEALTH]
@@ -120,12 +146,11 @@ k18_rng_init:
     cbz     x9, .Linit_no_aes
     bl      k18_rng_source_init
     cbnz    x0, .Linit_fail
-    adrp    x0, k18_rng_seed
-    add     x0, x0, :lo12:k18_rng_seed
+    mov     x0, x20
+    mov     x1, x19
     bl      .Lupdate
     cbnz    x0, .Linit_fail
-    adrp    x0, k18_rng_seed
-    add     x0, x0, :lo12:k18_rng_seed
+    mov     x0, x20
     bl      .Lwipe_seed
     mov     w9, #1
     str     w9, [x19, #K18_RNG_INITIALIZED]
@@ -137,14 +162,19 @@ k18_rng_init:
     mov     x0, #K18_RNG_SOURCE
     b       .Linit_fail
 .Linit_fail:
-    mov     x20, x0
+    mov     x23, x0
     mov     x0, x19
     bl      .Lwipe_state_keep_health
-    adrp    x0, k18_rng_seed
-    add     x0, x0, :lo12:k18_rng_seed
-    bl      .Lwipe_seed
     mov     x0, x20
+    bl      .Lwipe_seed
+    mov     x0, x23
 .Linit_done:
+    ldp     x22, x23, [sp], #16
+    ldp     x21, x30, [sp], #16
+    ldp     x19, x20, [sp], #16
+    ret
+.Linit_bad_binding:
+    mov     x0, #K18_RNG_STATE
     ldp     x22, x23, [sp], #16
     ldp     x21, x30, [sp], #16
     ldp     x19, x20, [sp], #16
@@ -157,18 +187,24 @@ k18_rng_init:
 k18_rng_reseed:
     stp     x19, x20, [sp, #-16]!
     stp     x21, x30, [sp, #-16]!
+    bl      .Lcurrent_slot
+    cmn     x0, #1
+    b.eq    .Lreseed_bad_binding
     adrp    x19, k18_rng_state
     add     x19, x19, :lo12:k18_rng_state
+    add     x19, x19, x0, lsl #6
+    adrp    x20, k18_rng_seed
+    add     x20, x20, :lo12:k18_rng_seed
+    add     x20, x20, x0, lsl #5
     ldr     w9, [x19, #K18_RNG_INITIALIZED]
     cbz     w9, .Lreseed_state
     bl      k18_rng_source_init
     cbnz    x0, .Lreseed_fail
-    adrp    x0, k18_rng_seed
-    add     x0, x0, :lo12:k18_rng_seed
+    mov     x0, x20
+    mov     x1, x19
     bl      .Lupdate
     cbnz    x0, .Lreseed_fail
-    adrp    x0, k18_rng_seed
-    add     x0, x0, :lo12:k18_rng_seed
+    mov     x0, x20
     bl      .Lwipe_seed
     mov     w9, #1
     str     w9, [x19, #K18_RNG_RESEED_COUNTER]
@@ -178,18 +214,48 @@ k18_rng_reseed:
     mov     x0, #K18_RNG_STATE
     b       .Lreseed_done
 .Lreseed_fail:
-    mov     x20, x0
+    mov     x21, x0
     mov     x0, x19
     bl      .Lwipe_state_keep_health
-    adrp    x0, k18_rng_seed
-    add     x0, x0, :lo12:k18_rng_seed
-    bl      .Lwipe_seed
     mov     x0, x20
+    bl      .Lwipe_seed
+    mov     x0, x21
 .Lreseed_done:
     ldp     x21, x30, [sp], #16
     ldp     x19, x20, [sp], #16
     ret
+.Lreseed_bad_binding:
+    mov     x0, #K18_RNG_STATE
+    ldp     x21, x30, [sp], #16
+    ldp     x19, x20, [sp], #16
+    ret
 .size k18_rng_reseed, .-k18_rng_reseed
+
+// Called only by the validated SMP startup path to remove a slot's DRBG,
+// entropy health history, and seed after that worker becomes ineligible.
+.global k18_rng_clear_slot
+.type k18_rng_clear_slot, %function
+k18_rng_clear_slot:
+    stp     x19, x30, [sp, #-16]!
+    cmp     x0, #K18_RNG_MAX_CPUS
+    b.hs    .Lclear_slot_bad
+    mov     x19, x0
+    adrp    x0, k18_rng_state
+    add     x0, x0, :lo12:k18_rng_state
+    add     x0, x0, x19, lsl #6
+    bl      .Lwipe_state
+    adrp    x0, k18_rng_seed
+    add     x0, x0, :lo12:k18_rng_seed
+    add     x0, x0, x19, lsl #5
+    bl      .Lwipe_seed
+    mov     x0, xzr
+    ldp     x19, x30, [sp], #16
+    ret
+.Lclear_slot_bad:
+    mov     x0, #K18_RNG_ARGUMENT
+    ldp     x19, x30, [sp], #16
+    ret
+.size k18_rng_clear_slot, .-k18_rng_clear_slot
 
 // Generate output with CTR_DRBG's increment/encrypt loop and post-generate
 // Update. A request is rejected before writing if pointer/length is invalid.
@@ -203,31 +269,42 @@ k18_random_bytes:
     b.hi    .Lrandom_length
     adds    x9, x0, x1
     b.cs    .Lrandom_argument
-    // The destination must not alias private entropy or DRBG state.
-    adrp    x10, k18_rng_state
-    add     x10, x10, :lo12:k18_rng_state
-    add     x11, x10, #K18_RNG_STATE_BYTES
-    cmp     x0, x11
-    b.hs    .Lcheck_seed_overlap
-    cmp     x10, x9
-    b.lo    .Lrandom_argument
-.Lcheck_seed_overlap:
-    adrp    x10, k18_rng_seed
-    add     x10, x10, :lo12:k18_rng_seed
-    add     x11, x10, #32
-    cmp     x0, x11
-    b.hs    .Lrandom_span_valid
-    cmp     x10, x9
-    b.lo    .Lrandom_argument
-.Lrandom_span_valid:
     stp     x19, x30, [sp, #-16]!
     stp     x20, x21, [sp, #-16]!
     stp     x22, x23, [sp, #-16]!
+    stp     x24, x25, [sp, #-16]!
     sub     sp, sp, #16
     mov     x19, x0
     mov     x20, x1
+    bl      .Lcurrent_slot
+    cmn     x0, #1
+    b.eq    .Lrandom_state
+    add     x9, x19, x20
+    adrp    x10, k18_rng_state
+    add     x10, x10, :lo12:k18_rng_state
+    add     x11, x10, #(K18_RNG_STATE_BYTES*K18_RNG_MAX_CPUS)
+    cmp     x19, x11
+    b.hs    .Lcheck_seed_overlap
+    cmp     x10, x9
+    b.lo    .Lrandom_argument_done
+.Lcheck_seed_overlap:
+    adrp    x10, k18_rng_seed
+    add     x10, x10, :lo12:k18_rng_seed
+    add     x11, x10, #(32*K18_RNG_MAX_CPUS)
+    cmp     x19, x11
+    b.hs    .Lrandom_span_valid
+    cmp     x10, x9
+    b.lo    .Lrandom_argument_done
+.Lrandom_span_valid:
+    bl      .Lcurrent_slot
+    cmn     x0, #1
+    b.eq    .Lrandom_state
     adrp    x21, k18_rng_state
     add     x21, x21, :lo12:k18_rng_state
+    add     x21, x21, x0, lsl #6
+    adrp    x24, k18_rng_seed
+    add     x24, x24, :lo12:k18_rng_seed
+    add     x24, x24, x0, lsl #5
     ldr     w9, [x21, #K18_RNG_INITIALIZED]
     cbz     w9, .Lrandom_state
     ldr     w9, [x21, #K18_RNG_RESEED_COUNTER]
@@ -260,6 +337,7 @@ k18_random_bytes:
     sub     x23, x23, x9
     cbnz    x23, .Lgenerate_block
     mov     x0, xzr
+    mov     x1, x21
     bl      .Lupdate
     cbnz    x0, .Lrandom_failed
     ldr     w9, [x21, #K18_RNG_RESEED_COUNTER]
@@ -270,12 +348,14 @@ k18_random_bytes:
 .Lrandom_state:
     mov     x0, #K18_RNG_STATE
     b       .Lrandom_done
+.Lrandom_argument_done:
+    mov     x0, #K18_RNG_ARGUMENT
+    b       .Lrandom_done
 .Lrandom_failed:
     mov     x22, x0
     mov     x0, x21
     bl      .Lwipe_state_keep_health
-    adrp    x0, k18_rng_seed
-    add     x0, x0, :lo12:k18_rng_seed
+    mov     x0, x24
     bl      .Lwipe_seed
     mov     x9, x20
     mov     x10, x19
@@ -290,6 +370,7 @@ k18_random_bytes:
     // The 16-byte AES output staging block is secret on both success and error.
     stp     xzr, xzr, [sp]
     add     sp, sp, #16
+    ldp     x24, x25, [sp], #16
     ldp     x22, x23, [sp], #16
     ldp     x20, x21, [sp], #16
     ldp     x19, x30, [sp], #16
@@ -309,8 +390,8 @@ k18_random_bytes:
     stp     x21, x30, [sp, #-16]!
     sub     sp, sp, #32
     mov     x19, x0
-    adrp    x20, k18_rng_state
-    add     x20, x20, :lo12:k18_rng_state
+    mov     x20, x1
+    cbz     x20, .Lupdate_fail
     mov     x21, #0
 .Lupdate_loop:
     add     x0, x20, #K18_RNG_V
@@ -410,15 +491,49 @@ k18_random_bytes:
     ldp     x9, x10, [sp], #16
     ret
 
+// Return the validated logical CPU slot, or -1 if the CPU-local owner binding
+// is absent or does not match both MPIDR_EL1 and the immutable SMP row.
+.Lcurrent_slot:
+#ifdef K18_SMP_STARTUP
+    mrs     x9, TPIDR_EL1
+    lsr     x10, x9, #K18_SMP_BINDING_SLOT_SHIFT
+    and     x10, x10, #K18_SMP_CONTEXT_SLOT_MASK
+    cmp     x10, #K18_SMP_MAX_CPUS
+    b.hs    .Lbad_slot
+    mrs     x11, MPIDR_EL1
+    ldr     x12, =K18_MPIDR_AFFINITY_MASK
+    and     x11, x11, x12
+    ldr     x12, =K18_SMP_BINDING_TAG
+    orr     x12, x12, x11
+    orr     x12, x12, x10, lsl #K18_SMP_BINDING_SLOT_SHIFT
+    cmp     x9, x12
+    b.ne    .Lbad_slot
+    adrp    x12, k18_smp_state
+    add     x12, x12, :lo12:k18_smp_state
+    add     x12, x12, #K18_SMP_CPUS_OFFSET
+    add     x12, x12, x10, lsl #7
+    ldr     x12, [x12, #K18_SMP_CPU_MPIDR]
+    cmp     x11, x12
+    b.ne    .Lbad_slot
+    mov     x0, x10
+    ret
+.Lbad_slot:
+    mov     x0, #-1
+    ret
+#else
+    mov     x0, #0
+    ret
+#endif
+
 .section .bss
 .balign 16
 .global k18_rng_seed
 k18_rng_seed:
-    .space 32
+    .space 32*K18_RNG_MAX_CPUS
 .balign 64
 .global k18_rng_state
 k18_rng_state:
-    .space K18_RNG_STATE_BYTES
+    .space K18_RNG_STATE_BYTES*K18_RNG_MAX_CPUS
 
 
 

@@ -1,0 +1,1064 @@
+// SPDX-License-Identifier: Apache-2.0
+// Fixed-capacity connection tuple directory and context ownership manager.
+#include "net_client_abi.inc"
+#include "smp_worker_sched_abi.inc"
+
+.equ K18_NET_CLIENT_MAX_WORKERS, 2
+
+.section .text.net_client,"ax"
+.balign 4
+
+.global k18_net_client_table_init
+.type k18_net_client_table_init,%function
+// Initialize metadata and bind each tuple slot to its worker-safe context.
+k18_net_client_table_init:
+    adrp    x0, k18_net_client_table
+    add     x0, x0, :lo12:k18_net_client_table
+    mov     x9, xzr
+    mov     x10, #(K18_NET_CLIENT_TABLE_BYTES / 8)
+1:
+    cbz     x10, 2f
+    str     xzr, [x0, x9, lsl #3]
+    add     x9, x9, #1
+    sub     x10, x10, #1
+    b       1b
+2:
+    ldr     x9, =K18_NET_CLIENT_MAGIC
+    str     x9, [x0, #K18_NET_CLIENT_H_MAGIC]
+    mov     w9, #K18_NET_CLIENT_VERSION
+    str     w9, [x0, #K18_NET_CLIENT_H_VERSION]
+    mov     w9, #K18_NET_CLIENT_MAX
+    str     w9, [x0, #K18_NET_CLIENT_H_COUNT]
+    add     x10, x0, #K18_NET_CLIENT_ROWS
+    adrp    x11, k18_net_client0_service_state
+    add     x11, x11, :lo12:k18_net_client0_service_state
+    str     x11, [x10, #K18_NET_CLIENT_R_SERVICE_STATE]
+    adrp    x11, k18_https_product_state
+    add     x11, x11, :lo12:k18_https_product_state
+    str     x11, [x10, #K18_NET_CLIENT_R_HTTPS_STATE]
+#if K18_IPV6_SERVICE
+    adrp    x11, k18_net_service_ipv6_state
+    add     x11, x11, :lo12:k18_net_service_ipv6_state
+    str     x11, [x10, #K18_NET_CLIENT_R_IPV6_PRIVATE]
+    add     x11, x11, #K18_NET_CLIENT_IPV6_PRIVATE_BYTES
+    str     x11, [x10, #K18_NET_CLIENT_R_IPV6_CONTROL]
+#endif
+    add     x10, x10, #K18_NET_CLIENT_ROW_BYTES
+    adrp    x11, k18_net_client1_service_state
+    add     x11, x11, :lo12:k18_net_client1_service_state
+    str     x11, [x10, #K18_NET_CLIENT_R_SERVICE_STATE]
+    adrp    x11, k18_net_client1_https_state
+    add     x11, x11, :lo12:k18_net_client1_https_state
+    str     x11, [x10, #K18_NET_CLIENT_R_HTTPS_STATE]
+#if K18_IPV6_SERVICE
+    adrp    x11, k18_net_client1_ipv6_private
+    add     x11, x11, :lo12:k18_net_client1_ipv6_private
+    str     x11, [x10, #K18_NET_CLIENT_R_IPV6_PRIVATE]
+    adrp    x11, k18_net_service_ipv6_state
+    add     x11, x11, :lo12:k18_net_service_ipv6_state
+    add     x11, x11, #K18_NET_CLIENT_IPV6_PRIVATE_BYTES
+    str     x11, [x10, #K18_NET_CLIENT_R_IPV6_CONTROL]
+#endif
+    mov     x0, #K18_NET_CLIENT_OK
+    ret
+.size k18_net_client_table_init, .-k18_net_client_table_init
+
+.global k18_net_client_acquire
+.type k18_net_client_acquire,%function
+// Reserve or find a client from a previously validated bare SYN tuple.
+// x0=family,x1=local address,x2=local port,x3=remote address,
+// x4=remote port,x5=worker slot -> x0=status,x1=slot,x2=generation.
+k18_net_client_acquire:
+    stp     x29, x30, [sp, #-112]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    stp     x17, x18, [sp, #96]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x3
+    mov     x23, x4
+    mov     x24, x5
+    mov     x18, x6
+    mov     x17, xzr
+    mov     x0, xzr
+    mov     x1, xzr
+    mov     x2, xzr
+    cmp     x19, #K18_NET_CLIENT_IPV4
+    b.eq    .Lclient_acquire_v4
+    cmp     x19, #K18_NET_CLIENT_IPV6
+    b.ne    .Lclient_acquire_argument
+    mov     x25, #16
+    b       .Lclient_acquire_addr_check
+.Lclient_acquire_v4:
+    mov     x25, #4
+.Lclient_acquire_addr_check:
+    cbz     x20, .Lclient_acquire_argument
+    cbz     x22, .Lclient_acquire_argument
+    cmp     x21, #1
+    b.lo    .Lclient_acquire_argument
+    mov     x9, #65535
+    cmp     x21, x9
+    b.hi    .Lclient_acquire_argument
+    cmp     x23, #1
+    b.lo    .Lclient_acquire_argument
+    mov     x9, #65535
+    cmp     x23, x9
+    b.hi    .Lclient_acquire_argument
+    cmp     x24, #K18_NET_CLIENT_MAX_WORKERS
+    b.hs    .Lclient_acquire_argument
+    cbz     x18, .Lclient_acquire_argument
+    adds    x26, x20, x25
+    b.cs    .Lclient_acquire_argument
+    adds    x27, x22, x25
+    b.cs    .Lclient_acquire_argument
+    adrp    x28, k18_net_client_table
+    add     x28, x28, :lo12:k18_net_client_table
+    ldr     x9, [x28, #K18_NET_CLIENT_H_MAGIC]
+    ldr     x10, =K18_NET_CLIENT_MAGIC
+    cmp     x9, x10
+    b.ne    .Lclient_acquire_state
+    ldr     w9, [x28, #K18_NET_CLIENT_H_VERSION]
+    cmp     w9, #K18_NET_CLIENT_VERSION
+    b.ne    .Lclient_acquire_state
+    ldr     w9, [x28, #K18_NET_CLIENT_H_COUNT]
+    cmp     w9, #K18_NET_CLIENT_MAX
+    b.ne    .Lclient_acquire_state
+    // Caller-provided tuple bytes must not alias the writable directory.
+    add     x10, x28, #K18_NET_CLIENT_TABLE_BYTES
+    cmp     x20, x10
+    b.hs    1f
+    cmp     x28, x26
+    b.lo    .Lclient_acquire_argument
+1:
+    cmp     x22, x10
+    b.hs    2f
+    cmp     x28, x27
+    b.lo    .Lclient_acquire_argument
+2:
+    bl      .Lclient_lock
+    cbnz    x0, .Lclient_acquire_busy
+    mov     x17, #1
+    mov     x26, #K18_NET_CLIENT_MAX
+    mov     x27, #0
+.Lclient_scan:
+    cmp     x27, #K18_NET_CLIENT_MAX
+    b.hs    .Lclient_find_free
+    add     x28, x28, #K18_NET_CLIENT_ROWS
+    // x28 starts at the table header; reconstruct the selected row each pass.
+    adrp    x28, k18_net_client_table
+    add     x28, x28, :lo12:k18_net_client_table
+    add     x28, x28, #K18_NET_CLIENT_ROWS
+    add     x28, x28, x27, lsl #7
+    ldr     w9, [x28, #K18_NET_CLIENT_R_STATUS]
+    cbz     w9, .Lclient_scan_next
+    ldr     w10, [x28, #K18_NET_CLIENT_R_FAMILY]
+    cmp     w10, w19
+    b.ne    .Lclient_scan_next
+    ldrh    w10, [x28, #K18_NET_CLIENT_R_LOCAL_PORT]
+    cmp     w10, w21
+    b.ne    .Lclient_scan_next
+    ldrh    w10, [x28, #K18_NET_CLIENT_R_REMOTE_PORT]
+    cmp     w10, w23
+    b.ne    .Lclient_scan_next
+    add     x10, x28, #K18_NET_CLIENT_R_LOCAL_ADDRESS
+    mov     x11, x20
+    mov     x12, x25
+    bl      .Lclient_compare_bytes
+    cbnz    x0, .Lclient_scan_next
+    add     x10, x28, #K18_NET_CLIENT_R_REMOTE_ADDRESS
+    mov     x11, x22
+    mov     x12, x25
+    bl      .Lclient_compare_bytes
+    cbnz    x0, .Lclient_scan_next
+    ldr     w9, [x28, #K18_NET_CLIENT_R_STATUS]
+    cmp     w9, #K18_NET_CLIENT_ACTIVE
+    b.eq    .Lclient_existing
+    cmp     w9, #K18_NET_CLIENT_DRAINING
+    b.eq    .Lclient_scan_busy
+    cmp     w9, #K18_NET_CLIENT_ALLOCATING
+    b.eq    .Lclient_scan_busy
+    cmp     w9, #K18_NET_CLIENT_REAPING
+    b.eq    .Lclient_scan_busy
+    b       .Lclient_scan_next
+.Lclient_scan_busy:
+    ldr     x2, [x28, #K18_NET_CLIENT_R_GENERATION]
+    ldr     w3, [x28, #K18_NET_CLIENT_R_WORKER]
+    ldr     x4, [x28, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    mov     x0, #K18_NET_CLIENT_BUSY
+    b       .Lclient_acquire_return
+.Lclient_existing:
+    ldr     x2, [x28, #K18_NET_CLIENT_R_GENERATION]
+    mov     x1, x27
+    ldr     w3, [x28, #K18_NET_CLIENT_R_WORKER]
+    ldr     x4, [x28, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    mov     x0, #K18_NET_CLIENT_OK
+    b       .Lclient_acquire_return
+.Lclient_scan_next:
+    add     x27, x27, #1
+    b       .Lclient_scan
+
+.Lclient_find_free:
+    mov     x27, #0
+.Lclient_free_scan:
+    cmp     x27, #K18_NET_CLIENT_MAX
+    b.hs    .Lclient_capacity
+    adrp    x28, k18_net_client_table
+    add     x28, x28, :lo12:k18_net_client_table
+    add     x28, x28, #K18_NET_CLIENT_ROWS
+    add     x28, x28, x27, lsl #7
+    ldr     w9, [x28, #K18_NET_CLIENT_R_STATUS]
+    cbz     w9, .Lclient_reserve
+    add     x27, x27, #1
+    b       .Lclient_free_scan
+.Lclient_reserve:
+    adrp    x9, k18_net_client_table
+    add     x9, x9, :lo12:k18_net_client_table
+    ldr     x10, [x9, #K18_NET_CLIENT_H_GENERATION]
+    cmn     x10, #1
+    b.eq    .Lclient_capacity
+    add     x10, x10, #1
+    cbz     x10, .Lclient_capacity
+    str     x10, [x9, #K18_NET_CLIENT_H_GENERATION]
+    str     x10, [x28, #K18_NET_CLIENT_R_GENERATION]
+    str     x18, [x28, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    str     w19, [x28, #K18_NET_CLIENT_R_FAMILY]
+    str     w24, [x28, #K18_NET_CLIENT_R_WORKER]
+    strh    w21, [x28, #K18_NET_CLIENT_R_LOCAL_PORT]
+    strh    w23, [x28, #K18_NET_CLIENT_R_REMOTE_PORT]
+    stp     xzr, xzr, [x28, #K18_NET_CLIENT_R_LOCAL_ADDRESS]
+    stp     xzr, xzr, [x28, #K18_NET_CLIENT_R_REMOTE_ADDRESS]
+    add     x11, x28, #K18_NET_CLIENT_R_LOCAL_ADDRESS
+    mov     x12, x20
+    mov     x13, x25
+    bl      .Lclient_copy_bytes
+    add     x11, x28, #K18_NET_CLIENT_R_REMOTE_ADDRESS
+    mov     x12, x22
+    mov     x13, x25
+    bl      .Lclient_copy_bytes
+    mov     w9, #K18_NET_CLIENT_ALLOCATING
+    add     x10, x28, #K18_NET_CLIENT_R_STATUS
+    stlr    w9, [x10]
+    bl      .Lclient_unlock
+    mov     x17, xzr
+    mov     x0, x28
+    bl      .Lclient_reset_context
+.Lclient_publish:
+    mov     w9, #K18_NET_CLIENT_ACTIVE
+    add     x10, x28, #K18_NET_CLIENT_R_STATUS
+    stlr    w9, [x10]
+    mov     x0, #K18_NET_CLIENT_OK
+    mov     x1, x27
+    ldr     x2, [x28, #K18_NET_CLIENT_R_GENERATION]
+    ldr     w3, [x28, #K18_NET_CLIENT_R_WORKER]
+    ldr     x4, [x28, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    b       .Lclient_acquire_return
+.Lclient_capacity:
+    mov     x0, #K18_NET_CLIENT_CAPACITY
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+    b       .Lclient_acquire_return
+.Lclient_acquire_busy:
+    mov     x0, #K18_NET_CLIENT_BUSY
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+    b       .Lclient_acquire_return
+.Lclient_acquire_argument:
+    mov     x0, #K18_NET_CLIENT_ARGUMENT
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+    b       .Lclient_acquire_return
+.Lclient_acquire_state:
+    mov     x0, #K18_NET_CLIENT_STATE
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+.Lclient_acquire_return:
+    cbz     x17, 1f
+    bl      .Lclient_unlock
+1:
+    ldp     x17, x18, [sp, #96]
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #112
+    ret
+.size k18_net_client_acquire, .-k18_net_client_acquire
+
+.global k18_net_client_lookup
+.type k18_net_client_lookup,%function
+// Read-only bounded tuple lookup. x5 is zero for any current generation or
+// the caller's captured generation to reject a tuple reused since capture.
+k18_net_client_lookup:
+    stp     x29, x30, [sp, #-112]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    stp     x17, x18, [sp, #96]
+    mov     x18, x0
+    mov     x19, x5
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x3
+    mov     x23, x4
+    mov     x17, xzr
+    mov     x0, #K18_NET_CLIENT_IPV4
+    cmp     x18, x0
+    b.eq    .Lclient_lookup_v4
+    mov     x0, #K18_NET_CLIENT_IPV6
+    cmp     x18, x0
+    b.ne    .Lclient_lookup_argument
+    mov     x25, #16
+    b       .Lclient_lookup_validate
+.Lclient_lookup_v4:
+    mov     x25, #4
+.Lclient_lookup_validate:
+    cbz     x20, .Lclient_lookup_argument
+    cbz     x22, .Lclient_lookup_argument
+    cmp     x21, #1
+    b.lo    .Lclient_lookup_argument
+    mov     x0, #65535
+    cmp     x21, x0
+    b.hi    .Lclient_lookup_argument
+    cmp     x23, #1
+    b.lo    .Lclient_lookup_argument
+    cmp     x23, x0
+    b.hi    .Lclient_lookup_argument
+    adds    x24, x20, x25
+    b.cs    .Lclient_lookup_argument
+    adds    x26, x22, x25
+    b.cs    .Lclient_lookup_argument
+    adrp    x27, k18_net_client_table
+    add     x27, x27, :lo12:k18_net_client_table
+    ldr     x9, [x27, #K18_NET_CLIENT_H_MAGIC]
+    ldr     x10, =K18_NET_CLIENT_MAGIC
+    cmp     x9, x10
+    b.ne    .Lclient_lookup_state
+    ldr     w9, [x27, #K18_NET_CLIENT_H_VERSION]
+    cmp     w9, #K18_NET_CLIENT_VERSION
+    b.ne    .Lclient_lookup_state
+    ldr     w9, [x27, #K18_NET_CLIENT_H_COUNT]
+    cmp     w9, #K18_NET_CLIENT_MAX
+    b.ne    .Lclient_lookup_state
+    // Tuple bytes must not alias the mutable manager metadata.
+    add     x9, x27, #K18_NET_CLIENT_TABLE_BYTES
+    cmp     x20, x9
+    b.hs    1f
+    cmp     x27, x24
+    b.lo    .Lclient_lookup_argument
+1:
+    cmp     x22, x9
+    b.hs    2f
+    cmp     x27, x26
+    b.lo    .Lclient_lookup_argument
+2:
+    bl      .Lclient_lock
+    cbnz    x0, .Lclient_lookup_busy
+    mov     x17, #1
+    mov     x28, #0
+.Lclient_lookup_scan:
+    cmp     x28, #K18_NET_CLIENT_MAX
+    b.hs    .Lclient_lookup_miss
+    add     x9, x27, #K18_NET_CLIENT_ROWS
+    add     x9, x9, x28, lsl #7
+    ldr     w10, [x9, #K18_NET_CLIENT_R_STATUS]
+    cbz     w10, .Lclient_lookup_next
+    ldr     w11, [x9, #K18_NET_CLIENT_R_FAMILY]
+    cmp     w11, w18
+    b.ne    .Lclient_lookup_next
+    ldrh    w11, [x9, #K18_NET_CLIENT_R_LOCAL_PORT]
+    cmp     w11, w21
+    b.ne    .Lclient_lookup_next
+    ldrh    w11, [x9, #K18_NET_CLIENT_R_REMOTE_PORT]
+    cmp     w11, w23
+    b.ne    .Lclient_lookup_next
+    add     x10, x9, #K18_NET_CLIENT_R_LOCAL_ADDRESS
+    mov     x11, x20
+    mov     x12, x25
+    bl      .Lclient_compare_bytes
+    cbnz    x0, .Lclient_lookup_next
+    add     x10, x9, #K18_NET_CLIENT_R_REMOTE_ADDRESS
+    mov     x11, x22
+    mov     x12, x25
+    bl      .Lclient_compare_bytes
+    cbnz    x0, .Lclient_lookup_next
+    ldr     x2, [x9, #K18_NET_CLIENT_R_GENERATION]
+    cbz     x19, .Lclient_lookup_status
+    cmp     x19, x2
+    b.ne    .Lclient_lookup_stale
+.Lclient_lookup_status:
+    ldr     w10, [x9, #K18_NET_CLIENT_R_STATUS]
+    cmp     w10, #K18_NET_CLIENT_ACTIVE
+    b.eq    .Lclient_lookup_hit
+    mov     x0, #K18_NET_CLIENT_BUSY
+    mov     x1, x28
+    ldr     w3, [x9, #K18_NET_CLIENT_R_WORKER]
+    ldr     x4, [x9, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    b       .Lclient_lookup_done
+.Lclient_lookup_stale:
+    mov     x0, #K18_NET_CLIENT_STALE
+    mov     x1, x28
+    ldr     w3, [x9, #K18_NET_CLIENT_R_WORKER]
+    ldr     x4, [x9, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    b       .Lclient_lookup_done
+.Lclient_lookup_hit:
+    mov     x0, #K18_NET_CLIENT_OK
+    mov     x1, x28
+    ldr     w3, [x9, #K18_NET_CLIENT_R_WORKER]
+    ldr     x4, [x9, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    b       .Lclient_lookup_done
+.Lclient_lookup_next:
+    add     x28, x28, #1
+    b       .Lclient_lookup_scan
+.Lclient_lookup_miss:
+    mov     x0, #K18_NET_CLIENT_NOT_FOUND
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+    b       .Lclient_lookup_done
+.Lclient_lookup_busy:
+    mov     x0, #K18_NET_CLIENT_BUSY
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+    b       .Lclient_lookup_done
+.Lclient_lookup_argument:
+    mov     x0, #K18_NET_CLIENT_ARGUMENT
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+    b       .Lclient_lookup_done
+.Lclient_lookup_state:
+    mov     x0, #K18_NET_CLIENT_STATE
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+.Lclient_lookup_done:
+    cbz     x17, .Lclient_lookup_return
+    bl      .Lclient_unlock
+.Lclient_lookup_return:
+    ldp     x17, x18, [sp, #96]
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #112
+    ret
+.size k18_net_client_lookup, .-k18_net_client_lookup
+
+.global k18_net_client_context
+.type k18_net_client_context,%function
+// Return the selected worker-service/TLS/IPv6 states.
+k18_net_client_context:
+    cmp     x0, #K18_NET_CLIENT_MAX
+    b.hs    .Lclient_context_argument
+    mov     x9, x0
+    adrp    x10, k18_net_client_table
+    add     x10, x10, :lo12:k18_net_client_table
+    ldr     x11, [x10, #K18_NET_CLIENT_H_MAGIC]
+    ldr     x12, =K18_NET_CLIENT_MAGIC
+    cmp     x11, x12
+    b.ne    .Lclient_context_state
+    add     x10, x10, #K18_NET_CLIENT_ROWS
+    add     x10, x10, x9, lsl #7
+    add     x11, x10, #K18_NET_CLIENT_R_STATUS
+    ldar    w11, [x11]
+    cmp     w11, #K18_NET_CLIENT_ACTIVE
+    b.ne    .Lclient_context_stale
+    ldr     x11, [x10, #K18_NET_CLIENT_R_GENERATION]
+    cmp     x11, x1
+    b.ne    .Lclient_context_stale
+    ldp     x1, x2, [x10, #K18_NET_CLIENT_R_SERVICE_STATE]
+    ldp     x3, x4, [x10, #K18_NET_CLIENT_R_IPV6_PRIVATE]
+    ldr     w5, [x10, #K18_NET_CLIENT_R_WORKER]
+    ldr     x6, [x10, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    mov     x0, #K18_NET_CLIENT_OK
+    ret
+.Lclient_context_argument:
+    mov     x0, #K18_NET_CLIENT_ARGUMENT
+    ret
+.Lclient_context_state:
+    mov     x0, #K18_NET_CLIENT_STATE
+    ret
+.Lclient_context_stale:
+    mov     x0, #K18_NET_CLIENT_STALE
+    ret
+.size k18_net_client_context, .-k18_net_client_context
+
+.global k18_net_client_context_acquire
+.type k18_net_client_context_acquire,%function
+// Atomically pin an ACTIVE row before returning mutable context pointers.
+k18_net_client_context_acquire:
+    stp     x19, x20, [sp, #-48]!
+    stp     x21, x22, [sp, #16]
+    stp     x29, x30, [sp, #32]
+    mov     x19, x0
+    mov     x20, x1
+    cmp     x19, #K18_NET_CLIENT_MAX
+    b.hs    .Lclient_context_acquire_argument
+    bl      .Lclient_lock
+    cbnz    x0, .Lclient_context_acquire_busy
+    adrp    x21, k18_net_client_table
+    add     x21, x21, :lo12:k18_net_client_table
+    ldr     x9, [x21, #K18_NET_CLIENT_H_MAGIC]
+    ldr     x10, =K18_NET_CLIENT_MAGIC
+    cmp     x9, x10
+    b.ne    .Lclient_context_acquire_state
+    add     x22, x21, #K18_NET_CLIENT_ROWS
+    add     x22, x22, x19, lsl #7
+    add     x9, x22, #K18_NET_CLIENT_R_STATUS
+    ldar    w9, [x9]
+    cmp     w9, #K18_NET_CLIENT_ACTIVE
+    b.ne    .Lclient_context_acquire_stale
+    ldr     x9, [x22, #K18_NET_CLIENT_R_GENERATION]
+    cmp     x9, x20
+    b.ne    .Lclient_context_acquire_stale
+    ldr     w9, [x22, #K18_NET_CLIENT_R_LEASE_COUNT]
+    // Refcounts saturate rather than wrapping into an unpinned row.
+    mov     w10, #0x7fffffff
+    cmp     w9, w10
+    b.hs    .Lclient_context_acquire_lease_busy
+    add     w9, w9, #1
+    str     w9, [x22, #K18_NET_CLIENT_R_LEASE_COUNT]
+    ldp     x1, x2, [x22, #K18_NET_CLIENT_R_SERVICE_STATE]
+    ldp     x3, x4, [x22, #K18_NET_CLIENT_R_IPV6_PRIVATE]
+    ldr     w5, [x22, #K18_NET_CLIENT_R_WORKER]
+    ldr     x6, [x22, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    mov     x0, #K18_NET_CLIENT_OK
+    bl      .Lclient_unlock
+    b       .Lclient_context_acquire_return
+.Lclient_context_acquire_argument:
+    mov     x0, #K18_NET_CLIENT_ARGUMENT
+    b       .Lclient_context_acquire_return
+.Lclient_context_acquire_busy:
+    mov     x0, #K18_NET_CLIENT_BUSY
+    b       .Lclient_context_acquire_return
+.Lclient_context_acquire_lease_busy:
+    mov     x0, #K18_NET_CLIENT_BUSY
+    b       .Lclient_context_acquire_unlock
+.Lclient_context_acquire_state:
+    mov     x0, #K18_NET_CLIENT_STATE
+    b       .Lclient_context_acquire_unlock
+.Lclient_context_acquire_stale:
+    mov     x0, #K18_NET_CLIENT_STALE
+.Lclient_context_acquire_unlock:
+    bl      .Lclient_unlock
+.Lclient_context_acquire_return:
+    ldp     x29, x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #48
+    ret
+.size k18_net_client_context_acquire, .-k18_net_client_context_acquire
+
+.global k18_net_client_context_release
+.type k18_net_client_context_release,%function
+// Drop a previously acquired row pin; DRAINING is allowed, identity is not.
+k18_net_client_context_release:
+    stp     x19, x20, [sp, #-48]!
+    stp     x21, x22, [sp, #16]
+    stp     x29, x30, [sp, #32]
+    mov     x19, x0
+    mov     x20, x1
+    cmp     x19, #K18_NET_CLIENT_MAX
+    b.hs    .Lclient_context_release_argument
+    bl      .Lclient_lock
+    cbnz    x0, .Lclient_context_release_busy
+    adrp    x21, k18_net_client_table
+    add     x21, x21, :lo12:k18_net_client_table
+    ldr     x9, [x21, #K18_NET_CLIENT_H_MAGIC]
+    ldr     x10, =K18_NET_CLIENT_MAGIC
+    cmp     x9, x10
+    b.ne    .Lclient_context_release_state
+    add     x22, x21, #K18_NET_CLIENT_ROWS
+    add     x22, x22, x19, lsl #7
+    ldr     x9, [x22, #K18_NET_CLIENT_R_GENERATION]
+    cmp     x9, x20
+    b.ne    .Lclient_context_release_stale
+    add     x9, x22, #K18_NET_CLIENT_R_STATUS
+    ldar    w9, [x9]
+    cmp     w9, #K18_NET_CLIENT_ACTIVE
+    b.eq    .Lclient_context_release_count
+    cmp     w9, #K18_NET_CLIENT_DRAINING
+    b.ne    .Lclient_context_release_stale
+.Lclient_context_release_count:
+    ldr     w9, [x22, #K18_NET_CLIENT_R_LEASE_COUNT]
+    cbz     w9, .Lclient_context_release_stale
+    sub     w9, w9, #1
+    str     w9, [x22, #K18_NET_CLIENT_R_LEASE_COUNT]
+    mov     x0, #K18_NET_CLIENT_OK
+    b       .Lclient_context_release_unlock
+.Lclient_context_release_argument:
+    mov     x0, #K18_NET_CLIENT_ARGUMENT
+    b       .Lclient_context_release_return
+.Lclient_context_release_busy:
+    mov     x0, #K18_NET_CLIENT_BUSY
+    b       .Lclient_context_release_return
+.Lclient_context_release_state:
+    mov     x0, #K18_NET_CLIENT_STATE
+    b       .Lclient_context_release_unlock
+.Lclient_context_release_stale:
+    mov     x0, #K18_NET_CLIENT_STALE
+.Lclient_context_release_unlock:
+    bl      .Lclient_unlock
+.Lclient_context_release_return:
+    ldp     x29, x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #48
+    ret
+.size k18_net_client_context_release, .-k18_net_client_context_release
+
+.global k18_net_client_mark_draining
+.type k18_net_client_mark_draining,%function
+k18_net_client_mark_draining:
+    stp     x19, x20, [sp, #-32]!
+    stp     x29, x30, [sp, #16]
+    mov     x19, x0
+    mov     x20, x1
+    cmp     x19, #K18_NET_CLIENT_MAX
+    b.hs    .Lclient_drain_argument
+    bl      .Lclient_lock
+    cbnz    x0, .Lclient_drain_busy
+    adrp    x10, k18_net_client_table
+    add     x10, x10, :lo12:k18_net_client_table
+    ldr     x11, [x10, #K18_NET_CLIENT_H_MAGIC]
+    ldr     x12, =K18_NET_CLIENT_MAGIC
+    cmp     x11, x12
+    b.ne    .Lclient_drain_state
+    add     x10, x10, #K18_NET_CLIENT_ROWS
+    add     x10, x10, x19, lsl #7
+    add     x11, x10, #K18_NET_CLIENT_R_STATUS
+    ldar    w11, [x11]
+    cmp     w11, #K18_NET_CLIENT_ACTIVE
+    b.ne    .Lclient_drain_stale
+    ldr     x11, [x10, #K18_NET_CLIENT_R_GENERATION]
+    cmp     x11, x20
+    b.ne    .Lclient_drain_stale
+    mov     w11, #K18_NET_CLIENT_DRAINING
+    add     x10, x10, #K18_NET_CLIENT_R_STATUS
+    stlr    w11, [x10]
+    mov     x0, #K18_NET_CLIENT_OK
+    b       .Lclient_drain_unlock
+.Lclient_drain_argument:
+    mov     x0, #K18_NET_CLIENT_ARGUMENT
+    b       .Lclient_drain_return
+.Lclient_drain_busy:
+    mov     x0, #K18_NET_CLIENT_BUSY
+    b       .Lclient_drain_return
+.Lclient_drain_state:
+    mov     x0, #K18_NET_CLIENT_STATE
+    b       .Lclient_drain_unlock
+.Lclient_drain_stale:
+    mov     x0, #K18_NET_CLIENT_STALE
+    b       .Lclient_drain_unlock
+.Lclient_drain_unlock:
+    bl      .Lclient_unlock
+.Lclient_drain_return:
+    ldp     x29, x30, [sp, #16]
+    ldp     x19, x20, [sp], #32
+    ret
+.size k18_net_client_mark_draining, .-k18_net_client_mark_draining
+
+.global k18_net_client_reap
+.type k18_net_client_reap,%function
+// Reap only after row pins are gone, TCP reached CLOSED, and the assigned
+// worker runtime has no pending frame or terminal action for this generation.
+// x2/x3 are ignored legacy arguments; caller assertions never authorize reuse.
+k18_net_client_reap:
+    stp     x19, x20, [sp, #-48]!
+    stp     x21, x22, [sp, #16]
+    stp     x29, x30, [sp, #32]
+    mov     x19, x0
+    mov     x20, x1
+    cmp     x19, #K18_NET_CLIENT_MAX
+    b.hs    .Lclient_reap_argument
+    bl      .Lclient_lock
+    cbnz    x0, .Lclient_reap_busy
+    adrp    x9, k18_net_client_table
+    add     x9, x9, :lo12:k18_net_client_table
+    ldr     x10, [x9, #K18_NET_CLIENT_H_MAGIC]
+    ldr     x11, =K18_NET_CLIENT_MAGIC
+    cmp     x10, x11
+    b.ne    .Lclient_reap_state
+    add     x22, x9, #K18_NET_CLIENT_ROWS
+    add     x22, x22, x19, lsl #7
+    ldr     x10, [x22, #K18_NET_CLIENT_R_GENERATION]
+    cmp     x10, x20
+    b.ne    .Lclient_reap_stale
+    add     x11, x22, #K18_NET_CLIENT_R_STATUS
+    ldar    w10, [x11]
+    cmp     w10, #K18_NET_CLIENT_DRAINING
+    b.ne    .Lclient_reap_stale
+    ldr     w10, [x22, #K18_NET_CLIENT_R_LEASE_COUNT]
+    cbnz    w10, .Lclient_reap_busy_unlock
+    // Identity pointers are manager-installed and retained across reuse.
+    // Any altered pointer or non-CLOSED TCP state leaves the row quarantined.
+    ldr     x10, [x22, #K18_NET_CLIENT_R_SERVICE_STATE]
+    adrp    x11, k18_net_client0_service_state
+    add     x11, x11, :lo12:k18_net_client0_service_state
+    cmp     x19, #0
+    csel    x12, x11, xzr, eq
+    b.eq    1f
+    adrp    x12, k18_net_client1_service_state
+    add     x12, x12, :lo12:k18_net_client1_service_state
+1:  cmp     x10, x12
+    b.ne    .Lclient_reap_state
+    add     x10, x10, #K18_NET_WORKER_ST_CONN
+    ldr     w10, [x10, #K18_TCP_CONN_ST_MODE]
+    cbnz    w10, .Lclient_reap_busy_unlock
+    // Runtime state is owned by the assigned worker. With no row lease it
+    // cannot be in a mutating service call, but it may retain a pending TX or
+    // an after-wire terminal action. Treat malformed enabled runtimes as busy.
+    ldr     w9, [x22, #K18_NET_CLIENT_R_WORKER]
+    adrp    x10, k18_smp_worker_sched_states
+    add     x10, x10, :lo12:k18_smp_worker_sched_states
+    mov     x11, #K18_SMP_WORKER_SCHED_COUNT
+    mov     x12, xzr
+2:  cmp     x12, x11
+    b.hs    .Lclient_reap_guard_ok
+    ldr     w13, [x10, #K18_SMP_WORKER_SCHED_ENABLED]
+    cbz     w13, 5f
+    add     x14, x10, #K18_SMP_WORKER_SCHED_RUNTIME
+    ldr     x15, [x14, #K18_SMP_WORKER_ST_MAGIC]
+    ldr     x16, =K18_SMP_WORKER_MAGIC
+    cmp     x15, x16
+    b.ne    .Lclient_reap_busy_unlock
+    ldr     w15, [x14, #K18_SMP_WORKER_ST_VERSION]
+    cmp     w15, #K18_SMP_WORKER_VERSION
+    b.ne    .Lclient_reap_busy_unlock
+    ldr     w15, [x14, #K18_SMP_WORKER_ST_WORKER]
+    cmp     w15, w9
+    b.ne    5f
+    ldr     w15, [x14, #K18_SMP_WORKER_ST_PHASE]
+    cmp     w15, #K18_SMP_WORKER_PHASE_IDLE
+    b.eq    3f
+    cmp     w15, #K18_SMP_WORKER_PHASE_RX_RELEASE
+    b.eq    4f
+    cmp     w15, #K18_SMP_WORKER_PHASE_TX_PENDING
+    b.ne    .Lclient_reap_busy_unlock
+4:  ldr     w15, [x14, #K18_SMP_WORKER_ST_CLIENT]
+    cmp     w15, w19
+    b.ne    3f
+    ldr     x15, [x14, #K18_SMP_WORKER_ST_CLIENT_GEN]
+    cmp     x15, x20
+    b.eq    .Lclient_reap_busy_unlock
+3:  ldr     w15, [x14, #K18_SMP_WORKER_ST_TERMINAL_MAP]
+    cmp     w15, #15
+    b.hi    .Lclient_reap_busy_unlock
+    cbz     x19, 6f
+    ldr     x16, [x14, #K18_SMP_WORKER_ST_TERMINAL_GEN1]
+    cmp     x16, x20
+    b.ne    5f
+    lsr     w15, w15, #2
+    and     w15, w15, #3
+    cbnz    w15, .Lclient_reap_busy_unlock
+    b       5f
+6:  ldr     x16, [x14, #K18_SMP_WORKER_ST_TERMINAL_GEN0]
+    cmp     x16, x20
+    b.ne    5f
+    and     w15, w15, #3
+    cbnz    w15, .Lclient_reap_busy_unlock
+5:  add     x10, x10, #K18_SMP_WORKER_SCHED_BYTES
+    add     x12, x12, #1
+    b       2b
+.Lclient_reap_guard_ok:
+    mov     w10, #K18_NET_CLIENT_REAPING
+    stlr    w10, [x22, #K18_NET_CLIENT_R_STATUS]
+    bl      .Lclient_unlock
+    // Preserve immutable product timing and site bytes; wipe every mutable
+    // HTTPS byte, the TCP/service worker context, and private IPv6 state.
+    ldr     x0, [x22, #K18_NET_CLIENT_R_SERVICE_STATE]
+    mov     x1, #K18_NET_CLIENT_SERVICE_BYTES
+    bl      .Lclient_zero_bytes
+    ldr     x0, [x22, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x1, =HTTPS_TICK_HZ_VALUE
+    bl      .Lclient_zero_bytes
+    ldr     x0, [x22, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x9, =HTTPS_TICK_HZ_VALUE + 8
+    add     x0, x0, x9
+    str     xzr, [x0]
+    ldr     x0, [x22, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x9, =HTTPS_SITE_DESC + K18_HTTP_SITE_DESC_BYTES
+    add     x0, x0, x9
+    str     xzr, [x0]
+    ldr     x0, [x22, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x9, =HTTPS_SITE_DESC + K18_HTTP_SITE_DESC_BYTES + 8
+    add     x0, x0, x9
+    mov     x1, #(K18_NET_CLIENT_HTTPS_BYTES - HTTPS_SITE_DESC - K18_HTTP_SITE_DESC_BYTES - 8)
+    bl      .Lclient_zero_bytes
+#if K18_IPV6_SERVICE
+    ldr     x0, [x22, #K18_NET_CLIENT_R_IPV6_PRIVATE]
+    mov     x1, #K18_NET_CLIENT_IPV6_PRIVATE_BYTES
+    bl      .Lclient_zero_bytes
+#endif
+    // Publish FREE only after the complete scrub. If lock reacquisition fails,
+    // leave the row REAPING and unavailable for safe retry after inspection.
+    bl      .Lclient_lock
+    cbnz    x0, .Lclient_reap_busy
+    ldr     x10, [x22, #K18_NET_CLIENT_R_GENERATION]
+    cmp     x10, x20
+    b.ne    .Lclient_reap_stale_unlock
+    ldr     w10, [x22, #K18_NET_CLIENT_R_STATUS]
+    cmp     w10, #K18_NET_CLIENT_REAPING
+    b.ne    .Lclient_reap_stale_unlock
+    ldr     w10, [x22, #K18_NET_CLIENT_R_LEASE_COUNT]
+    cbnz    w10, .Lclient_reap_busy_unlock
+    str     wzr, [x22, #K18_NET_CLIENT_R_FAMILY]
+    str     wzr, [x22, #K18_NET_CLIENT_R_WORKER]
+    str     xzr, [x22, #K18_NET_CLIENT_R_QUEUE_GENERATION]
+    str     wzr, [x22, #K18_NET_CLIENT_R_FLAGS]
+    strh    wzr, [x22, #K18_NET_CLIENT_R_LOCAL_PORT]
+    strh    wzr, [x22, #K18_NET_CLIENT_R_REMOTE_PORT]
+    stp     xzr, xzr, [x22, #K18_NET_CLIENT_R_LOCAL_ADDRESS]
+    stp     xzr, xzr, [x22, #K18_NET_CLIENT_R_REMOTE_ADDRESS]
+    str     xzr, [x22, #K18_NET_CLIENT_R_LEASE_COUNT]
+    stlr    wzr, [x22, #K18_NET_CLIENT_R_STATUS]
+    mov     x0, #K18_NET_CLIENT_OK
+    b       .Lclient_reap_unlock
+.Lclient_reap_argument:
+    mov     x0, #K18_NET_CLIENT_ARGUMENT
+    b       .Lclient_reap_return
+.Lclient_reap_busy:
+    mov     x0, #K18_NET_CLIENT_BUSY
+    b       .Lclient_reap_return
+.Lclient_reap_busy_unlock:
+    mov     x0, #K18_NET_CLIENT_BUSY
+    b       .Lclient_reap_unlock
+.Lclient_reap_stale_unlock:
+    mov     x0, #K18_NET_CLIENT_STALE
+    b       .Lclient_reap_unlock
+.Lclient_reap_state:
+    mov     x0, #K18_NET_CLIENT_STATE
+    b       .Lclient_reap_unlock
+.Lclient_reap_stale:
+    mov     x0, #K18_NET_CLIENT_STALE
+    b       .Lclient_reap_unlock
+.Lclient_reap_unlock:
+    bl      .Lclient_unlock
+.Lclient_reap_return:
+    ldp     x29, x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #48
+    ret
+.size k18_net_client_reap, .-k18_net_client_reap
+
+.global k18_net_client_completion_valid
+.type k18_net_client_completion_valid,%function
+// Reject any result whose client slot or either generation has moved on.
+k18_net_client_completion_valid:
+    cmp     x0, #K18_NET_CLIENT_MAX
+    b.hs    .Lclient_completion_invalid
+    mov     x9, x0
+    adrp    x10, k18_net_client_table
+    add     x10, x10, :lo12:k18_net_client_table
+    ldr     x11, [x10, #K18_NET_CLIENT_H_MAGIC]
+    ldr     x12, =K18_NET_CLIENT_MAGIC
+    cmp     x11, x12
+    b.ne    .Lclient_completion_state
+    add     x10, x10, #K18_NET_CLIENT_ROWS
+    add     x10, x10, x9, lsl #7
+    add     x12, x10, #K18_NET_CLIENT_R_STATUS
+    ldar    w11, [x12]
+    cmp     w11, #K18_NET_CLIENT_ACTIVE
+    b.ne    .Lclient_completion_stale
+    ldp     x11, x12, [x10, #K18_NET_CLIENT_R_GENERATION]
+    cmp     x11, x1
+    ccmp    x12, x2, #0, eq
+    b.ne    .Lclient_completion_stale
+    mov     x0, #K18_NET_CLIENT_OK
+    ret
+.Lclient_completion_invalid:
+    mov     x0, #K18_NET_CLIENT_ARGUMENT
+    ret
+.Lclient_completion_state:
+    mov     x0, #K18_NET_CLIENT_STATE
+    ret
+.Lclient_completion_stale:
+    mov     x0, #K18_NET_CLIENT_STALE
+    ret
+.size k18_net_client_completion_valid, .-k18_net_client_completion_valid
+
+// Acquire/release a short metadata critical section. Large context clearing is
+// performed after publishing ALLOCATING and releasing this lock.
+.Lclient_lock:
+    adrp    x9, k18_net_client_table
+    add     x9, x9, :lo12:k18_net_client_table
+    add     x13, x9, #K18_NET_CLIENT_H_LOCK
+    mov     x12, #64
+1:
+    ldaxr   w10, [x13]
+    cbz     w10, 2f
+    clrex
+    subs    x12, x12, #1
+    b.ne    1b
+    mov     x0, #1
+    ret
+2:
+    mov     w10, #1
+    stxr    w11, w10, [x13]
+    cbz     w11, 3f
+    subs    x12, x12, #1
+    b.ne    1b
+    mov     x0, #1
+    ret
+3:
+    mov     x0, xzr
+    ret
+
+.Lclient_unlock:
+    adrp    x9, k18_net_client_table
+    add     x9, x9, :lo12:k18_net_client_table
+    add     x9, x9, #K18_NET_CLIENT_H_LOCK
+    stlr    wzr, [x9]
+    ret
+
+// Reset one reserved client. Worker service state is wholly per-client and
+// starts zeroed; only immutable HTTPS site/tick configuration is inherited.
+// x0 = metadata row.
+.Lclient_reset_context:
+    stp     x19, x30, [sp, #-32]!
+    mov     x19, x0
+    adrp    x9, k18_net_client_table
+    add     x9, x9, :lo12:k18_net_client_table
+    add     x9, x9, #K18_NET_CLIENT_ROWS
+    cmp     x19, x9
+    b.eq    .Lclient_reset_clear
+    // Slot 1 inherits immutable HTTPS site configuration from slot zero.
+    adrp    x9, k18_net_client_table
+    add     x9, x9, :lo12:k18_net_client_table
+    add     x9, x9, #K18_NET_CLIENT_ROWS
+    ldr     x12, [x9, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x11, [x19, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x10, =HTTPS_TICK_HZ_VALUE
+    add     x12, x12, x10
+    add     x11, x11, x10
+    mov     x13, #8
+    bl      .Lclient_copy_bytes
+    adrp    x9, k18_net_client_table
+    add     x9, x9, :lo12:k18_net_client_table
+    add     x9, x9, #K18_NET_CLIENT_ROWS
+    ldr     x12, [x9, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x11, [x19, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x10, =HTTPS_SITE_DESC
+    add     x12, x12, x10
+    add     x11, x11, x10
+    mov     x13, #K18_HTTP_SITE_DESC_BYTES
+    bl      .Lclient_copy_bytes
+.Lclient_reset_clear:
+    ldr     x0, [x19, #K18_NET_CLIENT_R_SERVICE_STATE]
+    mov     x1, #K18_NET_CLIENT_SERVICE_BYTES
+    bl      .Lclient_zero_bytes
+    ldr     x0, [x19, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x9, =HTTPS_TICK_HZ_VALUE
+    mov     x1, x9
+    bl      .Lclient_zero_bytes
+    ldr     x0, [x19, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x9, =HTTPS_TICK_HZ_VALUE + 8
+    add     x0, x0, x9
+    str     xzr, [x0]
+    ldr     x0, [x19, #K18_NET_CLIENT_R_HTTPS_STATE]
+    ldr     x9, =HTTPS_SITE_DESC + K18_HTTP_SITE_DESC_BYTES
+    add     x0, x0, x9
+    str     xzr, [x0]
+    add     x0, x0, #8
+    mov     x1, #(K18_NET_CLIENT_HTTPS_BYTES - HTTPS_SITE_DESC - K18_HTTP_SITE_DESC_BYTES - 8)
+    bl      .Lclient_zero_bytes
+#if K18_IPV6_SERVICE
+    ldr     x0, [x19, #K18_NET_CLIENT_R_IPV6_PRIVATE]
+    mov     x1, #K18_NET_CLIENT_IPV6_PRIVATE_BYTES
+    bl      .Lclient_zero_bytes
+#endif
+    ldp     x19, x30, [sp], #32
+    ret
+
+// x10=stored,x11=input,x12=length -> x0 is zero when equal.
+.Lclient_compare_bytes:
+    mov     x13, xzr
+1:
+    cmp     x13, x12
+    b.hs    2f
+    ldrb    w14, [x10, x13]
+    ldrb    w15, [x11, x13]
+    cmp     w14, w15
+    b.ne    3f
+    add     x13, x13, #1
+    b       1b
+2:  mov     x0, xzr
+    ret
+3:  mov     x0, #1
+    ret
+
+// x11=destination,x12=source,x13=length; IPv4 rows were zeroed first.
+.Lclient_copy_bytes:
+    mov     x14, xzr
+1:
+    cmp     x14, x13
+    b.hs    2f
+    ldrb    w15, [x12, x14]
+    strb    w15, [x11, x14]
+    add     x14, x14, #1
+    b       1b
+2:  ret
+
+// x0=destination,x1=exact fixed byte count. Zero by 16-byte stores.
+.Lclient_zero_bytes:
+    cbz     x0, 2f
+    add     x9, x0, x1
+    cmp     x9, x0
+    b.lo    2f
+1:  cmp     x1, #16
+    b.lo    2f
+    stp     xzr, xzr, [x0], #16
+    sub     x1, x1, #16
+    b       1b
+2:  cbz     x1, 4f
+3:  strb    wzr, [x0], #1
+    subs    x1, x1, #1
+    b.ne    3b
+4:  ret
+
+.section .bss.net_client,"aw",%nobits
+.balign 64
+.global k18_net_client_table
+k18_net_client_table:
+    .zero K18_NET_CLIENT_TABLE_BYTES
+.balign 16
+.global k18_net_client0_service_state
+k18_net_client0_service_state:
+    .zero K18_NET_CLIENT_SERVICE_BYTES
+.balign 16
+.global k18_net_client1_service_state
+k18_net_client1_service_state:
+    .zero K18_NET_CLIENT_SERVICE_BYTES
+.balign 16
+.global k18_net_client1_https_state
+k18_net_client1_https_state:
+    .zero K18_NET_CLIENT_HTTPS_BYTES
+#if K18_IPV6_SERVICE
+.balign 16
+.global k18_net_client1_ipv6_private
+k18_net_client1_ipv6_private:
+    .zero K18_NET_CLIENT_IPV6_PRIVATE_BYTES
+#endif
+
+.section .note.GNU-stack,"",%progbits

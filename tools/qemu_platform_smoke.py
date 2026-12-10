@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Run the platform guest contract and read its RAM result through QMP."""
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import time
 
 import qemu_asm_smoke as harness
 import qemu_mmio_map_probe
+from mk_platform_fixture import fixture_cases
 
 MAGIC = 0x315453455438314B
 RESULT_SYMBOL = "k18_platform_test_result"
@@ -33,7 +35,7 @@ BOOT_MARKERS = (
 )
 BOOT_INFO_MAGIC = 0x31544F4F4238314B
 BOOT_INFO_SIZE = 128
-PLATFORM_OUT_BYTES = 1600
+PLATFORM_OUT_BYTES = 1824
 RAM_START = 0x40000000
 RAM_END = 0x50000000
 FORBIDDEN = (
@@ -381,7 +383,7 @@ def compare_live_discovery(fdt_blob: bytes, map_blob: bytes, descriptor_bytes: i
     if len(output_blob) != PLATFORM_OUT_BYTES:
         raise ValueError("platform output record has the wrong length")
     output_version, = struct.unpack_from("<I", output_blob, 8)
-    if output_version != 2:
+    if output_version != 4:
         raise ValueError("unsupported platform output ABI version")
     nodes = _decode_fdt_nodes(fdt_blob)
     devices = _decode_platform_devices(nodes)
@@ -496,6 +498,28 @@ class QMP:
             raise RuntimeError(f"QMP HMP response is not text: {value!r}")
         return value
 
+    def failure_registers(self) -> str:
+        """Query CPU registers with a fresh short deadline after a guest timeout."""
+        self.deadline = time.monotonic() + 2.0
+        try:
+            registers = self.hmp("info registers")
+        except (OSError, RuntimeError, ValueError) as error:
+            # A command may time out after QMP has already delivered its HMP
+            # response with a stale request id; that error text still carries
+            # the register dump, so parse it before giving up.
+            registers = str(error)
+        fields = ("ELR_EL1", "ELR", "ESR_EL1", "ESR", "FAR_EL1", "FAR", "X20", "X29", "SP", "PC")
+        values = []
+        for field in fields:
+            match = re.search(rf"\b{field}=([0-9a-fA-F]+)\b", registers, re.IGNORECASE)
+            if match:
+                values.append(f"{field}={match.group(1)}")
+        for field in ("ESR", "FAR", "X29", "SP", "PC"):
+            if not any(value.startswith(f"{field}=") or value.startswith(f"{field}_EL1=")
+                       for value in values):
+                values.append(f"{field}=unavailable")
+        return " ".join(values) if values else "QMP info registers returned no recognized fields"
+
     def read_guest_result(self, directory: Path):
         # x29 is the test kernel's stable result-record pointer while it parks.
         registers = self.hmp("info registers")
@@ -519,7 +543,9 @@ class QMP:
     def read_physical(self, directory: Path, address: int, size: int, filename: str) -> bytes:
         if (size <= 0 or size > 1048576 or address < RAM_START
                 or address > RAM_END - size):
-            raise RuntimeError("QMP physical read is outside bounded guest RAM")
+            raise RuntimeError(
+                f"QMP physical read 0x{address:x}+0x{size:x} is outside bounded guest RAM"
+            )
         output = directory / filename
         output.unlink(missing_ok=True)
         response = self.hmp(f"pmemsave 0x{address:x} {size} {filename}")
@@ -566,7 +592,7 @@ class QMP:
 
 
 @contextmanager
-def qemu_session(args):
+def qemu_session(args, *, machine="virt", smp_cpus=1, cpu="cortex-a72"):
     with tempfile.TemporaryDirectory(prefix="k18-platform-qmp-") as name:
         directory = Path(name).resolve()
         disk = directory / "disk"
@@ -580,7 +606,8 @@ def qemu_session(args):
         if executable is None:
             raise FileNotFoundError(f"QEMU executable not found: {args.qemu}")
         environment = wrapper_environment()
-        command = [str(Path(executable).resolve()), "-machine", "virt", "-cpu", "cortex-a72",
+        command = [str(Path(executable).resolve()), "-machine", machine, "-cpu", cpu,
+                   "-smp", str(smp_cpus),
                    "-m", "256M", "-nodefaults", "-display", "none", "-serial", "stdio",
                    "-monitor", "none",
                    "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={code}",
@@ -658,7 +685,20 @@ def boot(args):
                         connection = None
                         continue
                     qmp = QMP(connection, deadline)
-                result = qmp.read_guest_result(directory)
+                try:
+                    result = qmp.read_guest_result(directory)
+                except RuntimeError as error:
+                    if qmp is None or "timed out" not in str(error).lower():
+                        raise
+                    registers = qmp.failure_registers()
+                    serial_elr = re.search(
+                        rb"Synchronous Exception at 0x([0-9a-fA-F]+)", output)
+                    elr = f"ELR={serial_elr.group(1).decode()} (serial) " if serial_elr else ""
+                    tail = harness.TERMINAL_ESCAPE.sub(b"", output)[-1024:]
+                    raise RuntimeError(
+                        f"{error}; guest fault registers: {elr}{registers}; serial_tail={tail!r}; "
+                        "ESR/FAR are reported only if QEMU exposes them in info registers"
+                    ) from error
                 if result is None or result["status"] == 0:
                     time.sleep(0.05)
                     continue
@@ -669,7 +709,7 @@ def boot(args):
                         f"stage={result['failure_stage']} fixtures={result['fixtures']} "
                         f"expected={result['expected']} actual={result['actual']}"
                     )
-                if result["fixtures"] != 63:
+                if result["fixtures"] != len(fixture_cases()):
                     raise RuntimeError(f"guest fixture count mismatch: {result['fixtures']}")
                 if result["live_status"] != args.expect_live_status:
                     raise RuntimeError(
@@ -692,12 +732,16 @@ def boot(args):
                           f"coherent_mask=0x{live_comparison['virtio_coherent_mask']:08x} "
                           f"descriptors={live_comparison['descriptors']}")
                 return result
+        tail = harness.TERMINAL_ESCAPE.sub(b"", output)[-1024:]
+        registers = qmp.failure_registers() if qmp is not None else "QMP unavailable"
+        serial_elr = re.search(rb"Synchronous Exception at 0x([0-9a-fA-F]+)", output)
+        elr = f"ELR={serial_elr.group(1).decode()} (serial) " if serial_elr else ""
         if connection:
             connection.close()
-        tail = harness.TERMINAL_ESCAPE.sub(b"", output)[-1024:]
         raise RuntimeError(
             "QEMU timed out before the guest RAM result completed; "
-            f"boot_markers={seen}/{len(BOOT_MARKERS)} serial_tail={tail!r}"
+            f"boot_markers={seen}/{len(BOOT_MARKERS)} serial_tail={tail!r}; "
+            f"guest fault registers: {elr}{registers}"
         )
 
 

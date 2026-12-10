@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Decode and audit the test-only EL1 translation tables through QMP."""
 
 from __future__ import annotations
@@ -471,7 +472,7 @@ def audit_guest(qmp, directory: Path, result: dict, result_address: int,
     if map_blob != synthetic_map():
         raise RuntimeError("QMP EFI map differs from independent synthetic fixture encoding")
     fdt = _read_physical(qmp, directory, fdt_address, fdt_bytes, "mmu-fdt.bin")
-    platform_blob = _read_physical(qmp, directory, result["platform_out"], 1600,
+    platform_blob = _read_physical(qmp, directory, result["platform_out"], 1824,
                                    "mmu-platform.bin")
     output_blob = _read_physical(qmp, directory, result["output_address"], MMU_OUTPUT_BYTES,
                                  "mmu-output.bin")
@@ -503,7 +504,7 @@ def audit_guest(qmp, directory: Path, result: dict, result_address: int,
         ("kernel", result["kernel_base"], result["kernel_bytes"]),
         ("kernel stack", result["stack_base"], result["stack_bytes"]),
         ("exception stack", result["exception_stack_base"], result["exception_stack_bytes"]),
-        ("platform record", result["platform_out"], 1600),
+        ("platform record", result["platform_out"], 1824),
         ("memory state", result["memory_state"], 20544),
     ]
     for name, base, size in exclusion_fields:

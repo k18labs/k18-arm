@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0
+// Per-worker enable gate and scheduling state for copied SMP frames.
+.ifndef K18_SMP_WORKER_SCHED_ABI_INC
+.equ K18_SMP_WORKER_SCHED_ABI_INC, 1
+#include "smp_abi.inc"
+#include "smp_worker_abi.inc"
+
+.equ K18_SMP_WORKER_SCHED_ALIGN,      64
+.equ K18_SMP_WORKER_SCHED_ENABLED,     0 // u32, CPU0 release-publishes once
+.equ K18_SMP_WORKER_SCHED_LAST,        4 // u32, sole owner release-publishes worker result
+.equ K18_SMP_WORKER_SCHED_DISPATCH,    8 // pointer, immutable after enable
+.equ K18_SMP_WORKER_SCHED_RUNTIME,    64 // embedded k18_smp_worker state
+.equ K18_SMP_WORKER_SCHED_BYTES,      (((K18_SMP_WORKER_SCHED_RUNTIME + K18_SMP_WORKER_STATE_BYTES + K18_SMP_WORKER_SCHED_ALIGN - 1) / K18_SMP_WORKER_SCHED_ALIGN) * K18_SMP_WORKER_SCHED_ALIGN)
+.equ K18_SMP_WORKER_SCHED_DISABLED,   4 // scheduler-only step result
+.equ K18_SMP_WORKER_SCHED_COUNT,      K18_SMP_MAX_CPUS
+.equ K18_SMP_WORKER_ASSIGN_OK,        0
+.equ K18_SMP_WORKER_ASSIGN_ARGUMENT,  1
+.equ K18_SMP_WORKER_ASSIGN_CPU,       2
+.equ K18_SMP_WORKER_ASSIGN_CAPABILITY,3
+.equ K18_SMP_WORKER_ASSIGN_STATE,     4
+.equ K18_SMP_WORKER_ASSIGN_BUSY,      5
+.equ K18_SMP_WORKER_ASSIGN_TAG_MASK,  0xfffffffc
+.equ K18_SMP_WORKER_ASSIGN_TAG_VALUE, 0x4b180000
+
+// One initially zeroed, aligned object per logical dispatcher worker. CPU0
+// initializes it once. The object, dispatcher and client contexts must all
+// be disjoint, CPU-owned and cache coherent for the lifetime of the worker.
+// Only one execution context, either CPU0 or its assigned secondary, may
+// consume a worker's ingress and produce its egress. CPU0 owns ingress
+// production and egress consumption/release for every worker.
+//
+// init(x0=sched,x1=worker,x2=qgen,x3=client_states,x4=dispatcher) -> DONE/FATAL
+//   Initializes runtime scratch. Before enable, CPU0 also initializes the
+//   dispatcher and the per-client states according to their separate ABIs.
+// enable(x0=sched) -> DONE/FATAL
+//   CPU0 release-publishes the initialized worker and wakes the secondary.
+// step(x0=sched,x1=monotonic_tick) -> worker-step result or DISABLED
+//   One cooperative turn. A disabled gate never accesses the worker runtime.
+// secondary(x0=sched,x1=read_monotonic_tick) -> FATAL on worker/configuration error
+//   `read_monotonic_tick` takes no arguments and returns ticks in x0 per the
+//   worker ABI. May enter while the gate is zero. Blocks in WFE until enabled,
+//   then drains completed turns and waits after IDLE or WORK. The secondary
+//   needs a valid private stack and coherent mapping before entering.
+// submit_rx(...) and release_tx(...) forward the dispatcher arguments and
+//   return its status. Dispatch wakes the worker after RX publication and
+//   TX slab release, through either API. TX dequeue retains a CPU-owned slab.
+// LAST records the most recent completed turn. It is diagnostic and may lag
+//   a queue change. An observer may read it with LDAR.
+// assign(x0=online CPU slot,x1=dispatcher worker,x2=qgen,x3=client contexts,
+//        x4=dispatcher) -> status. CPU0-only. Validates ONLINE and TLS
+// capability, initializes that core's fixed scheduler record, then
+// release-publishes a tagged assignment in reserved per-core state. It does
+// not enable the worker. Each dispatcher worker may be assigned once.
+// enable_assigned(x0=CPU slot) -> status. CPU0-only; verifies the assignment
+// and initialized scheduler binding before opening the scheduler gate. The
+// secondary supplies only statically linked k18_clock_read as its tick source;
+// unassigned online CPUs remain parked.
+.if (K18_SMP_WORKER_SCHED_BYTES & (K18_SMP_WORKER_SCHED_ALIGN - 1)) != 0
+.error "scheduler records must preserve alignment in an array"
+.endif
+.endif

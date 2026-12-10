@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Run the isolated K18 ARM TLS server against an independent OpenSSL client."""
 
 from contextlib import contextmanager
@@ -45,7 +46,7 @@ def positive_timeout(value):
 
 
 def qemu_argv(qemu, firmware_code, firmware_vars, disk, *, host_port, cpu="neoverse-n2",
-              server_port=18443):
+              server_port=18443, smp_cpus=1):
     """Build the strict AArch64 QEMU command with one loopback TCP forward."""
     if not 1 <= int(host_port) <= 65535:
         raise ValueError("host port must be in 1..65535")
@@ -53,9 +54,12 @@ def qemu_argv(qemu, firmware_code, firmware_vars, disk, *, host_port, cpu="neove
         raise ValueError("server port must be in 1..65535")
     if not cpu or any(char.isspace() for char in cpu):
         raise ValueError("invalid QEMU CPU profile")
+    if type(smp_cpus) is not int or not 1 <= smp_cpus <= 8:
+        raise ValueError("SMP CPU count must be an integer from 1 through 8")
     qemu_path = lambda path: str(Path(path).resolve()).replace(",", ",,")
     return [
         str(qemu), "-machine", "virt-10.2,acpi=off", "-accel", "tcg", "-cpu", cpu,
+        "-smp", str(smp_cpus),
         "-m", "256M", "-nodefaults", "-display", "none", "-serial", "stdio",
         "-monitor", "none", "-semihosting-config", "enable=on,target=native",
         "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={qemu_path(firmware_code)}",

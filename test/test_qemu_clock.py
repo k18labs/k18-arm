@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Task 7 counter ABI, arithmetic, handoff and build isolation tests."""
 
 from pathlib import Path
@@ -80,8 +81,28 @@ class ClockRecordTests(unittest.TestCase):
         self.assertEqual(parsed["vhe_supported"], 1)
         self.assertEqual(parsed["daif"], 0x3C0)
         self.assertEqual(parsed["deadline_result"], 1)
+        self.assertEqual(parsed["event_stream_elapsed"], 0)
+        self.assertEqual(parsed["event_stream_limit"], 0)
         with self.assertRaisesRegex(ValueError, "size"):
             smoke.decode_clock_result(bytes(smoke.CLOCK_RESULT_BYTES - 1))
+
+    def test_clock_result_validates_optional_event_stream_wake_bound(self):
+        record = bytearray(smoke.CLOCK_RESULT_BYTES)
+        struct.pack_into("<8Q", record, 0, smoke.CLOCK_RESULT_MAGIC, 1, 1, 2,
+                         62_500_000, 10, 12, 2)
+        struct.pack_into("<4Q", record, 64, 1, 1, 0x3C0, 2)
+        struct.pack_into("<4Q", record, 96, 62_500_000, 5, 2, 1)
+        struct.pack_into("<2Q", record, 128, 1 << 31, 0x100)
+        struct.pack_into("<2Q", record, 144, 65_536, 131_072)
+        parsed = smoke.decode_clock_result(bytes(record))
+        self.assertEqual(parsed["event_stream_elapsed"], 65_536)
+        self.assertEqual(parsed["event_stream_limit"], 131_072)
+        for event_values in ((0, 131_072), (131_073, 131_072), (1, 65_536)):
+            damaged = bytearray(record)
+            struct.pack_into("<2Q", damaged, 144, *event_values)
+            with self.subTest(event_values=event_values):
+                with self.assertRaisesRegex(ValueError, "event-stream"):
+                    smoke.decode_clock_result(bytes(damaged))
 
     def test_clock_record_rejects_invalid_magic_version_and_sample_count(self):
         record = bytearray(smoke.CLOCK_RESULT_BYTES)

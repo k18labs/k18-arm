@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Bounded QEMU checks for the Phase 2 polled physical counter."""
 
 from __future__ import annotations
@@ -83,6 +84,7 @@ def decode_clock_result(data: bytes) -> dict:
     (pre_frequency, deadline_delta, deadline_budget,
      deadline_result) = struct.unpack_from("<4Q", data, 96)
     hcr_el2, id_aa64mmfr1_el1 = struct.unpack_from("<2Q", data, 128)
+    event_elapsed, event_limit = struct.unpack_from("<2Q", data, 144)
     if magic != CLOCK_RESULT_MAGIC:
         raise ValueError("clock result magic mismatch")
     if version != CLOCK_RESULT_VERSION:
@@ -115,8 +117,10 @@ def decode_clock_result(data: bytes) -> dict:
     measured = elapsed_ticks(before, after)
     if measured != elapsed or measured == 0:
         raise ValueError("clock result elapsed sample is inconsistent")
-    if any(data[144:]):
-        raise ValueError("clock result reserved bytes are not zero")
+    if bool(event_elapsed) != bool(event_limit):
+        raise ValueError("clock event-stream result is incomplete")
+    if event_elapsed and (event_limit != 131072 or event_elapsed > event_limit):
+        raise ValueError("clock event-stream wake exceeds its fixed bound")
     return {
         "magic": magic, "version": version, "status": status,
         "source_el": source_el, "target_el": target_el,
@@ -131,6 +135,8 @@ def decode_clock_result(data: bytes) -> dict:
         "hcr_el2": hcr_el2,
         "id_aa64mmfr1_el1": id_aa64mmfr1_el1,
         "vhe_supported": (id_aa64mmfr1_el1 >> 8) & 0xF,
+        "event_stream_elapsed": event_elapsed,
+        "event_stream_limit": event_limit,
     }
 
 

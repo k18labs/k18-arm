@@ -1,0 +1,35 @@
+{
+  "modification_notice": "Modified by K18 ARM contributors in 2026.",
+  "kind": "efi-kernel",
+  "efi_sources": [
+    "src/arm64/sha256.S",
+    "src/arm64/elf_validate.S",
+    "src/arm64/uefi_handoff.S"
+  ],
+  "kernel_sources": [
+    "src/arm64/kernel_entry.S",
+    "src/arm64/exception_vectors.S",
+    "src/arm64/mmu_enable.S",
+    "src/arm64/kernel_mmu_test.S",
+    "src/arm64/mmu_tables.S",
+    "src/arm64/memory_init.S",
+    "src/arm64/smp_state.S",
+    "src/arm64/page_alloc.S",
+    "src/arm64/platform_discover.S",
+    "src/arm64/fdt_validate.S",
+    "src/arm64/pl011_diag.S",
+    "src/arm64/clock.S",
+    "src/arm64/clock_test_kernel.S",
+    "src/arm64/timer_event_stream_test.S"
+  ],
+  "efi_entry": "efi_main",
+  "kernel_entry": "kernel_entry",
+  "defines": [
+    "K18_MMU_TEST=1",
+    "K18_CLOCK_TEST=1",
+    "K18_TIMER_EVENT_STREAM_TEST=1",
+    "K18_MMU_EXPECT_LIVE_STATUS=3"
+  ],
+  "include_paths": ["src/arm64"],
+  "kernel_linker_script": "src/arm64/kernel.ld"
+}

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "boot_abi.inc"
 #include "phase2_fdt_abi.inc"
 #include "phase2_platform_abi.inc"
 #include "phase2_memory_abi.inc"
 #include "phase2_mmu_abi.inc"
+#include "smp_abi.inc"
 #ifdef K18_PHASE2
 #include "net_runtime_abi.inc"
 #endif
@@ -234,13 +236,7 @@ kernel_entry:
     b.hi    .Lpark
 .Lfdt_ok:
     mov     x19, x0
-    adrp    x1, k18_boot_info_ptr
-    add     x1, x1, :lo12:k18_boot_info_ptr
-    str     x19, [x1]
-    adrp    x1, k18_vectors
-    add     x1, x1, :lo12:k18_vectors
-    msr     VBAR_EL1, x1
-    isb
+    bl      k18_install_boot_vectors
 
 #ifdef K18_PHASE2
     // Parse only the supplied bounded FDT, then require the final EFI map to
@@ -293,6 +289,15 @@ kernel_entry:
     add     x1, x1, :lo12:k18_platform_output
     adrp    x2, k18_memory_state
     add     x2, x2, :lo12:k18_memory_state
+    bl      k18_smp_state_init
+    cbnz    x0, .Lpark
+    mov     x0, x19
+    adrp    x1, k18_platform_output
+    add     x1, x1, :lo12:k18_platform_output
+    adrp    x2, k18_memory_state
+    add     x2, x2, :lo12:k18_memory_state
+    adrp    x3, k18_smp_state
+    add     x3, x3, :lo12:k18_smp_state
     bl      k18_mmu_build
     cbnz    x0, .Lpark
     mov     w10, #4
@@ -304,6 +309,8 @@ kernel_entry:
     add     x1, x1, :lo12:k18_mmu_output
     adrp    x2, k18_memory_state
     add     x2, x2, :lo12:k18_memory_state
+    adrp    x3, k18_smp_state
+    add     x3, x3, :lo12:k18_smp_state
     bl      k18_mmu_map_stack_aliases
     cbnz    x0, .Lpark
     mov     w10, #5
@@ -362,6 +369,14 @@ k18_kernel_after_mmu:
     str     w10, [x9]
     bl      k18_clock_init
     cbnz    x0, .Lpark
+#ifdef K18_SMP_STARTUP
+    bl      k18_smp_start
+#ifdef K18_SMP_START_TEST
+    b       k18_smp_start_test_done
+#else
+    cbnz    x0, .Lpark
+#endif
+#endif
     mov     w10, #7
     adrp    x9, k18_phase2_stage
     add     x9, x9, :lo12:k18_phase2_stage
@@ -557,12 +572,16 @@ write_qemu_line:
 k18_boot_info_ptr:
     .zero 8
 
-    .balign FAULT_RECORD_ALIGN
+    .balign K18_SMP_FAULT_BYTES
     .global k18_fault_record
     .global k18_fault_record_end
 k18_fault_record:
     .zero FAULT_RECORD_SIZE
 k18_fault_record_end:
+    .zero K18_SMP_FAULT_BYTES - FAULT_RECORD_SIZE
+#ifdef K18_PHASE2
+    .zero (K18_SMP_MAX_CPUS - 1)*K18_SMP_FAULT_BYTES
+#endif
 
     .balign 8
     .global k18_uart_authorized

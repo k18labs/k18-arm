@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """DHCP server and Ethernet bridge for the private QEMU acceptance network."""
 
 from contextlib import contextmanager
@@ -22,6 +23,7 @@ PRIMARY_MAC = bytes.fromhex("020000000002")
 ALT_MAC = bytes.fromhex("020000000003")
 COOKIE = bytes.fromhex("63825363")
 FRAME_LIMIT = 1514
+TCP_TRACE_LIMIT = 8192
 
 
 def checksum(data):
@@ -144,6 +146,120 @@ def tcp_from_guest(frame):
             and frame[23] == 6 and frame[26:30] == GUEST)
 
 
+def tcp_observation(frame, direction, timestamp=None):
+    """Decode a bounded Ethernet IPv4/IPv6 TCP observation for harness evidence."""
+    if len(frame) < 14:
+        return None
+    ether_type = frame[12:14]
+    if ether_type == b"\x08\x00":
+        if len(frame) < 34 or frame[14] >> 4 != 4:
+            return None
+        ihl = (frame[14] & 0x0f) * 4
+        total = struct.unpack_from("!H", frame, 16)[0]
+        fragment = struct.unpack_from("!H", frame, 20)[0]
+        if (ihl < 20 or total < ihl + 20 or len(frame) < 14 + total
+                or frame[23] != 6 or fragment & 0x3fff):
+            return None
+        family, source, destination = 4, frame[26:30], frame[30:34]
+        offset, end = 14 + ihl, 14 + total
+    elif ether_type == b"\x86\xdd":
+        if len(frame) < 14 + 40 or frame[14] >> 4 != 6:
+            return None
+        payload = struct.unpack_from("!H", frame, 18)[0]
+        if frame[20] != 6 or len(frame) < 14 + 40 + payload:
+            return None
+        family, source, destination = 6, frame[22:38], frame[38:54]
+        offset, end = 54, 54 + payload
+    else:
+        return None
+    if end - offset < 20:
+        return None
+    source_port, destination_port = struct.unpack_from("!HH", frame, offset)
+    sequence, acknowledgment = struct.unpack_from("!II", frame, offset + 4)
+    advertised_window, = struct.unpack_from("!H", frame, offset + 14)
+    data_offset = (frame[offset + 12] >> 4) * 4
+    if data_offset < 20 or offset + data_offset > end:
+        return None
+    flags = frame[offset + 13]
+    return {
+        "family": family,
+        "source": source,
+        "source_port": source_port,
+        "destination": destination,
+        "destination_port": destination_port,
+        "direction": direction,
+        "flags": flags,
+        "sequence": sequence,
+        "acknowledgment": acknowledgment,
+        "advertised_window": advertised_window,
+        "payload_bytes": end - (offset + data_offset),
+        "timestamp": time.monotonic() if timestamp is None else timestamp,
+    }
+
+
+class TcpTupleTrace:
+    """Thread-safe SYN/SYN-ACK/FIN/RST trace used only by host acceptance tests."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._observations = []
+
+    def record(self, frame, direction, timestamp=None):
+        event = tcp_observation(frame, direction, timestamp)
+        if event is None:
+            return None
+        with self._lock:
+            if len(self._observations) >= TCP_TRACE_LIMIT:
+                raise RuntimeError("test TCP tuple trace exceeded its bounded capacity")
+            self._observations.append(event)
+        return event
+
+    def snapshot(self):
+        """Return a bounded immutable copy for acceptance failure diagnostics."""
+        with self._lock:
+            return tuple(dict(event) for event in self._observations)
+
+    def active(self, at):
+        with self._lock:
+            events = tuple(self._observations)
+        states = {}
+        for event in events:
+            if event["timestamp"] > at:
+                continue
+            direct = (event["family"], event["source"], event["source_port"],
+                      event["destination"], event["destination_port"])
+            reverse = (event["family"], event["destination"], event["destination_port"],
+                       event["source"], event["source_port"])
+            flags = event["flags"]
+            if flags & 0x02 and not flags & 0x10:
+                key, packet_direction = direct, "client-to-server"
+            elif direct in states:
+                key, packet_direction = direct, "client-to-server"
+            else:
+                key, packet_direction = reverse, "server-to-client"
+            state = states.setdefault(key, {"syn": None, "synack": None,
+                                            "fin": set(), "rst": None})
+            if flags & 0x02 and not flags & 0x10:
+                state["syn"] = event["timestamp"]
+            elif flags & 0x12 == 0x12:
+                state["synack"] = event["timestamp"]
+            if flags & 0x01:
+                state["fin"].add(packet_direction)
+            if flags & 0x04:
+                state["rst"] = event["timestamp"]
+        return tuple(key for key, state in states.items()
+                     if state["syn"] is not None and state["synack"] is not None
+                     and state["rst"] is None and len(state["fin"]) < 2)
+
+    def assert_overlap(self, at, minimum=2):
+        active = self.active(at)
+        if len(active) < minimum:
+            raise RuntimeError(
+                f"expected {minimum} overlapping established TCP tuples at {at:.6f}; "
+                f"observed {len(active)} active tuples: {active!r}"
+            )
+        return active
+
+
 def pure_tcp_ack(frame):
     return (len(frame) >= 54 and frame[12:14] == b"\x08\x00" and frame[14] == 0x45
             and frame[23] == 6 and frame[30:34] == GUEST and frame[36:38] == b"\x01\xbb"
@@ -192,8 +308,14 @@ class WirePeer:
         self.cutoff_window = None
         self.selected_xid = None
         self.renewed = False
+        self.tcp_trace = TcpTupleTrace()
+
+    def assert_tcp_overlap(self, at, minimum=2):
+        """Require distinct established tuples still open at a host timestamp."""
+        return self.tcp_trace.assert_overlap(at, minimum)
 
     def guest_frame(self, frame):
+        self.tcp_trace.record(frame, "guest-to-tap")
         arp = arp_response(frame)
         if arp is not None:
             self.events.record("DHCP server ARP request")
@@ -271,6 +393,7 @@ class WirePeer:
                             frame = os.read(self.tap_fd, FRAME_LIMIT + 1)
                             if len(frame) > FRAME_LIMIT:
                                 raise RuntimeError("oversized private TAP frame")
+                            self.tcp_trace.record(frame, "tap-to-guest")
                             if self.drop_acks.is_set() and pure_tcp_ack(frame):
                                 self.events.record("TCP ACK withheld")
                             else:

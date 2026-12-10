@@ -1,0 +1,18 @@
+{
+  "kind": "efi-kernel",
+  "efi_sources": [
+    "src/arm64/sha256.S",
+    "src/arm64/elf_validate.S",
+    "src/arm64/uefi_handoff.S"
+  ],
+  "kernel_sources": [
+    "src/arm64/smp_state_test_kernel.S",
+    "src/arm64/smp_state.S",
+    "src/arm64/smp_state_test_page_alloc.S"
+  ],
+  "efi_entry": "efi_main",
+  "kernel_entry": "kernel_entry",
+  "defines": [],
+  "include_paths": ["src/arm64"],
+  "kernel_linker_script": "src/arm64/kernel.ld"
+}

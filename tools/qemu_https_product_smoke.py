@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Modified by K18 ARM contributors in 2026.
 """Run the local K18 ARM HTTPS product against independent OpenSSL clients."""
 
 import argparse
@@ -91,7 +92,15 @@ def _verify_response(response: bytes, *, head_only: bool) -> None:
     header, separator, body = response.partition(b"\r\n\r\n")
     if not separator or not header.startswith(b"HTTP/1.1 200 OK\r\n"):
         raise RuntimeError(f"unexpected HTTP response: {response[:500]!r}")
-    if b"Content-Length: " + str(len(SITE_BODY)).encode() not in header:
+    lengths = [line.split(b":", 1)[1].strip() for line in header.split(b"\r\n")
+               if line.lower().startswith(b"content-length:")]
+    if len(lengths) != 1:
+        raise RuntimeError("packed-site response must contain exactly one Content-Length")
+    try:
+        content_length = int(lengths[0])
+    except ValueError as error:
+        raise RuntimeError("packed-site response has an invalid Content-Length") from error
+    if content_length != len(SITE_BODY):
         raise RuntimeError("packed-site response has the wrong Content-Length")
     if head_only:
         if body:
@@ -103,7 +112,13 @@ def _verify_response(response: bytes, *, head_only: bool) -> None:
 @contextmanager
 def product_fixture(openssl, *, ipv4_only=False):
     """Build a private HTTPS fixture image and yield its inputs."""
-    build_root = ROOT / "build" / "phase2" / "https-live-smoke"
+    # Namespace-isolated QEMU tests run as an unprivileged mapped UID. On a
+    # Windows-mounted WSL workspace, copytree's permission preservation is not
+    # supported inside that namespace, so allow those tests to stage private
+    # fixtures on a Linux filesystem without moving the source checkout.
+    scratch_root = os.environ.get("K18_TEST_SCRATCH_ROOT")
+    build_root = (Path(scratch_root) if scratch_root else
+                  ROOT / "build" / "phase2" / "https-live-smoke")
     build_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="https-inputs-", dir=build_root) as input_temp:
         input_root = Path(input_temp)
@@ -171,6 +186,11 @@ def product_fixture(openssl, *, ipv4_only=False):
         if result.returncode:
             raise RuntimeError(f"private HTTPS product build failed: {result.stderr[-2000:]}")
         output = private / "build/phase2/https-local/image"
+        keep_images = os.environ.get("K18_TEST_KEEP_IMAGES")
+        if keep_images:
+            kept = Path(keep_images)
+            kept.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(output / "KERNEL.ELF", kept / "KERNEL.ELF")
         for secret in (key, ca_key, csr, extensions, identity / "ca.srl"):
             secret.unlink(missing_ok=True)
         yield output / "BOOTAA64.EFI", output / "KERNEL.ELF", ca_file, input_root

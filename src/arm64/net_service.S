@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "net_service_abi.inc"
 #include "net_runtime_abi.inc"
 #include "net_dhcp_abi.inc"
 #include "rng_abi.inc"
 #include "net_l2_abi.inc"
+#ifdef K18_SMP_PRODUCT_ROUTE_CANDIDATE
+#include "net_smp_product_abi.inc"
+#endif
 #if K18_IPV6_SERVICE
 #include "net_ipv6_control_abi.inc"
 #include "net_icmp6_abi.inc"
 .macro svc6_state reg
-    adrp    \reg, .Lsvc6_state
-    add     \reg, \reg, :lo12:.Lsvc6_state
+    mov     \reg, x28
 .endm
 .equ SVC6_FAMILY, 0
 .equ SVC6_TX_KIND, 1
@@ -23,14 +26,42 @@
 .global k18_net_service_init
 .type k18_net_service_init,%function
 k18_net_service_init:
+    adrp    x9, k18_net_service_state
+    add     x9, x9, :lo12:k18_net_service_state
+#if K18_IPV6_SERVICE
+    adrp    x10, k18_net_service_ipv6_state
+    add     x10, x10, :lo12:k18_net_service_ipv6_state
+    add     x11, x10, #544
+#else
+    mov     x10, xzr
+    mov     x11, xzr
+#endif
+    mov     x3, x0
+    mov     x4, x1
+    mov     x0, x9
+    mov     x1, x10
+    mov     x2, x11
+    b       k18_net_service_init_ctx
+.size k18_net_service_init, .-k18_net_service_init
+
+.global k18_net_service_init_ctx
+.type k18_net_service_init_ctx,%function
+k18_net_service_init_ctx:
     stp     x29, x30, [sp, #-64]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
     stp     x21, x22, [sp, #32]
-    mov     x19, x0
-    mov     x20, x1
-    adrp    x21, k18_net_service_state
-    add     x21, x21, :lo12:k18_net_service_state
+    stp     x27, x28, [sp, #48]
+    mov     x21, x0
+    mov     x28, x1
+    mov     x27, x2
+    mov     x19, x3
+    mov     x20, x4
+#if K18_IPV6_SERVICE
+    cbz     x28, .Lsvc_init_argument
+    cbz     x27, .Lsvc_init_argument
+#endif
+    cbz     x21, .Lsvc_init_argument
     cmp     x19, #1
     b.lo    .Lsvc_init_argument
     mov     x9, #65535
@@ -142,11 +173,12 @@ k18_net_service_init:
 .Lsvc_init_runtime:
     mov     x0, #K18_NET_SERVICE_RUNTIME
 .Lsvc_init_return:
+    ldp     x27, x28, [sp, #48]
     ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #64
     ret
-.size k18_net_service_init, .-k18_net_service_init
+.size k18_net_service_init_ctx, .-k18_net_service_init_ctx
 
 // Return a level-triggered public snapshot of the most recent connection.
 // x0 points to a 24-byte, 8-byte-aligned writable record:
@@ -154,17 +186,26 @@ k18_net_service_init:
 .global k18_net_service_connection_info
 .type k18_net_service_connection_info,%function
 k18_net_service_connection_info:
+    adrp    x9, k18_net_service_state
+    add     x9, x9, :lo12:k18_net_service_state
+    mov     x1, x0
+    mov     x0, x9
+    b       k18_net_service_connection_info_ctx
+.size k18_net_service_connection_info, .-k18_net_service_connection_info
+
+.global k18_net_service_connection_info_ctx
+.type k18_net_service_connection_info_ctx,%function
+k18_net_service_connection_info_ctx:
     stp     x29, x30, [sp, #-48]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
-    mov     x19, x0
+    mov     x20, x0
+    mov     x19, x1
     cbz     x19, .Lsvc_info_argument
     tst     x19, #7
     b.ne    .Lsvc_info_argument
     adds    x9, x19, #K18_NET_SERVICE_INFO_BYTES
     b.cs    .Lsvc_info_argument
-    adrp    x20, k18_net_service_state
-    add     x20, x20, :lo12:k18_net_service_state
     mov     x11, #K18_NET_SERVICE_STATE_BYTES
     adds    x10, x20, x11
     b.cs    .Lsvc_info_state
@@ -209,7 +250,7 @@ k18_net_service_connection_info:
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #48
     ret
-.size k18_net_service_connection_info, .-k18_net_service_connection_info
+.size k18_net_service_connection_info_ctx, .-k18_net_service_connection_info_ctx
 
 // Refresh the passive-open state with a new unpredictable ISS and clear peer
 // tuple metadata. x0=service singleton -> x0=service status.
@@ -378,6 +419,7 @@ k18_net_service_connection_info:
     mov     x2, x20
     ldr     x3, [x19, #K18_NET_SERVICE_ST_NOW]
 #if K18_IPV6_SERVICE
+    mov     x4, x19
     bl      .Lsvc_submit_tcp
     cmp     x0, #K18_NETRT_TX_DEFERRED
     b.eq    .Lsvc_emit_ipv6_expired
@@ -456,15 +498,41 @@ k18_net_service_connection_info:
 .global k18_net_service_step
 .type k18_net_service_step,%function
 k18_net_service_step:
+    adrp    x9, k18_net_service_state
+    add     x9, x9, :lo12:k18_net_service_state
+#if K18_IPV6_SERVICE
+    adrp    x10, k18_net_service_ipv6_state
+    add     x10, x10, :lo12:k18_net_service_ipv6_state
+    add     x11, x10, #544
+#else
+    mov     x10, xzr
+    mov     x11, xzr
+#endif
+    mov     x3, x0
+    mov     x0, x9
+    mov     x1, x10
+    mov     x2, x11
+    b       k18_net_service_step_ctx
+.size k18_net_service_step, .-k18_net_service_step
+
+.global k18_net_service_step_ctx
+.type k18_net_service_step_ctx,%function
+k18_net_service_step_ctx:
     stp     x29, x30, [sp, #-96]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
     stp     x21, x22, [sp, #32]
     stp     x23, x24, [sp, #48]
     stp     x25, x26, [sp, #64]
-    mov     x20, x0
-    adrp    x19, k18_net_service_state
-    add     x19, x19, :lo12:k18_net_service_state
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0
+    mov     x28, x1
+    mov     x27, x2
+    mov     x20, x3
+#if K18_IPV6_SERVICE
+    cbz     x28, .Lsvc_step_state
+    cbz     x27, .Lsvc_step_state
+#endif
     ldr     x9, [x19, #K18_NET_SERVICE_ST_MAGIC]
     ldr     x10, =K18_NET_SERVICE_MAGIC
     cmp     x9, x10
@@ -545,6 +613,7 @@ k18_net_service_step:
     mov     x2, x22
     mov     x3, x20
 #if K18_IPV6_SERVICE
+    mov     x4, x19
     bl      .Lsvc_submit_tcp
     cmp     x0, #K18_NETRT_TX_DEFERRED
     b.eq    .Lsvc_step_ipv6_expired
@@ -605,6 +674,16 @@ k18_net_service_step:
     bl      .Lsvc_reset_conn
     cbnz    x0, .Lsvc_step_entropy_error
 .Lsvc_step_receive:
+#ifdef K18_SMP_PRODUCT_ROUTE_CANDIDATE
+    // A generated SYN-ACK stays in CPU-owned memory if the single TX slot is
+    // busy. Flush it before borrowing another RX frame so the same SYN cannot
+    // reserve a second client while its response is still pending.
+    mov     x0, x20
+    bl      k18_net_smp_product_flush_synack
+    cmp     x0, #K18_NET_SMP_PRODUCT_BUSY
+    b.eq    .Lsvc_step_busy
+    cbnz    x0, .Lsvc_step_runtime_error
+#endif
     adrp    x0, k18_net_runtime_state
     add     x0, x0, :lo12:k18_net_runtime_state
     add     x1, x19, #K18_NET_SERVICE_ST_RX_OUT
@@ -699,6 +778,33 @@ k18_net_service_step:
     ldrh    w10, [x19, #K18_NET_SERVICE_ST_PORT]
     cmp     w9, w10
     b.ne    .Lsvc_step_rearm_drop
+#ifdef K18_SMP_PRODUCT_ROUTE_CANDIDATE
+    // Route only the bound IPv4 listener through the candidate table. The
+    // singleton still validated local IP/MAC and TCP syntax, and retains sole
+    // RX borrow/rearm ownership. IPv6 keeps the established legacy path.
+    ldrb    w9, [x19, #K18_NET_SERVICE_ST_IP + K18_NET_IP_OUT_FAMILY]
+    cmp     w9, #4
+    b.ne    1f
+    mov     x0, x22
+    mov     x1, x23
+    mov     x2, x20
+    ldrh    w3, [x19, #K18_NET_SERVICE_ST_TCP + K18_TCP_OUT_SOURCE_PORT]
+    and     w3, w3, #1
+    adrp    x9, k18_net_smp_product_state
+    add     x9, x9, :lo12:k18_net_smp_product_state
+    ldr     w10, [x9, #K18_NET_SMP_PRODUCT_WORKERS_OFF]
+    cmp     w10, #2
+    csel    w3, w3, wzr, eq            // one worker must always be ID zero
+    ldrh    w4, [x19, #K18_NET_SERVICE_ST_TCP + K18_TCP_OUT_FLAGS]
+    ldr     x5, [x19, #K18_NET_SERVICE_ST_TCP + K18_TCP_OUT_PAYLOAD_LENGTH]
+    bl      k18_net_smp_product_route_borrowed
+    cmp     x0, #K18_NET_SMP_PRODUCT_NOT_USED
+    b.eq    1f
+    cmp     x0, #K18_NET_SMP_PRODUCT_OK
+    b.eq    .Lsvc_step_rearm_drop
+    b       .Lsvc_step_product_route_fatal
+1:
+#endif
     add     x21, x19, #K18_NET_SERVICE_ST_CONN
     ldr     w9, [x21, #K18_TCP_CONN_ST_MODE]
     cmp     w9, #K18_TCP_CONN_LISTEN
@@ -967,6 +1073,16 @@ k18_net_service_step:
     bl      k18_net_runtime_rx_rearm
     cbnz    x0, .Lsvc_step_rearm_failed
     b       .Lsvc_step_ok
+#ifdef K18_SMP_PRODUCT_ROUTE_CANDIDATE
+.Lsvc_step_product_route_fatal:
+    // The active borrow must be retired even when the candidate manager
+    // reports an invariant failure; then fail the service closed.
+    adrp    x0, k18_net_runtime_state
+    add     x0, x0, :lo12:k18_net_runtime_state
+    bl      k18_net_runtime_rx_rearm
+    cbnz    x0, .Lsvc_step_rearm_failed
+    b       .Lsvc_step_runtime_error
+#endif
 .Lsvc_step_window_ack_rearm:
     adrp    x0, k18_net_runtime_state
     add     x0, x0, :lo12:k18_net_runtime_state
@@ -1031,13 +1147,14 @@ k18_net_service_step:
 .Lsvc_step_busy:
     mov     x0, #K18_NET_SERVICE_BUSY
 .Lsvc_step_return:
+    ldp     x27, x28, [sp, #80]
     ldp     x25, x26, [sp, #64]
     ldp     x23, x24, [sp, #48]
     ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #96
     ret
-.size k18_net_service_step, .-k18_net_service_step
+.size k18_net_service_step_ctx, .-k18_net_service_step_ctx
 
 #if K18_IPV6_SERVICE
 #include "net_service_ipv6.inc"
@@ -1048,16 +1165,43 @@ k18_net_service_step:
 .global k18_net_service_send
 .type k18_net_service_send,%function
 k18_net_service_send:
+    adrp    x9, k18_net_service_state
+    add     x9, x9, :lo12:k18_net_service_state
+#if K18_IPV6_SERVICE
+    adrp    x10, k18_net_service_ipv6_state
+    add     x10, x10, :lo12:k18_net_service_ipv6_state
+    add     x11, x10, #544
+#else
+    mov     x10, xzr
+    mov     x11, xzr
+#endif
+    mov     x5, x2
+    mov     x4, x1
+    mov     x3, x0
+    mov     x0, x9
+    mov     x1, x10
+    mov     x2, x11
+    b       k18_net_service_send_ctx
+.size k18_net_service_send, .-k18_net_service_send
+
+.global k18_net_service_send_ctx
+.type k18_net_service_send_ctx,%function
+k18_net_service_send_ctx:
     stp     x29, x30, [sp, #-64]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
     stp     x21, x22, [sp, #32]
-    mov     x19, x0                  // payload
-    mov     x20, x1                  // payload bytes
-    mov     x21, x2                  // current ticks
-    adrp    x9, k18_net_service_state
-    add     x9, x9, :lo12:k18_net_service_state
-    mov     x22, x9
+    stp     x27, x28, [sp, #48]
+    mov     x22, x0                  // service state
+    mov     x28, x1                  // private IPv6 state
+    mov     x27, x2                  // shared IPv6 control state
+    mov     x19, x3                  // payload
+    mov     x20, x4                  // payload bytes
+    mov     x21, x5                  // current ticks
+#if K18_IPV6_SERVICE
+    cbz     x28, .Lsvc_send_argument
+    cbz     x27, .Lsvc_send_argument
+#endif
     cbz     x19, .Lsvc_send_argument
     cmp     x20, #1
     b.lo    .Lsvc_send_argument
@@ -1109,22 +1253,49 @@ k18_net_service_send:
     mov     x0, #K18_NET_SERVICE_BUSY
     b       .Lsvc_send_return
 .Lsvc_send_return:
+    ldp     x27, x28, [sp, #48]
     ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #64
     ret
-.size k18_net_service_send, .-k18_net_service_send
+.size k18_net_service_send_ctx, .-k18_net_service_send_ctx
 
 // Active close: x0=ticks -> x0=service status.
 .global k18_net_service_close
 .type k18_net_service_close,%function
 k18_net_service_close:
+    adrp    x9, k18_net_service_state
+    add     x9, x9, :lo12:k18_net_service_state
+#if K18_IPV6_SERVICE
+    adrp    x10, k18_net_service_ipv6_state
+    add     x10, x10, :lo12:k18_net_service_ipv6_state
+    add     x11, x10, #544
+#else
+    mov     x10, xzr
+    mov     x11, xzr
+#endif
+    mov     x3, x0
+    mov     x0, x9
+    mov     x1, x10
+    mov     x2, x11
+    b       k18_net_service_close_ctx
+.size k18_net_service_close, .-k18_net_service_close
+
+.global k18_net_service_close_ctx
+.type k18_net_service_close_ctx,%function
+k18_net_service_close_ctx:
     stp     x29, x30, [sp, #-48]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
-    mov     x20, x0
-    adrp    x19, k18_net_service_state
-    add     x19, x19, :lo12:k18_net_service_state
+    stp     x27, x28, [sp, #32]
+    mov     x19, x0
+    mov     x28, x1
+    mov     x27, x2
+    mov     x20, x3
+#if K18_IPV6_SERVICE
+    cbz     x28, .Lsvc_close_state
+    cbz     x27, .Lsvc_close_state
+#endif
     ldr     x9, [x19, #K18_NET_SERVICE_ST_MAGIC]
     ldr     x10, =K18_NET_SERVICE_MAGIC
     cmp     x9, x10
@@ -1163,10 +1334,11 @@ k18_net_service_close:
 .Lsvc_close_busy:
     mov     x0, #K18_NET_SERVICE_BUSY
 .Lsvc_close_return:
+    ldp     x27, x28, [sp, #32]
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #48
     ret
-.size k18_net_service_close, .-k18_net_service_close
+.size k18_net_service_close_ctx, .-k18_net_service_close_ctx
 
 // Preserve the last accepted peer snapshot after resetting TCP internals.
 .type .Lsvc_mark_ended,%function
@@ -1182,14 +1354,24 @@ k18_net_service_close:
 .global k18_net_service_receive
 .type k18_net_service_receive,%function
 k18_net_service_receive:
+    adrp    x9, k18_net_service_state
+    add     x9, x9, :lo12:k18_net_service_state
+    mov     x2, x1
+    mov     x1, x0
+    mov     x0, x9
+    b       k18_net_service_receive_ctx
+.size k18_net_service_receive, .-k18_net_service_receive
+
+.global k18_net_service_receive_ctx
+.type k18_net_service_receive_ctx,%function
+k18_net_service_receive_ctx:
     stp     x29, x30, [sp, #-64]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
     stp     x21, x22, [sp, #32]
-    mov     x19, x0
-    mov     x20, x1
-    adrp    x21, k18_net_service_state
-    add     x21, x21, :lo12:k18_net_service_state
+    mov     x21, x0
+    mov     x19, x1
+    mov     x20, x2
     ldr     x9, [x21, #K18_NET_SERVICE_ST_MAGIC]
     ldr     x10, =K18_NET_SERVICE_MAGIC
     cmp     x9, x10
@@ -1259,7 +1441,7 @@ k18_net_service_receive:
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #64
     ret
-.size k18_net_service_receive, .-k18_net_service_receive
+.size k18_net_service_receive_ctx, .-k18_net_service_receive_ctx
 
 // Gate service operations against DHCP lease expiry. The runtime disables
 // itself before returning an error, so stale-address TCP output is blocked.

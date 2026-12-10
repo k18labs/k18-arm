@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified by K18 ARM contributors in 2026.
 #include "net_dhcp_abi.inc"
 
 .equ K18_DHCP_BUILD_BOUND_REQUEST, 256 // internal selector, not a wire type

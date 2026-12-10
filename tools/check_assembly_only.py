@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Verify the linker's complete object list and its reported COFF symbol origins."""
 
 import argparse

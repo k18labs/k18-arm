@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Read a test loader's real ExitBootServices keys, statuses and halt PC through QMP."""
 
 import argparse

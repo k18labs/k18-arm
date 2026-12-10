@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Boot the standalone bounded FDT validator and fixture corpus in QEMU/AAVMF."""
 
 import argparse

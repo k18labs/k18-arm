@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Build deterministic FDT v17 parser fixtures and an assembly include."""
 
 from __future__ import annotations

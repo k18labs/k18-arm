@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Generate the deterministic 64 x 16 P-256 fixed-base table used by K18 ARM."""
 import argparse
 from pathlib import Path

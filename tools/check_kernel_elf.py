@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Check the restricted ELF image format used by the K18 ARM loader."""
 
 import argparse

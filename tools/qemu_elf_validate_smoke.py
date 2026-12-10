@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Boot the standalone assembly ELF validator in AArch64 QEMU/AAVMF."""
 
 import argparse

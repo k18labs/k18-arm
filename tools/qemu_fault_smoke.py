@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Boot a fault-test kernel and require a complete terminal record and quiet halt."""
 
 import argparse

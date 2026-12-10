@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Boot the standalone SHA-256 test EFI image with AArch64 QEMU/AAVMF."""
 
 import argparse

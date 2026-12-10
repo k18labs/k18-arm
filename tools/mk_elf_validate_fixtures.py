@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Build the standalone assembly validator's fixture table and read-only bytes."""
 
 import argparse
